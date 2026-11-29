@@ -1,7 +1,7 @@
 {
   "format": "pdac-v21-baseline-manifest-1.0",
   "receipt_date": "2026-11-29",
-  "status": "IMPLEMENTED_UNCOMMITTED_WORKTREE",
+  "status": "IMPLEMENTED_COMMITTED_DEVELOPMENT_CANDIDATE",
   "protocol": {
     "declared_path": "/Users/lucachangretta/Downloads/PDAC_研究方案_v2.1_完整讨论版_含研究时间表.docx",
     "declared_sha256": "f73dbf9ffae483287c9fb01a4fb1beffe67aeaf4834c3be5538f1bb220e7e743",
@@ -16,11 +16,14 @@
     "observed_target_head_in_plan": "bae2463935119c4741989d2af3ceab270fa6f3be",
     "selected_baseline_is_ancestor_of_observed_target_head": true,
     "selection_reason": "按方案的 proposed_pdac_baseline 开发，保留 PDAC r61 重建 Harness，不合并其他分支的 IPMN/NAT 专属改动。",
-    "implementation_commit": null,
-    "commit_or_push_performed": false,
+    "implementation_commit": "608f3b31aa9650814a7c2b94874e9e88b88ca652",
+    "implementation_remote": "https://github.com/LukaDD7/Pancreatic-Decision-Agent/tree/pdac/sequential-decision-agent",
+    "commit_or_push_performed": true,
     "main_worktree_modified_by_this_task": false,
     "tracked_diff_sha256": "d56e5917b94630045c51597319597e292c5ea1e30d23a909cc6c05b0bf5bf22d",
-    "tracked_diff_scope": "git diff，不含新增未跟踪文件；新增实现由本目录及 validation_receipt.json 的验证范围界定，不是提交级冻结。"
+    "tracked_diff_scope": "提交前 git diff，不含当时新增未跟踪文件；仅用于核对验证快照。",
+    "implementation_full_diff_sha256": "1dc40732773fb62acbc092253bc64d715351b70b38529f180037763b984a5045",
+    "implementation_full_diff_scope": "git diff 9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257..608f3b31aa9650814a7c2b94874e9e88b88ca652，包含全部新增实现文件。"
   },
   "environment": {
     "python": "3.11.15",

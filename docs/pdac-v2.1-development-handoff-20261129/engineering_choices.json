@@ -6,10 +6,10 @@
     {
       "choice_id": "PDAC21-ENG-001",
       "topic": "开发基线",
-      "choice": "在独立 worktree 的 pdac/sequential-decision-agent 分支，以 9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257 为基线；不合并 IPMN/NAT 分支，不提交或推送。",
-      "rationale": "方案明确给出 proposed_pdac_baseline，隔离开发可避免修改主工作树和混入其他研究线。",
+      "choice": "在独立 worktree 的 pdac/sequential-decision-agent 分支，以 9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257 为基线；不合并 IPMN/NAT 分支。实现完成后应用户要求提交并推送 608f3b31aa9650814a7c2b94874e9e88b88ca652。",
+      "rationale": "方案明确给出 proposed_pdac_baseline，隔离开发可避免修改主工作树和混入其他研究线；提交推送用于后续独立分析。",
       "evidence": ["baseline_manifest.json", "validation_receipt.json"],
-      "audit_note": "当前是可复现的未提交工作树，不是提交级 Release。"
+      "audit_note": "当前是可复现的已提交开发候选，不是临床或研究冻结 Release。"
     },
     {
       "choice_id": "PDAC21-ENG-002",

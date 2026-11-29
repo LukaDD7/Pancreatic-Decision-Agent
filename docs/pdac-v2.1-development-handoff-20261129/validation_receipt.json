@@ -2,7 +2,8 @@
   "format": "pdac-v21-validation-receipt-1.0",
   "receipt_date": "2026-11-29",
   "status": "IMPLEMENTATION_VERIFIED_WITH_EXTERNAL_DEPENDENCIES",
-  "code_scope": "9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257 + 当前未提交 PDAC v2.1 worktree",
+  "code_scope": "608f3b31aa9650814a7c2b94874e9e88b88ca652（基于 9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257）",
+  "implementation_commit_and_push_performed": true,
   "final_test_runs": [
     {
       "suite": "项目标准完整 pytest",
@@ -192,7 +193,7 @@
     "doctor_release_created": false,
     "clean_offline_full_environment_rebuild_verified": false,
     "deepseek_v4_1_flash_real_model_call_performed": false,
-    "commit_or_push_performed": false
+    "formal_research_release_created": false
   },
   "external_dependency_register": "task_execution_matrix.json#external_dependencies",
   "engineering_choice_register": "engineering_choices.json",

@@ -1,6 +1,6 @@
 # PDAC v2.1 独立审计修复回执
 
-修复范围为 `output/pdac-v21-independent-audit-20261129/审计报告.md` 的 AUD-001～005。实现位于未提交工作树 `pdac/sequential-decision-agent`；未修改主工作树，未提交或推送。
+修复范围为 `output/pdac-v21-independent-audit-20261129/审计报告.md` 的 AUD-001～005。实现位于 `pdac/sequential-decision-agent` 分支，代码提交为 `608f3b31aa9650814a7c2b94874e9e88b88ca652`；已按用户要求推送，未修改主工作树。
 
 ## 前后差异
 

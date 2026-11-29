@@ -4,9 +4,9 @@
   "status": "DEVELOPMENT_CANDIDATE_NOT_RESEARCH_FREEZE",
   "code": {
     "baseline_commit": "9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257",
-    "implementation_commit": null,
-    "state": "UNCOMMITTED_WORKTREE",
-    "claim": "代码及契约已实现并通过登记范围内的测试；未形成可引用的提交级系统冻结。",
+    "implementation_commit": "608f3b31aa9650814a7c2b94874e9e88b88ca652",
+    "state": "COMMITTED_DEVELOPMENT_CANDIDATE",
+    "claim": "代码及契约已实现、提交并通过登记范围内的测试；该提交是开发候选，不是临床、统计或正式实验配置冻结。",
     "dependency_lock_sha256": "e812173684a0703c4dd7a4edc3f5a2c58fbf3f10b1faf0eebee79a1543d0d14d",
     "schema_pack_sha256": "36ee34a15e9426dd70078ca6f496b41700b568f05cd8594e15d1db0acadd3749",
     "metric_specs_sha256": "42ef05605228ed01eb55d7e0fd25da2cc8aad77717c0bf35caace643af1b3809",
