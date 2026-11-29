@@ -1193,6 +1193,32 @@
       ],
       "status": "real_failed_response_metadata_replay_completed",
       "additional_execution_evidence": "One new real model call repaired the actual r4/F0 failed metadata for 11 fixed claims. Text, targets, evidence and counts stayed locked. This is a separate metadata replay, not 11 new feedback claims or a clinical evaluation."
+    },
+    {
+      "id": "EH-R-001",
+      "problem": "Supported factual feedback and local E/B/U patch validators had no integrated real quote-repair → downstream Decision → independent postcheck driver. Absence of naturally supported quote defects must not be replaced by fabricated clinical repair success.",
+      "root_cause_layer": "verified_feedback_to_local_repair_execution_consumer",
+      "change_type": "controlled_technical_quote_injection_and_source_bound_local_repair_driver",
+      "implementation": "A separate controlled copy appends one non-source marker to one quotation field. A real F0 Critic must propose a typed FACT/QUOTE_NOT_VERBATIM claim; an independent program must support it. The repair model only selects original-source line intervals. Existing repair gates preserve all other clinical fields, a real Decision reruns, and independent evaluation remains TECHNICAL_ONLY without a clinical Reference. Cross-patient/Episode, stale packet, unrelated subject, unsupported feedback and out-of-scope model repair fail before propagation.",
+      "real_counterexample": {
+        "run": "private/pdac-controlled-quote-repair-scale05-live-20261130-r1",
+        "controlled_injection": true,
+        "natural_model_defect": false,
+        "actual_provider_calls": 4,
+        "supported_injected_quote_claims": 1,
+        "other_literal_quote_claims_refuted": 9,
+        "outcome": "TECHNICAL_ONLY"
+      },
+      "positive_control": "A complete source → real/synthetic Critic → separate literal verification → bounded quote repair → Decision → independent technical evaluation finishes. Natural source artifacts remain unchanged.",
+      "negative_control": "No supported claim means no repair or Decision call. A repair response changing clinical object fields fails. REFUTED feedback and cross-patient feedback cannot trigger source/model access. No claim of clinically preserved acceptable plans is made.",
+      "required_tests": [
+        "tests/sequential/test_controlled_local_repair.py::test_eh_r_001_controlled_source_critic_independent_verification_repair_and_decision_complete",
+        "tests/sequential/test_controlled_local_repair.py::test_eh_r_001_missing_supported_critic_claim_stops_before_repair_or_decision",
+        "tests/sequential/test_controlled_local_repair.py::test_eh_r_001_quote_repair_model_cannot_change_clinical_object_fields",
+        "tests/sequential/test_controlled_local_repair.py::test_eh_r_001_refuted_claim_cannot_trigger_any_model_call",
+        "tests/sequential/test_controlled_local_repair.py::test_eh_r_001_cross_patient_claim_stops_before_any_source_or_model_access"
+      ],
+      "status": "real_controlled_repair_chain_completed_technical_only"
     }
   ]
 }

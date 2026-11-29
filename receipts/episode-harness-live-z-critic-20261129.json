@@ -152,7 +152,7 @@
   "local_clinical_repair_performed": false,
   "learning_or_rsi_performed": false,
   "outstanding_engineering": [
-    "supported-feedback local repair driver with real downstream rerun and controlled-injection/resampling/reflection controls",
+    "general E/B/U local repair and resampling/reflection controls; quotation-leaf controlled chain now verified separately",
     "cross-patient RSI generation, acceptance, selection, rollback, budgets and multiple trajectories",
     "multi-patient multi-transition Episode replay",
     "B1/B2/S0 and frozen guideline/tool integration; doctor FHIR/HTML roundtrip and formal evaluation integration"
@@ -180,5 +180,13 @@
         "byte_sha256": "2e81f711d5cfc6b3ae95978c403821b2e5026df42bcd75e8aa906a4ebb9ea9eb"
       }
     ]
+  },
+  "followup_controlled_local_repair": {
+    "receipt": "receipts/controlled-quote-repair-20261130.json",
+    "controlled_injection": true,
+    "natural_model_defect": false,
+    "status": "TECHNICAL_ONLY",
+    "real_model_calls": 4,
+    "general_clinical_ebu_repair_proven": false
   }
 }
