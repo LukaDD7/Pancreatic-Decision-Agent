@@ -94,12 +94,17 @@ def build_condition_decision_input(
     run_id: str,
     repetition: int,
     z0_measurement_mode: Literal["FROZEN_MEASUREMENT_OUTPUT", "ISOLATED_MEASUREMENT_STEP"] | None,
+    development_only: bool = False,
 ) -> ConditionInputBundle:
     verify_sealed(definition)
     verify_sealed(release)
     if definition.condition not in EXPECTED_Z_MEMORY:
         raise ExperimentConfigurationError("CONDITION_NOT_IN_Z_SUITE")
-    if release.packet_status != "RELEASED" or release.purpose == "DOCTOR_REVIEW":
+    permitted_development = (
+        development_only and release.purpose == "MODEL_DEVELOPMENT"
+        and release.packet_status in {"DRAFT", "REVIEW_REQUIRED", "RELEASED"})
+    if release.purpose == "DOCTOR_REVIEW" or not (
+            release.packet_status == "RELEASED" or permitted_development):
         raise ExperimentConfigurationError("CONDITION_RELEASE_NOT_PERMITTED")
     expected = EXPECTED_Z_MEMORY[definition.condition]
     if {name for name, _ in enabled_memory_refs} != expected or len(enabled_memory_refs) != len(expected):

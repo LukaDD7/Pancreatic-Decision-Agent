@@ -1,0 +1,140 @@
+{
+  "format": "episode-harness-takeover-receipt-1.0.0",
+  "created_at": "2026-11-29",
+  "status": "ENGINEERING_TAKEOVER_AUDITED_AND_TWO_LOCAL_FIXES_VERIFIED",
+  "baseline_commit": "d98294ce2b9fa06b65c7cad1f652617df9c60cb7",
+  "branch": "pdac/sequential-decision-agent",
+  "remote_baseline_independently_read": true,
+  "strategy": {
+    "path": "docs/episode-harness-implementation-strategy-20261129.md",
+    "sha256": "8d690d167182eb433d318f32949a03cd16377446e5ca4381f476bee4009a398b",
+    "status": "FROZEN_IMPLEMENTATION_STRATEGY",
+    "old_codex_plan": "NOT_ADOPTED",
+    "strategy_changed": false
+  },
+  "readonly_historical_audit": {
+    "scope": "READ_ONLY_INDEPENDENT_ENGINEERING_TAKEOVER_AUDIT",
+    "status": "PASS_WITH_HISTORICAL_EXECUTION_PROVENANCE_LIMITATION",
+    "strategy_sha256": "8d690d167182eb433d318f32949a03cd16377446e5ca4381f476bee4009a398b",
+    "r61": {
+      "case_count": 10,
+      "artifact_byte_hash_verified_count": 5335,
+      "episode_count": 10,
+      "checkpoint_count": 117,
+      "replayable_checkpoint_count": 117,
+      "transition_count": 71,
+      "mechanical_pass_count": 66,
+      "mechanical_review_required_count": 5,
+      "candidate_delta_count": 4665,
+      "available_at_verified": 0,
+      "artifact_manifest_byte_sha256": "b2a5020ed7e1b11d4c56687f370f7202978aa78c1860252b2f2fd75486607acb",
+      "migration_report_byte_sha256": "048c3ed01647d14f9899d71c3f68e09080ef41a7e902456811f0640941f45eee"
+    },
+    "r19": {
+      "storage_byte_hash_verified_count": 65,
+      "sealed_domain_object_verified_count": 6,
+      "request_and_ledger_verified_count": 4,
+      "usage": {
+        "prompt_tokens": 92285,
+        "completion_tokens": 8392,
+        "total_tokens": 100677
+      },
+      "f1_alignment_count": 0,
+      "f2_alignment_count": 3,
+      "critic_called": false,
+      "clinical_evaluation_created": false,
+      "historical_producer_code_commits": [
+        "40bf41f9+episode-harness-worktree"
+      ],
+      "limitation_issue_id": "EH-T6-002",
+      "receipt_byte_sha256": "d76f5be18fcce7848db13462aaa6f3ea2d6807c40e221c0fcb1ae85c57eb4b66"
+    },
+    "historical_artifacts_modified": false,
+    "new_real_model_calls": 0,
+    "formal_release_created": false
+  },
+  "fixes": [
+    {
+      "issue_id": "EH-T6-001",
+      "change_type": "TECHNICAL_REPAIR_STATE_RECONCILIATION",
+      "root_cause": "Update labels were determined before quote-only repair and were stale after repair.",
+      "counterexample_before": "Later quote-only repair returned a byte-identical prior object, but MEMORY_UPDATE_TYPE_DOES_NOT_MATCH_OBJECTS rejected it.",
+      "after": "Quote-only repair begins from original model output; final object equality determines KEPT/MODIFIED and final patch receipt.",
+      "validation": "Two parametrized end-to-end controls plus existing rejection and bounded-repair tests.",
+      "r19_affected": false
+    },
+    {
+      "issue_id": "EH-T6-002",
+      "change_type": "EXECUTION_PROVENANCE_BINDING",
+      "root_cause": "CLI reused frozen migration code_commit for new execution producers.",
+      "historical_execution_code_exactly_recovered": false,
+      "after": "Actual execution Git/source hashes are bound separately from frozen migration origin.",
+      "validation": "CLI through the real runner with a synthetic provider; separate preflight, unknown-Git/source-change and failure controls.",
+      "historical_outputs_rewritten": false
+    }
+  ],
+  "real_case_preflight": {
+    "after_checkpoint_id": "CP-M-6f65c6c887524f9d1cca",
+    "after_citation_count": 30,
+    "after_packet_sha256": "3ae15d49cc4f0db6248e9c3f9f40b0a7ffb04352910d7469d00653e9bdf83f64",
+    "before_checkpoint_id": "CP-M-ad6eca1e49f83da0c0a3",
+    "before_citation_count": 2,
+    "before_packet_sha256": "04c47c00c4718b846b4227e18a088f8406ecca4b8d597a658a4e956b70b4a6ea",
+    "candidate_clinical_delta_count": 28,
+    "candidate_pending_delta_count": 0,
+    "candidate_processing_delta_count": 0,
+    "case_id": "SCALE-05",
+    "episode_id": "ME-b24022ed271b6a73f892",
+    "formal_analysis_eligibility": "REVIEW_REQUIRED",
+    "format": "pdac-development-transition-preflight-1.0.0",
+    "frozen_transition_sha256": "3d5a29e13bc785084689954f6ece1dbe0280377a43277f42f9d110f2f5a2f212",
+    "independent_review_status": "NOT_REVIEWED",
+    "reconstruction_matches_frozen_r2": true,
+    "status": "PASS",
+    "transition_content_sha256": "7598f62cc25995f3551bbe4349c64d4280b8fabbdcaf3ad2e73447b5a642da71",
+    "transition_id": "TRANS-a6e2a424383e9cc2b26769fa"
+  },
+  "validation": {
+    "baseline": {
+      "passed": 826,
+      "subtests_passed": 93
+    },
+    "targeted": {
+      "passed": 18,
+      "new_test_instances": 6
+    },
+    "full": {
+      "passed": 832,
+      "subtests_passed": 93,
+      "command": "python -B -m pytest tests scripts/cohort_construction/p2_checkpoint_harness/tests -q -p no:cacheprovider"
+    },
+    "ruff": "PASS",
+    "targeted_mypy": {
+      "result": "PASS",
+      "files": [
+        "pancreatic_agent/sequential/development.py",
+        "scripts/cohort_construction/p2_checkpoint_harness/run_development_transition.py"
+      ],
+      "whole_repository_mypy_claimed": false
+    },
+    "offline_precheck": {
+      "status": "PASS",
+      "schema_file_count": 88,
+      "model_called": false
+    },
+    "p1_guard": "NOT_APPLICABLE_NO_P1_CHANGES"
+  },
+  "new_real_model_calls": 0,
+  "formal_release_created": false,
+  "clinical_reference_created": false,
+  "changed_files": [
+    "pancreatic_agent/sequential/development.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/run_development_transition.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/regression_issue_map.json",
+    "tests/sequential/test_development.py",
+    "tests/sequential/test_development_entrypoint.py",
+    "docs/episode-harness-takeover-audit-20261129.md",
+    "receipts/episode-harness-takeover-20261129.json"
+  ],
+  "next_consumption_gap": "Execute Z0-Z3 against the same permitted CP input and account budgets; then complete isolated F0-F2 Critic calls and object-level alignment. This is an implementation gap, not a replacement strategy or a clinical freeze."
+}

@@ -135,7 +135,12 @@ def update_memory(
     episode_id: str,
     producer: Producer,
     created_at: str,
+    enabled_components: tuple[str, ...] = ("E", "B", "U"),
 ) -> PatientMemorySnapshot:
+    enabled = set(enabled_components)
+    if (len(enabled) != len(enabled_components) or not enabled.issubset(_COMPONENTS)
+            or (("B" in enabled or "U" in enabled) and "E" not in enabled)):
+        raise MemoryUpdateError("INVALID_ENABLED_MEMORY_COMPONENTS")
     previous = replay.previous_memory
     if previous is not None:
         if previous.system_version != system_version:
@@ -148,15 +153,22 @@ def update_memory(
     beliefs = _objects(ModelBelief, candidate.get("beliefs"), "B")
     uncertainties = _objects(ModelUncertainty, candidate.get("uncertainties"), "U")
     logs = _updates(candidate.get("update_log"))
-    if {value.dimension for value in beliefs} != set(BeliefDimension) or len(beliefs) != len(BeliefDimension):
+    current_components = {"E": evidence, "B": beliefs, "U": uncertainties}
+    if any(values for component, values in current_components.items() if component not in enabled):
+        raise MemoryUpdateError("MODEL_OUTPUT_CONTAINS_DISABLED_MEMORY_COMPONENT")
+    if any(log.component not in enabled for log in logs):
+        raise MemoryUpdateError("UPDATE_LOG_CONTAINS_DISABLED_MEMORY_COMPONENT")
+    if "B" in enabled and (
+            {value.dimension for value in beliefs} != set(BeliefDimension)
+            or len(beliefs) != len(BeliefDimension)):
         raise MemoryUpdateError("B_REQUIRES_ONE_EXPLICIT_OBJECT_PER_DIMENSION")
     citations = {item.citation_id: item for item in replay.release.permitted_citations}
     if len(citations) != len(replay.release.permitted_citations):
         raise MemoryUpdateError("DUPLICATE_PERMITTED_CITATION_ID")
     previous_by_component = {
-        "E": previous.evidence if previous else (),
-        "B": previous.beliefs if previous else (),
-        "U": previous.uncertainties if previous else (),
+        "E": previous.evidence if previous and "E" in enabled else (),
+        "B": previous.beliefs if previous and "B" in enabled else (),
+        "U": previous.uncertainties if previous and "U" in enabled else (),
     }
     explicit_new_evidence = {
         log.current_object_id for log in logs

@@ -1,0 +1,184 @@
+{
+  "format": "pdac-live-z-critic-closeout-1.0",
+  "date": "2026-11-30",
+  "scope": "ONE_DEVELOPMENT_PATIENT_ONE_CANDIDATE_TRANSITION",
+  "all_v21_engineering_complete": false,
+  "strategy_file": "docs/episode-harness-implementation-strategy-20261129.md",
+  "strategy_byte_sha256": "8d690d167182eb433d318f32949a03cd16377446e5ca4381f476bee4009a398b",
+  "frozen_baseline_commit": "d98294ce2b9fa06b65c7cad1f652617df9c60cb7",
+  "private_artifacts_committed": false,
+  "final_z": {
+    "path": "private/pdac-z-suite-scale05-live-20261129-r7",
+    "receipt_byte_sha256": "6fbcae0854eabc7395444aa39d32d4a66afddb6eef9f11969bbdabd7618ae32e",
+    "status": "COMPLETED",
+    "planned_cp_condition_count": 8,
+    "completed_cp_condition_count": 8,
+    "all_conditions_same_permitted_packets": true,
+    "independent_session_count": 4,
+    "provider_invocations": 18,
+    "cache_hits": 0,
+    "quote_repair_calls": 1,
+    "memory_log_feedback_calls": 1,
+    "programmatic_kept_to_modified_labels": 25,
+    "usage": {
+      "prompt_tokens": 243424,
+      "completion_tokens": 32363,
+      "total_tokens": 275787
+    }
+  },
+  "final_critic": {
+    "path": "private/pdac-critic-suite-scale05-live-20261129-r5",
+    "receipt_byte_sha256": "a8ac37384d83dbe5fef5e61b3a8b32bd08d8130c5cb14ac31889230067c6f658",
+    "status": "COMPLETED",
+    "planned_condition_count": 3,
+    "completed_condition_count": 3,
+    "claim_count": 19,
+    "f2_alignment_row_count": 59,
+    "alignment_domain_counts": {
+      "DELTA_A": 13,
+      "DELTA_E_CANDIDATE": 30,
+      "DELTA_M": 16
+    },
+    "f1_f2_equivalence": {
+      "alignment_sha256": "49fd16d5f64776b7d85610dbb2bd8695bcb2e6a68f45ec8b6cfc19a53384ee58",
+      "common_content_sha256": "b08909a0e3781cd4493f98d5342cc3be0d4d59f010e9e43f19df483b9963ddc9",
+      "transition_id": "TRANS-a6e2a424383e9cc2b26769fa"
+    },
+    "source_z_condition": "Z3",
+    "source_z_run": "private/pdac-z-suite-scale05-live-20261129-r7",
+    "provider_invocations": 6,
+    "cache_hits": 0,
+    "usage": {
+      "prompt_tokens": 178439,
+      "completion_tokens": 6168,
+      "total_tokens": 184607
+    }
+  },
+  "final_verification": {
+    "path": "private/pdac-critic-source-verification-scale05-20261129-r2",
+    "receipt_byte_sha256": "ffcb75738cb6863ddec83d2dfe303f347d06684a4c4f0f94ab4a30b4b8f08567",
+    "claim_count": 19,
+    "literal_verified_count": 2,
+    "supported_count": 0,
+    "refuted_count": 2,
+    "pending_independent_semantic_or_clinical_count": 17,
+    "model_called": false
+  },
+  "failed_and_prior_runs_preserved": {
+    "z": [
+      "private/pdac-z-suite-scale05-live-20261129-r1",
+      "private/pdac-z-suite-scale05-live-20261129-r2",
+      "private/pdac-z-suite-scale05-live-20261129-r3",
+      "private/pdac-z-suite-scale05-live-20261129-r4",
+      "private/pdac-z-suite-scale05-live-20261129-r5",
+      "private/pdac-z-suite-scale05-live-20261129-r6"
+    ],
+    "critic": [
+      "private/pdac-critic-suite-scale05-live-20261129-r1",
+      "private/pdac-critic-suite-scale05-live-20261129-r2",
+      "private/pdac-critic-suite-scale05-live-20261129-r3",
+      "private/pdac-critic-suite-scale05-live-20261129-r4"
+    ]
+  },
+  "additional_metadata_repair_validation": {
+    "path": "private/pdac-critic-metadata-replay-scale05-20261129-r1",
+    "new_provider_invocations": 1,
+    "source_critic_run": "private/pdac-critic-suite-scale05-live-20261129-r4/F0",
+    "locked_claim_count": 11,
+    "clinical_text_target_sources_and_claim_count_locked": true,
+    "new_usage": {
+      "prompt_tokens": 2719,
+      "completion_tokens": 409,
+      "total_tokens": 3128
+    }
+  },
+  "independent_audit": {
+    "all_assertions_passed": true,
+    "model_suites_audited": 12,
+    "model_request_ledger_bindings_verified": 124,
+    "model_artifact_storage_hashes_verified": 1398,
+    "runtime_source_files_verified": 686,
+    "known_reported_usage": {
+      "prompt_tokens": 2048175,
+      "completion_tokens": 187724,
+      "total_tokens": 2235899
+    },
+    "unknown_usage_invocation_count": 4,
+    "additional_checks": [
+      {
+        "run": "private/pdac-critic-source-verification-scale05-20261129-r1",
+        "manifest_files_verified": 6,
+        "sealed_verification_records_verified": 5
+      },
+      {
+        "run": "private/pdac-critic-source-verification-scale05-20261129-r2",
+        "manifest_files_verified": 3,
+        "sealed_verification_records_verified": 2
+      },
+      {
+        "source_run": "private/pdac-critic-suite-scale05-live-20261129-r5",
+        "runtime_source_files_verified": 172
+      },
+      {
+        "source_run": "private/pdac-z-suite-scale05-live-20261129-r7",
+        "runtime_source_files_verified": 170
+      },
+      {
+        "source_run": "private/pdac-critic-metadata-replay-scale05-20261129-r1",
+        "runtime_source_files_verified": 172
+      },
+      {
+        "source_run": "private/pdac-critic-source-verification-scale05-20261129-r2",
+        "runtime_source_files_verified": 172
+      }
+    ]
+  },
+  "runtime_source_archive": "private/pdac-live-runtime-sources-20261129",
+  "validation": {
+    "pytest_passed": 856,
+    "pytest_subtests_passed": 93,
+    "ruff_changed_python_files": 15,
+    "targeted_mypy_files": 9,
+    "full_repository_mypy_claimed": false,
+    "offline_precheck": "PASS",
+    "repo_safety": "PASS",
+    "diff_check": "PASS",
+    "p1_changed": false
+  },
+  "clinical_reference_created": false,
+  "actual_available_at_verified": false,
+  "formal_analysis_eligibility": "REVIEW_REQUIRED",
+  "clinical_scores_computed": false,
+  "local_clinical_repair_performed": false,
+  "learning_or_rsi_performed": false,
+  "outstanding_engineering": [
+    "supported-feedback local repair driver with real downstream rerun and controlled-injection/resampling/reflection controls",
+    "cross-patient RSI generation, acceptance, selection, rollback, budgets and multiple trajectories",
+    "multi-patient multi-transition Episode replay",
+    "B1/B2/S0 and frozen guideline/tool integration; doctor FHIR/HTML roundtrip and formal evaluation integration"
+  ],
+  "started_date": "2026-11-29",
+  "closeout_date": "2026-11-30",
+  "receipt_generated_at": "2026-11-30T00:05:59.429102+08:00",
+  "operator_audit_and_metadata_replay_scripts": {
+    "archive": "private/pdac-live-runtime-sources-20261129/operator-scripts",
+    "scripts": [
+      {
+        "path": "pdac-live-z-f-audit-20261129.py",
+        "byte_sha256": "3e14840523a993ceb640f3f309f9308a2d235bf2999aba5f5ba07dfc379295b6"
+      },
+      {
+        "path": "pdac-closeout-audit-20261129.py",
+        "byte_sha256": "5a4400e3c3e275790b893b21baf84023996a1862f0c3135ccef9e25ce001a989"
+      },
+      {
+        "path": "pdac-real-critic-metadata-replay-20261129.py",
+        "byte_sha256": "b431d4e27132d1cf3150a26c5405abe1c4adac32a1e1621b3b96eeac8bfb8401"
+      },
+      {
+        "path": "pdac-capture-runtime-source-20261129.py",
+        "byte_sha256": "2e81f711d5cfc6b3ae95978c403821b2e5026df42bcd75e8aa906a4ebb9ea9eb"
+      }
+    ]
+  }
+}

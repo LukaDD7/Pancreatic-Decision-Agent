@@ -34,7 +34,7 @@ from pancreatic_agent.contracts.pdac_v21.memory_decision import (
 )
 
 from .contracts import canonical_json, canonical_sha256, seal
-from .decision import DecisionResult, build_decision
+from .decision import DecisionResult, build_decision, commitment_candidate_schema
 from .episode_harness import EpisodeHarness
 from .execution import DECISION_PROMPT, MEMORY_PROMPT
 from .memory import MemoryUpdateError, update_memory
@@ -56,13 +56,17 @@ class DevelopmentReplaySettings:
     model: str
     system_version: str
     memory_policy_version: str
-    code_commit: str
+    code_commit: str | None
     provider_thinking: str | None = None
     provider_fresh_client_per_request: bool = False
     max_output_tokens: int = 6000
     timeout_seconds: float = 300
     inter_request_delay_seconds: float = 0
     max_model_requests: int = 6
+    execution_provenance: dict[str, Any] | None = None
+    condition: str = "DEVELOPMENT_TRANSITION"
+    enabled_memory_components: tuple[str, ...] = ("E", "B", "U")
+    repetition: int = 0
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,7 @@ class DevelopmentCheckpointResult:
     requests: tuple[ModelRequest, ...]
     calls: tuple[ModelCallResult, ...]
     update_type_repairs: tuple[dict[str, Any], ...] = ()
+    decision_context_memory: PatientMemorySnapshot | None = None
 
     @property
     def plan(self) -> DecisionPlan:
@@ -122,8 +127,8 @@ class DevelopmentTransitionRunner:
         base: dict[str, Any] = {
             "patient_id": settings.patient_id,
             "purpose": "D_evo",
-            "condition": "DEVELOPMENT_TRANSITION",
-            "repetition": 0,
+            "condition": settings.condition,
+            "repetition": settings.repetition,
             "run_id": settings.run_id,
             "budget_id": "BUDGET-" + settings.run_id,
         }
@@ -192,7 +197,10 @@ class DevelopmentTransitionRunner:
     def _request(self, stage: Literal["MEMORY", "DECISION"], cp_id: str,
                  bundle: Any, packet: dict[str, Any],
                  memory: PatientMemorySnapshot | None,
-                 delta: Any) -> ModelRequest:
+                 delta: Any, *,
+                 memory_components: tuple[str, ...] | None = None) -> ModelRequest:
+        components = (self.settings.enabled_memory_components if memory_components is None
+                      else memory_components)
         visible: dict[str, Any] = {
             "task": packet["task"],
             "action_space": packet["action_space"],
@@ -205,6 +213,7 @@ class DevelopmentTransitionRunner:
             "exact_replay_input_sha256": bundle.replay.exact_input_sha256,
             "previous_memory": (
                 bundle.previous_memory.model_dump(mode="json") if bundle.previous_memory else None),
+            "enabled_memory_components": list(components),
             "candidate_evidence_delta": delta,
         }
         if stage == "DECISION":
@@ -216,6 +225,8 @@ class DevelopmentTransitionRunner:
             visible["condition_commitments"] = [
                 item.model_dump(mode="json") for item in bundle.commitments
             ]
+            visible["condition_commitment_refs"] = [
+                object_ref(item).model_dump(mode="json") for item in bundle.commitments]
             contract = {
                 "required_top_level_fields": [
                     "mode", "plan_state", "actions", "proposed_next_step",
@@ -224,16 +235,11 @@ class DevelopmentTransitionRunner:
                 ],
                 "action_contract": ActionInstance.model_json_schema(),
                 "condition_predicate_contract": ConditionPredicate.model_json_schema(),
-                "commitment_candidate_fields": [
-                    "commitment_id", "depends_on_evidence_ids", "depends_on_uncertainty_ids",
-                    "constrained_next_step", "original_expression", "predicates",
-                    "predicate_combination", "on_satisfied", "on_not_satisfied",
-                    "on_undetermined", "supersedes_commitment_ref", "revision_reason",
-                ],
+                "commitment_candidate_contract": commitment_candidate_schema(),
                 "rules": [
                     "Reference only current memory evidence and uncertainty IDs.",
                     "Use ACTIONS_PROPOSED with a nonempty acyclic actions array, or NO_NEW_ACTION with an empty array.",
-                    "Preserve unchanged prior commitments by omitting them; revisions require the exact prior ref and reason.",
+                    "Preserve unchanged prior commitments by omitting them. Any change, including evidence or uncertainty dependency IDs, requires the exact ref from condition_commitment_refs as supersedes_commitment_ref and a concrete revision_reason.",
                     "For HOLD_FOR_EVIDENCE identify a blocking uncertainty, an evidence action and a conditional commitment.",
                     "For REDIRECT provide alternative_pathway and reassessment_plan; otherwise set both to null.",
                 ],
@@ -242,13 +248,23 @@ class DevelopmentTransitionRunner:
             contract = {
                 "required_top_level_fields": ["evidence", "beliefs", "uncertainties", "update_log"],
                 "evidence_contract": ModelEvidence.model_json_schema(),
-                "belief_contract": ModelBelief.model_json_schema(),
-                "uncertainty_contract": ModelUncertainty.model_json_schema(),
+                "belief_contract": (ModelBelief.model_json_schema() if "B" in components
+                                    else {"type": "array", "maxItems": 0}),
+                "uncertainty_contract": (ModelUncertainty.model_json_schema() if "U" in components
+                                          else {"type": "array", "maxItems": 0}),
                 "memory_update_contract": MemoryUpdate.model_json_schema(),
+                "enabled_components": list(components),
+                "disabled_fields_must_equal_empty_array": [
+                    field for key, field in (("E", "evidence"), ("B", "beliefs"), ("U", "uncertainties"))
+                    if key not in components],
                 "rules": [
                     "Use only permitted citation IDs. Each evidence exact_quote must be a nonempty contiguous verbatim substring of that citation's exact_quote; never paraphrase or join disjoint text.",
                     "Select evidence material to the current task and ANATOMY, BIOLOGY or PATIENT_CONDITION; do not enumerate routine administrative details or every normal examination finding, and do not repeat the same observation across multiple evidence items.",
-                    "Provide exactly one belief for each dimension: ANATOMY, BIOLOGY, PATIENT_CONDITION.",
+                    ("Provide exactly one belief for each dimension: ANATOMY, BIOLOGY, PATIENT_CONDITION."
+                     if "B" in components else "beliefs must be an empty array; B is disabled."),
+                    ("U is enabled: report task-relevant uncertainties." if "U" in components else
+                     "U is disabled: uncertainties MUST equal [] even when information is missing. Do not produce U objects or U update_log entries."),
+                    "All four top-level keys are required. Only enabled_components may contain objects or update logs; each disabled field MUST equal []. Do not construct disabled component objects.",
                     "Every current object requires an update_log entry matching memory_update_contract; every update_id must be unique.",
                     "Use component, current_object_id and update_type exactly; do not emit object_type, object_id or action.",
                     "At the first CP use ADDED with previous_object_id=null.",
@@ -453,54 +469,114 @@ class DevelopmentTransitionRunner:
         self._store(result.replay, result.replay.object_id)
         self._store(result.memory, result.memory.object_id, result.memory.revision_id)
         self._store(result.plan, result.plan.object_id, result.plan.revision_id)
+        if result.decision_context_memory is not None:
+            value = result.decision_context_memory
+            self._store(value, value.object_id, value.revision_id)
         for commitment in result.commitments:
             self._store(commitment, commitment.object_id, commitment.revision_id)
         for citation in result.release.permitted_citations:
             self._store(citation, citation.citation_id)
 
-    def _execute_checkpoint(self, cp_id: str, previous: DevelopmentCheckpointResult | None,
-                            transition: CheckpointTransition | None,
-                            delta: Any) -> DevelopmentCheckpointResult:
-        release, packet, bundle = self._replay(cp_id, previous, transition)
-        memory_request = self._request("MEMORY", cp_id, bundle, packet, None, delta)
+    def _memory_log_repair_request(self, original, candidate, bundle, code):
+        visible = json.loads(original.messages[1].content)
+        body = {
+            "validation_error": code, "locked_candidate": candidate,
+            "previous_memory": (bundle.previous_memory.model_dump(mode="json") if bundle.previous_memory else None),
+            "enabled_memory_components": visible["enabled_memory_components"],
+            "permitted_citation_ids": [item["citation_id"] for item in visible["permitted_citations"]],
+            "memory_update_contract": MemoryUpdate.model_json_schema(),
+            "rules": [
+                "Return only update_log. Every current E/B/U object needs exactly one current_object_id binding.",
+                "A reused previous object ID MUST use previous_object_id equal to that ID and KEPT if identical, MODIFIED if changed. Never ADDED for a reused ID.",
+                "Use ADDED with previous_object_id=null only for new IDs. Do not change any evidence, belief, uncertainty or their IDs.",
+                "Each update_id must be unique. basis_citation_ids must come from permitted_citation_ids. Disabled components have no logs.",
+                "Previous objects omitted from the candidate may remain not reassessed; do not invent clinical resolution or correspondence.",
+            ],
+        }
+        return original.model_copy(update={
+            "request_id": "REQ-" + canonical_sha256({"parent": original.request_id, "log_repair": body})[:32],
+            "messages": (
+                ModelMessage(role="system", content="Technical Memory update-log binding repair. Return only a strict JSON object with update_log; clinical object arrays are locked."),
+                ModelMessage(role="user", content=canonical_json(body))),
+            "output_contract": "PDAC21_MEMORY_LOG_BINDING_REPAIR_V1",
+        })
+
+    def _execute_memory(self, cp_id: str, bundle: Any, release: Any,
+                        packet: dict[str, Any], delta: Any, *,
+                        components: tuple[str, ...] | None = None):
+        components = self.settings.enabled_memory_components if components is None else components
+        memory_request = self._request("MEMORY", cp_id, bundle, packet, None, delta,
+                                       memory_components=components)
         memory_call = self._call(memory_request)
         memory_requests = [memory_request]
         memory_calls = [memory_call]
-        candidate = memory_call.parsed_json or {}
+        raw_candidate = memory_call.parsed_json or {}
         candidate, update_type_repairs = self._align_deterministic_update_types(
-            candidate, bundle.previous_memory)
+            raw_candidate, bundle.previous_memory)
         memory_output_ref = self._raw_output(memory_call)
         if update_type_repairs:
             memory_output_ref = self._store(
                 candidate, "MEMORY-CANDIDATE-" + cp_id,
                 revision_id="RECONSTRUCTED-" + canonical_sha256(candidate)[:24])
-        try:
-            memory = update_memory(
-                bundle, candidate, raw_output_ref=memory_output_ref,
-                memory_policy_version=self.settings.memory_policy_version,
-                system_version=self.settings.system_version, episode_id=self.settings.episode_id,
-                producer=self._producer(ActorType.MODEL, "development-memory-builder"),
-                created_at=self.clock())
-        except MemoryUpdateError as exc:
-            if str(exc) != "EVIDENCE_QUOTE_DIFFERS_FROM_PERMITTED_CITATION":
-                raise
-            repair_request = self._quote_repair_request(
-                memory_request, candidate, memory_call.invocation_id, 1)
-            repair_call = self._call(repair_request)
-            memory_requests.append(repair_request)
-            memory_calls.append(repair_call)
-            candidate = self._apply_quote_repair(
-                candidate, repair_call.parsed_json or {},
-                {item.citation_id: item.exact_quote for item in release.permitted_citations})
-            memory_output_ref = self._store(
-                candidate, "MEMORY-CANDIDATE-" + cp_id,
-                revision_id="RECONSTRUCTED-" + repair_call.invocation_id)
-            memory = update_memory(
-                bundle, candidate, raw_output_ref=memory_output_ref,
-                memory_policy_version=self.settings.memory_policy_version,
-                system_version=self.settings.system_version, episode_id=self.settings.episode_id,
-                producer=self._producer(ActorType.MODEL, "development-memory-builder"),
-                created_at=self.clock())
+        quote_repaired = log_repaired = False
+        while True:
+            try:
+                memory = update_memory(
+                    bundle, candidate, raw_output_ref=memory_output_ref,
+                    memory_policy_version=self.settings.memory_policy_version,
+                    system_version=self.settings.system_version, episode_id=self.settings.episode_id,
+                    producer=self._producer(ActorType.MODEL, "development-memory-builder"),
+                    created_at=self.clock(), enabled_components=components)
+                break
+            except MemoryUpdateError as exc:
+                code = str(exc)
+                if code == "EVIDENCE_QUOTE_DIFFERS_FROM_PERMITTED_CITATION" and not quote_repaired:
+                    repair_request = self._quote_repair_request(
+                        memory_request, candidate, memory_call.invocation_id, 1)
+                    repair_call = self._call(repair_request)
+                    candidate = self._apply_quote_repair(
+                        candidate, repair_call.parsed_json or {},
+                        {item.citation_id: item.exact_quote for item in release.permitted_citations})
+                    quote_repaired = True
+                elif code in {"CURRENT_OBJECT_MISSING_EXPLICIT_MATCH_LOG", "INVALID_ADDED_MEMORY_BINDING",
+                              "NEW_OR_RETAINED_OBJECT_MISSING_UPDATE_LOG"} and not log_repaired:
+                    repair_request = self._memory_log_repair_request(memory_request, candidate, bundle, code)
+                    repair_call = self._call(repair_request)
+                    body = repair_call.parsed_json
+                    if not isinstance(body, dict) or set(body) != {"update_log"} or not isinstance(body["update_log"], list):
+                        raise DevelopmentReplayError("MEMORY_LOG_REPAIR_OUTSIDE_SCOPE") from exc
+                    candidate = copy.deepcopy(candidate)
+                    candidate["update_log"] = body["update_log"]
+                    log_repaired = True
+                else:
+                    raise
+                memory_requests.append(repair_request)
+                memory_calls.append(repair_call)
+                candidate, final_patches = self._align_deterministic_update_types(candidate, bundle.previous_memory)
+                # Final labels are compared with the original model log, including after quote repair.
+                original_types = {item.get("update_id"): item.get("update_type")
+                                  for item in raw_candidate.get("update_log", []) if isinstance(item, dict)}
+                update_type_repairs = tuple({
+                    "component": item.get("component"), "previous_object_id": item.get("previous_object_id"),
+                    "current_object_id": item.get("current_object_id"),
+                    "model_update_type": original_types[item["update_id"]], "program_update_type": item["update_type"],
+                } for item in candidate["update_log"] if item.get("update_id") in original_types
+                  and original_types[item["update_id"]] in {"KEPT", "MODIFIED"}
+                  and item["update_type"] in {"KEPT", "MODIFIED"}
+                  and original_types[item["update_id"]] != item["update_type"])
+                if log_repaired:
+                    update_type_repairs = final_patches
+                memory_output_ref = self._store(
+                    candidate, "MEMORY-CANDIDATE-" + cp_id,
+                    revision_id="RECONSTRUCTED-" + repair_call.invocation_id)
+        return memory, tuple(memory_requests), tuple(memory_calls), update_type_repairs
+
+    def _execute_checkpoint(self, cp_id: str, previous: DevelopmentCheckpointResult | None,
+                            transition: CheckpointTransition | None,
+                            delta: Any) -> DevelopmentCheckpointResult:
+        release, packet, bundle = self._replay(cp_id, previous, transition)
+        memory, memory_requests, memory_calls, update_type_repairs = self._execute_memory(
+            cp_id, bundle, release, packet, delta)
         decision_request = self._request("DECISION", cp_id, bundle, packet, memory, None)
         decision_call = self._call(decision_request)
         decision = build_decision(
@@ -584,6 +660,9 @@ class DevelopmentTransitionRunner:
             "note": "Common source/output content is identical for F1/F2; only F2 adds traceable alignment entries. Independent preliminary judgments do not exist yet, so no FeedbackInputManifest is claimed.",
         }
 
+    def _receipt_metadata(self, before, after) -> dict[str, Any]:
+        return {}
+
     def execute(self, transition_id: str) -> DevelopmentTransitionResult:
         transition = next((
             item for item in self.harness.get_transitions(self.settings.episode_id)
@@ -634,12 +713,18 @@ class DevelopmentTransitionRunner:
             "episode_id": self.settings.episode_id,
             "transition_ref": object_ref(transition).model_dump(mode="json"),
             "requested_model": self.settings.model,
+            "execution_provenance": self.settings.execution_provenance,
             "provider_thinking": self.settings.provider_thinking,
             "provider_fresh_client_per_request": self.settings.provider_fresh_client_per_request,
             "inter_request_delay_seconds": self.settings.inter_request_delay_seconds,
             "logical_model_call_count": len(calls),
             "base_stage_call_count": 4,
-            "local_quote_repair_call_count": sum(len(item.calls) - 2 for item in (before, after)),
+            "local_quote_repair_call_count": sum("QUOTE_REPAIR" in request.output_contract
+                for item in (before, after) for request in item.requests),
+            "local_memory_log_repair_call_count": sum("MEMORY_LOG_BINDING_REPAIR" in request.output_contract
+                for item in (before, after) for request in item.requests),
+            "local_commitment_binding_repair_call_count": sum("COMMITMENT_BINDING_REPAIR" in request.output_contract
+                for item in (before, after) for request in item.requests),
             "local_programmatic_update_type_repair_count": sum(
                 len(item.update_type_repairs) for item in (before, after)),
             "local_programmatic_update_type_repairs": {
@@ -678,6 +763,7 @@ class DevelopmentTransitionRunner:
             "independent_review_status": "NOT_REVIEWED",
             "formal_analysis_eligibility": transition.analysis_eligibility,
             "development_only": True,
+            **self._receipt_metadata(before, after),
         }
         receipt_ref = self._store(receipt, "DEVELOPMENT-RECEIPT-" + self.settings.run_id)
         receipt["receipt_ref"] = receipt_ref.model_dump(mode="json")

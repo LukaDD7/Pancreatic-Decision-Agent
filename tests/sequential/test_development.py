@@ -383,3 +383,47 @@ def test_failed_model_call_leaves_failed_ledger_and_no_completion_receipt(tmp_pa
         assert receipt[0] == 0
     finally:
         repo.close()
+
+
+@pytest.mark.parametrize('change_clinical_object', [False, True])
+def test_eh_t6_001_later_quote_repair_realigns_update_types_against_final_objects(
+        tmp_path, change_clinical_object):
+    class LaterQuoteProvider(SyntheticTransitionProvider):
+        async def send_once(self, request):
+            observed = await super().send_once(request)
+            visible = json.loads(request.messages[-1].content)
+            if (request.output_contract == 'PDAC21_MEMORY_CANDIDATE_V1'
+                    and visible['previous_memory'] is not None):
+                body = json.loads(observed.raw_content)
+                body['evidence'][0]['exact_quote'] = '虚构但非原文的模型引文'
+                if change_clinical_object:
+                    body['evidence'][0]['reported_clinical_object'] = '虚构且实质改写的对象'
+                return ProviderObservation(
+                    status='SUCCESS', raw_content=canonical_json(body),
+                    provider_request_id='synthetic-later-quote', usage=observed.usage)
+            return observed
+
+    harness = EpisodeHarness(adapt_frozen_run(two_checkpoint_case(), None, POLICIES))
+    repo = repository(tmp_path)
+    provider = LaterQuoteProvider()
+    try:
+        result = DevelopmentTransitionRunner(
+            harness, settings(), repo, provider,
+            clock=lambda: '2026-11-29T00:00:00Z').execute(transition_id(harness))
+        expected_type = 'MODIFIED' if change_clinical_object else 'KEPT'
+        assert len(provider.requests) == 5
+        assert result.receipt['local_quote_repair_call_count'] == 1
+        assert result.receipt['local_programmatic_update_type_repair_count'] == int(change_clinical_object)
+        log = next(item for item in result.after.memory.update_log
+                   if item.component == 'E' and item.current_object_id == 'ME-1')
+        assert log.update_type == expected_type
+        final = json.loads(repo.artifacts.read(result.after.memory.raw_output_ref))
+        raw = json.loads(result.after.calls[0].raw_content)
+        assert raw['evidence'][0]['exact_quote'] == '虚构但非原文的模型引文'
+        assert final['evidence'][0]['exact_quote'] == result.before.memory.evidence[0].exact_quote
+        assert final['evidence'][0]['reported_clinical_object'] == raw['evidence'][0]['reported_clinical_object']
+        assert final['beliefs'] == raw['beliefs']
+        assert final['uncertainties'] == raw['uncertainties']
+        assert result.after.decision.completeness_receipt.status == 'PASS'
+    finally:
+        repo.close()

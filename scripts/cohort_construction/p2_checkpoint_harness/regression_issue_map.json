@@ -228,8 +228,13 @@
       "problem": "SCALE-01 relations-r4 finally recorded ten valid edges but recovery sessions repeated the complete candidate-list and spill reads, spending the remaining attempts before useful continuation. Repeated source/unit metadata made the list unnecessarily large.",
       "change_type": "relation_recovery_continuation_and_list_payload",
       "real_counterexample": {
-        "case_id": "SCALE-01", "run": "relations-r4", "recorded_relations": 10,
-        "provider_requests": 37, "transport_reasons": ["TRANSPORT_ERROR"],
+        "case_id": "SCALE-01",
+        "run": "relations-r4",
+        "recorded_relations": 10,
+        "provider_requests": 37,
+        "transport_reasons": [
+          "TRANSPORT_ERROR"
+        ],
         "recovery_relation_writes": 0
       },
       "implementation": "Recovery now updates self.relations after each attempt and supplies durable endpoint/relation pairs to the next prompt. Candidate list drops duplicate discovery unit/source metadata while preserving origin identifiers and exact spans. No change to clinical relation semantics.",
@@ -243,7 +248,9 @@
       "problem": "SCALE-01 relations-r5 completed with 39 edges, but source-level citations allowed an evidence relation to cite unrelated findings from the same report instead of the candidate evidence span; unverified candidate spans could also be organized. One supported evidence_used claimed chest CT pneumonia/effusion supported albumin supplementation without an actual endpoint match.",
       "change_type": "endpoint_span_relation_verification",
       "real_counterexample": {
-        "case_id": "SCALE-01", "run": "relations-r5", "relations": 39,
+        "case_id": "SCALE-01",
+        "run": "relations-r5",
+        "relations": 39,
         "counterexample_source": "EA-c078109bc205f04f",
         "counterexample_target": "EV-22717a2b3ca8184b",
         "observation": "引文属于同一报告但与白蛋白处置无直接关联，不能作为supported关系。"
@@ -302,7 +309,9 @@
         "units_recorded": 9,
         "units_not_run": 28,
         "transport_attempts": 3,
-        "reason_codes": ["TRANSPORT_ERROR"],
+        "reason_codes": [
+          "TRANSPORT_ERROR"
+        ],
         "private_summary": "private/p2_harness_live_20261109/SCALE-01-r5/summary.json"
       },
       "required_tests": [
@@ -321,7 +330,9 @@
         "stop": "format_failed",
         "content_characters": 20143,
         "complete_tool_calls_in_prefix": 162,
-        "complete_tool_names": ["compare_clocks"],
+        "complete_tool_names": [
+          "compare_clocks"
+        ],
         "registry_max_batch": 16,
         "relations_recorded": 0,
         "private_summary": "private/p2_harness_live_20261109/SCALE-01-r6/summary.json"
@@ -380,7 +391,11 @@
         "case_id": "SCALE-01",
         "run": "r7",
         "status": "COMPLETE",
-        "candidate_event_ids": ["EV-5bd1f1336a5143de", "EV-cc8d277012dec213", "EV-ef6d94f730e14564"],
+        "candidate_event_ids": [
+          "EV-5bd1f1336a5143de",
+          "EV-cc8d277012dec213",
+          "EV-ef6d94f730e14564"
+        ],
         "observation": "Two atomic admission-plan proposals and one combined proposal were labelled same_event but flattened into one process without retaining an explicit duplicate-candidate group.",
         "private_summary": "private/p2_harness_live_20261109/SCALE-01-r7/summary.json"
       },
@@ -459,7 +474,11 @@
         "case_id": "SCALE-01",
         "run": "r9",
         "stage": "discovery_and_ordering",
-        "unit_ids": ["TU0b82d493873e74b5a41b", "TU0b10b64675c3e7c79af7", "TUffa2de7642f535886ae1"],
+        "unit_ids": [
+          "TU0b82d493873e74b5a41b",
+          "TU0b10b64675c3e7c79af7",
+          "TUffa2de7642f535886ae1"
+        ],
         "observation": "Ordering read some imaging findings but did not read their complete units or the later report explicitly cited by a subsequent decision. It used no evidence_comparison_previous relation; the old proposal schema lacked evidence-specific fields.",
         "private_sessions": "private/p2_harness_live_20261109/SCALE-01-r9/session/sessions/"
       },
@@ -507,7 +526,10 @@
       "real_counterexample": {
         "case_id": "SCALE-01",
         "run": "r9",
-        "event_ids": ["EV-8a8f22df05f6aa1e", "EV-c6c06e59c4619afb"],
+        "event_ids": [
+          "EV-8a8f22df05f6aa1e",
+          "EV-c6c06e59c4619afb"
+        ],
         "observation": "Comparable ward-round actions were split or grouped inconsistently; execution wording supplied a management question without a documented choice moment; a scope=no proposal was not demoted.",
         "private_result": "private/p2_harness_live_20261109/SCALE-01-r9/case_result.json"
       },
@@ -532,7 +554,10 @@
       "change_type": "same_exam_time_and_placeholder_content_audit",
       "real_counterexample": {
         "case_id": "SCALE-06",
-        "event_ids": ["EA-ce7adf4b4441a0ad", "EA-8eb24374e2c9b4d4"],
+        "event_ids": [
+          "EA-ce7adf4b4441a0ad",
+          "EA-8eb24374e2c9b4d4"
+        ],
         "observation": "The two events have the same exam time and report times 23 seconds apart; the latter is placeholder-only. Same-time identity alone does not prove that the reports are the same clinical event or version."
       },
       "positive_control": "Distinct events with a shared exam timestamp retain their IDs and source clocks while receiving an explicit review flag. Placeholder text is identified without deleting the source.",
@@ -772,8 +797,20 @@
       "problem": "Optional open actions and acquisition/report/operation conflict review needed multi-case fresh-run stability evidence rather than a single SCALE-01 result or frozen-Discovery replay.",
       "change_type": "five_case_fresh_full_pipeline_live_stability_validation",
       "real_counterexample": {
-        "cases": ["SCALE-01", "SCALE-02", "SCALE-05", "SCALE-06", "SCALE-09"],
-        "runs": ["live-r51/SCALE-01-fresh", "live-r52/SCALE-02", "live-r52/SCALE-05", "live-r52/SCALE-06", "live-r52/SCALE-09"],
+        "cases": [
+          "SCALE-01",
+          "SCALE-02",
+          "SCALE-05",
+          "SCALE-06",
+          "SCALE-09"
+        ],
+        "runs": [
+          "live-r51/SCALE-01-fresh",
+          "live-r52/SCALE-02",
+          "live-r52/SCALE-05",
+          "live-r52/SCALE-06",
+          "live-r52/SCALE-09"
+        ],
         "observation": "All five fresh runs completed 314 Discovery units and adjudication with 1665 requests and 20337892 tokens, no unfinished units, transport recoveries or adjudication attempt problems, and conserved management/diagnostic migrations. The five previews contain 9, 17, 19, 6 and 15 CPs respectively (66 total); 215 null-action submissions were accepted without action gate errors."
       },
       "positive_control": "SCALE-01 and SCALE-06 each required review of a preoperatively acquired but postoperatively reported diagnostic source even with an empty reference action; the Agent read the diagnostic and operative originals, removed independent CP status and conserved the report as context. SCALE-09 retained an after-arrival contrast-CT CP with no reference action.",
@@ -794,7 +831,12 @@
       "real_counterexample": {
         "case_id": "SCALE-05",
         "run": "live-r52/SCALE-05",
-        "checkpoint_ids": ["CP-M-e2dd7ea92330b0769281", "CP-M-f05fff33222ff133c9e2", "CP-M-587039443c0fb8d586d1", "CP-M-6f65c6c887524f9d1cca"],
+        "checkpoint_ids": [
+          "CP-M-e2dd7ea92330b0769281",
+          "CP-M-f05fff33222ff133c9e2",
+          "CP-M-587039443c0fb8d586d1",
+          "CP-M-6f65c6c887524f9d1cca"
+        ],
         "observation": "Two RETAIN submissions were rejected by UNORDERED_CANDIDATE_STATE_REQUIRES_REVIEW; the accepted REVIEW results all cited the same red-cell report and retained four independent candidates. Same-clock ordering cannot be inferred, but same-clock semantic support does not require an ordering claim."
       },
       "positive_control": "A same-clock retained or review CP can be the automatic comparator for SUPPORT_ONLY; a later CP also sees a strictly earlier REVIEW CP. The context exposes all same-clock candidate/source indexes and the current plus management-comparator originals must be fully delivered. Offline projection conserves same-clock SUPPORT migrations independent of adjudication item order and mixed-precision clock representation.",
@@ -818,8 +860,15 @@
       "problem": "New evidence alone was previously sufficient to retain a management checkpoint. Repeated plans or execution notes could therefore become independent CPs despite no substantive reassessment. During the first fresh SCALE-05 validation, a repeated external-MRI quote with incorrect manual offsets also caused 59 identical rejected submissions and exhausted the 100-step adjudication budget.",
       "change_type": "substantive_reassessment_double_gate_context_evidence_carryover_and_unique_quote_guidance",
       "real_counterexample": {
-        "cases": ["SCALE-05", "SCALE-09"],
-        "runs": ["live-r55/SCALE-05", "live-r56/SCALE-05", "live-r55/SCALE-09"],
+        "cases": [
+          "SCALE-05",
+          "SCALE-09"
+        ],
+        "runs": [
+          "live-r55/SCALE-05",
+          "live-r56/SCALE-05",
+          "live-r55/SCALE-09"
+        ],
         "observation": "Fresh full-pipeline runs identified new laboratory or imaging evidence in documents that only repeated established plans. The first SCALE-05 r55 run remained INCOMPLETE and is retained as a failure receipt; after unique-context quote guidance, fresh r56 completed without adjudication attempt problems."
       },
       "positive_control": "RETAIN_CP+NEW_EVIDENCE_ROUND requires both new evidence and substantive reassessment. CONTEXT_ONLY+NEW_EVIDENCE_ROUND advances the evidence timeline without creating an independent CP. A later substantive reassessment can carry continuous or same-clock context evidence using original source IDs; external or unclear-source evidence retains specific review tags. Offline projection reconnects the next independent CP to the last retained comparator without backfilling later evidence.",
@@ -877,6 +926,273 @@
       ],
       "status": "fresh_r61_SCALE09_full_pipeline_and_adversarial_audit_validated",
       "limitations": "Fresh r61 SCALE-09 completed all 60 Discovery units and all 15 management adjudications with 356 real requests, 6380339 tokens, no unfinished work or attempt problems. The former blocking 2023-05-26 consultation/transfer CP was correctly SUPPORT_ONLY+SAME_ROUND_SUPPORT rather than false uncertainty, and later management adjudications completed. The 13-CP preview passed browser traversal and all source, migration and privacy checks. Full Harness passed 509 tests and default tests passed 171. Two adversarial review rounds found false uncertainty and mixed-precision guidance errors; both were corrected before the final no-blocking-review and fresh run. The failed r60 result remains excluded. Nine completed cases were not rerun because their accepted submissions did not encounter this recovery path; the preview records the r61 prompt revision used only for SCALE-09. This is recovery validation, not clinical confirmation."
+    },
+    {
+      "id": "EH-T6-001",
+      "problem": "A later-CP invalid quote is first normalized from KEPT to MODIFIED. Quote-only repair can restore the exact previous object, but the runner used the pre-repair label and then rejected the repaired object as MEMORY_UPDATE_TYPE_DOES_NOT_MATCH_OBJECTS.",
+      "first_observed_stage": "development_memory_post_quote_repair_validation",
+      "root_cause_layer": "development_runner_repair_and_deterministic_update_contract_order",
+      "change_type": "technical_repair_state_reconciliation",
+      "implementation": "Apply the bounded quote repair to the original model candidate, then recompute KEPT/MODIFIED from the final objects and record only final model-to-program label differences.",
+      "synthetic_counterexample": "Only the later-CP quote is invalid; repairing it restores byte-identical prior evidence. Before repair this fails after four provider requests; the corrected runner completes in five total calls with KEPT and zero final label patches.",
+      "positive_control": "A simultaneous change to reported_clinical_object remains MODIFIED after quote repair; original model bytes and all clinical fields are retained.",
+      "negative_control": "Invalid line intervals, unknown citation bindings and extra clinical repair fields still fail after one bounded repair.",
+      "required_tests": [
+        "tests/sequential/test_development.py::test_eh_t6_001_later_quote_repair_realigns_update_types_against_final_objects",
+        "tests/sequential/test_development.py::test_invalid_quote_line_interval_is_rejected_after_one_bounded_repair",
+        "tests/sequential/test_development.py::test_quote_repair_cannot_select_lines_from_another_citation",
+        "tests/sequential/test_development.py::test_quote_repair_cannot_add_clinical_or_memory_content"
+      ],
+      "status": "synthetic_end_to_end_verified_no_new_real_model_run",
+      "limitations": "This is a deterministic harness defect. Accepted r19 has no quote repair and is not changed or rerun; no clinical fact, cohort membership, Episode, CP or research-release rule changes."
+    },
+    {
+      "id": "EH-T6-002",
+      "problem": "run_development_transition.py passed the frozen migration report code_commit to the producers of newly executed Memory/Decision and transition artifacts. Accepted r19 therefore stores 40bf41f9+episode-harness-worktree as its execution producer code, rather than an independently captured execution revision.",
+      "first_observed_stage": "development_artifact_producer_provenance",
+      "root_cause_layer": "cli_migration_origin_to_execution_settings_adapter",
+      "change_type": "execution_provenance_binding",
+      "implementation": "Keep the migration origin for frozen CP reconstruction. Independently capture execution Git HEAD, source-file hashes and their aggregate, code dirty state and migration-report byte hash; bind this manifest into settings/config and preflight, completion or failure receipts. Unknown Git identity stays null.",
+      "real_counterexample": {
+        "run": "private/pdac-episode-harness-scale05-live-20261129-r19",
+        "observed_producer_code_commit": "40bf41f9+episode-harness-worktree",
+        "scope": "The six sealed Memory/Decision/transition objects and their storage hashes verify. The defect is their execution-code attribution; historical files are retained."
+      },
+      "synthetic_counterexample": "A frozen migration from FROZEN-MIGRATION-CODE is replayed by ACTUAL-EXECUTION-COMMIT; new outputs must use the latter while reconstructed release producers retain the former.",
+      "positive_control": "The new execution revision is visible in the next Memory request and all four locked Memory/Decision artifacts, with source and report hashes in the completion receipt.",
+      "negative_control": "A source-byte change changes the execution digest; unavailable Git identity remains null. Preflight reads no credentials or provider, and a failed provider leaves no completion receipt.",
+      "required_tests": [
+        "tests/sequential/test_development_entrypoint.py::test_eh_t6_002_cli_binds_new_outputs_to_execution_code_and_retains_migration_origin",
+        "tests/sequential/test_development_entrypoint.py::test_eh_t6_002_preflight_records_provenance_without_provider_calls",
+        "tests/sequential/test_development_entrypoint.py::test_eh_t6_002_source_manifest_changes_with_runtime_bytes_and_keeps_unknown_git_unknown",
+        "tests/sequential/test_development_entrypoint.py::test_eh_t6_002_failure_retains_execution_origin_and_no_completion_receipt"
+      ],
+      "status": "real_execution_provenance_verified_and_exact_runtime_sources_archived",
+      "limitations": "No execution hash is retroactively assigned to r1-r19. This change does not establish actual available_at, independent clinical review or formal research eligibility.",
+      "additional_execution_evidence": "Final Z r7 and Critic r5 use independently captured execution identity and source hashes; exact recorded runtime source files are archived. Historical r19 identity is not retroactively reassigned."
+    },
+    {
+      "id": "EH-A-001",
+      "problem": "The generic Z path had no complete real-Harness four-condition driver, always constructed full Memory, and serialized the full previous_memory into Decision requests even when current-memory components were disabled. The generic domain graph also required a human submission after every successful CP.",
+      "root_cause_layer": "experiment_condition_to_actual_model_input_and_development_execution_contract",
+      "change_type": "end_to_end_development_condition_execution",
+      "implementation": "A four-condition consumer reuses the existing DevelopmentTransitionRunner and source/frozen-transition preparation. Component contracts constrain the Memory producer and both current/previous Decision inputs. Z0 locks Decision before an isolated measurement. Candidate Harness DeltaE is withheld from model perception requests. Independent condition namespaces, planned rows, costs and failures are persisted.",
+      "synthetic_counterexample": "Two CPs must complete under Z0/Z1/Z2/Z3 from actual Harness development releases, producing sixteen provider calls without creating any review assignment. A disabled B emitted by Z1 is rejected rather than silently dropped.",
+      "positive_control": "All eight planned CP-condition units finish with complete plans, same packet hashes and four distinct namespaces; Z0 measurement never enters current or later Decision input.",
+      "negative_control": "A failed condition stays in the eight-row denominator while independent conditions can finish. No development success creates clinical Reference or formal release.",
+      "required_tests": [
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_001_four_conditions_run_complete_harness_model_state_and_artifact_chain",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_001_failure_remains_in_planned_denominator_and_other_conditions_finish",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_001_disabled_model_component_is_rejected_not_silently_removed"
+      ],
+      "status": "real_z_r7_four_conditions_completed_8_of_8",
+      "additional_execution_evidence": "One real development patient/transition, 18 provider calls including two bounded repairs, no cache hits, same packets, no clinical reference."
+    },
+    {
+      "id": "EH-A-002",
+      "problem": "build_condition_decision_input required RELEASED even for explicitly authorized MODEL_DEVELOPMENT DRAFT packets. This disagreed with prepare_replay and prevented the existing development Harness from feeding Z conditions.",
+      "root_cause_layer": "downstream_consumer_development_vs_formal_release_gate",
+      "change_type": "explicit_development_permission_contract",
+      "implementation": "An explicit development_only argument admits only MODEL_DEVELOPMENT drafts/review-required packets. The default remains formal and DOCTOR_REVIEW is always refused.",
+      "synthetic_counterexample": "The same DRAFT development release fails by default and succeeds only through the explicit development path.",
+      "positive_control": "The complete Z suite consumes real Harness development packets without changing their status.",
+      "negative_control": "Doctor packets remain refused and no formal eligibility is inferred.",
+      "required_tests": [
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_002_development_draft_never_becomes_formal_or_doctor_release",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_001_four_conditions_run_complete_harness_model_state_and_artifact_chain",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_003_decision_binding_faults_fail_in_the_complete_suite",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_003_decision_quote_repair_preserves_the_plan_and_original_model_output"
+      ],
+      "status": "real_development_packet_consumption_verified_formal_gate_regression_passed",
+      "additional_execution_evidence": "All eight real development CP-condition units complete through explicit development permission; formal and doctor releases retain independent gates."
+    },
+    {
+      "id": "EH-A-003",
+      "problem": "The old Decision builder bound evidence and uncertainties only to supplied Memory. Removing U for Z0/Z1/Z2 then made a valid HOLD output impossible to bind without re-injecting hidden U.",
+      "root_cause_layer": "decision_output_source_binding_vs_memory_input_ablation",
+      "change_type": "source_bound_decision_output_context",
+      "implementation": "Decision may emit source-bound local_evidence and local_uncertainties as its own outputs. These are validated and persisted in a Decision-only context for plan/commitment binding, never supplied as a hidden Memory input. The normal build_decision validator is reused.",
+      "synthetic_counterexample": "At the first CP every condition returns a complete HOLD plan. Z0 receives no structured Memory and Z1/Z2 receive no U, while their own source-bound output questions support the same required plan contract.",
+      "positive_control": "Plans and inherited commitments bind to persisted Decision output contexts. Memory snapshots remain representation/probe outputs with explicit scope.",
+      "negative_control": "Duplicate Memory IDs, non-permitted quotes and unknown local uncertainty evidence fail. Quote-only repair cannot change a clinical object or plan.",
+      "required_tests": [
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_001_four_conditions_run_complete_harness_model_state_and_artifact_chain"
+      ],
+      "status": "real_decision_source_bindings_verified_with_synthetic_negative_controls",
+      "additional_execution_evidence": "Final Z r7 Decision source bindings and context hashes verify. Invalid references and duplicate/rewritten quotes retain fail-closed counterexamples."
+    },
+    {
+      "id": "EH-A-004",
+      "problem": "First real four-condition run stopped because Z1/Z2 generated forbidden U objects and Z0/Z3 used predicate_combination=SINGLE. Serialized Memory requests retained a complete U schema for disabled U; Decision requests listed commitment field names without their enum contract.",
+      "first_observed_stage": "real_development_z_suite_domain_validation",
+      "root_cause_layer": "serialized_producer_component_and_commitment_prompt_contract",
+      "change_type": "prompt_contract_synchronization_without_validator_relaxation",
+      "real_counterexample": {
+        "run": "private/pdac-z-suite-scale05-live-20261129-r1",
+        "completed_cp_condition_count": 0,
+        "planned_cp_condition_count": 8,
+        "provider_calls": 6,
+        "all_failures_retained": true
+      },
+      "implementation": "Explicit disabled-field empty-array contracts replace disabled component schemas; both development Decision consumers reuse the commitment candidate schema from the same model enforced by build_decision. Single-predicate commitments use ALL. No candidate output is silently pruned or enum-remapped.",
+      "positive_control": "All serialized requests expose enabled/disabled fields and the exact ALL/ANY enum; the complete four-condition synthetic chain finishes.",
+      "negative_control": "Real SINGLE pattern remains rejected. Forbidden component objects still fail validation.",
+      "required_tests": [
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_004_live_failure_contracts_are_explicit_in_every_serialized_request",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_004_live_single_predicate_enum_failure_is_still_rejected",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_001_disabled_model_component_is_rejected_not_silently_removed"
+      ],
+      "status": "real_final_z_suite_completed_without_disabled_components_or_invalid_enum",
+      "additional_execution_evidence": "All four final conditions complete with explicit schemas. Original r1 invalid U and SINGLE responses remain retained."
+    },
+    {
+      "id": "EH-A-005",
+      "problem": "Real r3 Z3 changed only existing commitment evidence/uncertainty dependencies without explicit supersession. The request carried the complete old object but no directly copyable ArtifactRef catalog or dependency-revision instruction.",
+      "first_observed_stage": "later_cp_decision_commitment_validation",
+      "root_cause_layer": "locked_commitment_reference_exposure_in_model_request",
+      "change_type": "explicit_reference_catalog_and_revision_contract",
+      "real_counterexample": {
+        "run": "private/pdac-z-suite-scale05-live-20261129-r3/Z3",
+        "error": "CONDITION_REVISION_MUST_EXPLICITLY_SUPERSEDE_LOCKED_HASH",
+        "completed_other_conditions": [
+          "Z0",
+          "Z1",
+          "Z2"
+        ]
+      },
+      "implementation": "Supply exact locked commitment ArtifactRefs and explicitly include dependency-ID changes in the revision contract; do not rewrite model commitments or loosen supersession validation.",
+      "positive_control": "Later requests contain the same sealed commitment hashes enforced by build_decision.",
+      "negative_control": "Unjustified changes remain rejected by existing locked-condition tests.",
+      "required_tests": [
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_005_later_decision_receives_exact_locked_commitment_refs"
+      ],
+      "status": "real_final_z_completed_exact_commitment_catalog_verified",
+      "additional_execution_evidence": "Final later-CP requests expose exact old commitment refs. Clinical acceptance is not inferred from successful supersession parsing."
+    },
+    {
+      "id": "EH-A-006",
+      "problem": "After explicit schema and reference catalogs, real r4 Z0/Z1 still omitted supersession metadata for changed commitments. The pipeline had no bounded contract-feedback path and stopped the full condition despite an otherwise parseable model plan.",
+      "first_observed_stage": "real_later_cp_decision_supersession_validation",
+      "root_cause_layer": "model_contract_noncompliance_and_missing_bounded_validation_feedback",
+      "change_type": "one_model_revision_binding_repair_without_clinical_content_change",
+      "real_counterexample": {
+        "run": "private/pdac-z-suite-scale05-live-20261129-r4",
+        "completed_conditions": [
+          "Z3",
+          "Z2"
+        ],
+        "failed_conditions": [
+          "Z1",
+          "Z0"
+        ]
+      },
+      "implementation": "One additional model call may supply only supersedes_commitment_ref and revision_reason for exact invalid commitment IDs. All plan, source, predicate and dependency fields remain locked. Original and repair responses are kept; strict build_decision runs again. No second repair. Calls are counted as format/contract repair in the common budget. Real r5 also showed a semantic-identical commitment falsely labelled a revision. The same one-call scope can explicitly return both metadata fields null; the model cannot change any semantic field.",
+      "positive_control": "A missing binding completes after one real gateway/provider feedback call; final candidate differs only in two permitted metadata fields.",
+      "negative_control": "Extra clinical repair fields, wrong refs, duplicate IDs or missing revisions fail. Z0 never performs its next measurement after an invalid Decision.",
+      "required_tests": [
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_006_binding_feedback_call_changes_only_revision_metadata_and_revalidates",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_006_binding_feedback_cannot_modify_clinical_fields",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_006_identical_commitment_spurious_revision_requires_model_metadata_clearance"
+      ],
+      "status": "synthetic_bounded_binding_repair_verified_real_final_z_completed_without_trigger",
+      "additional_execution_evidence": "Both binding-error patterns have full synthetic regressions. The final real run did not trigger this specific commitment-metadata feedback path; no real-path trigger is claimed."
+    },
+    {
+      "id": "EH-B-001",
+      "problem": "Critic preparation alone provided no real F0/F1/F2 execution, independently locked preliminary judgments or complete object-level change consumption. Whole-object alignments could not exercise evidence, cognition, action and commitment consumers.",
+      "root_cause_layer": "downstream_critic_execution_and_content_representation_contract",
+      "change_type": "real_source_bound_critic_development_consumer",
+      "implementation": "Reuse sealed Memory/Decision artifacts and Harness packets. Build permitted per-side source/model atoms once, plus absence-from-snapshot sentinels. F1/F2 receive identical content; F2 alone receives exact-ID/content and candidate Harness DeltaE relations. Each condition first makes a distinct current-source-only preliminary call, then proposes source-bound FeedbackClaims in its own namespace. Clinical claims remain pending independent review and never auto-repair or train.",
+      "positive_control": "A full Harness/model source replay loads by storage and sealed hashes, then makes six Critic provider calls and writes validated claims with three independent preliminary locks.",
+      "negative_control": "Unseen targets/sources fail; zero claims is valid; no fabricated VerificationRecord, doctor Reference, clinical score, repair or learning.",
+      "required_tests": [
+        "tests/sequential/test_critic_live_chain.py::test_eh_b_001_full_source_to_independent_preliminary_and_three_critic_conditions",
+        "tests/sequential/test_critic_live_chain.py::test_eh_b_001_critic_cannot_bind_claims_to_unseen_outputs_or_sources",
+        "tests/sequential/test_critic_live_chain.py::test_eh_b_001_zero_claims_is_valid_and_does_not_fabricate_repair_or_learning"
+      ],
+      "status": "real_final_critic_r5_three_conditions_completed",
+      "additional_execution_evidence": "Final Critic consumes final Z r7/Z3; all three conditions complete with six real calls, 19 claims, same F1/F2 content and 59 F2 relations."
+    },
+    {
+      "id": "EH-B-002",
+      "problem": "First real Critic run emitted enum arrays, parent-style pointers into scalar PLAN atoms, and self-targeted preliminary judgments. All six calls succeeded but no condition passed domain validation.",
+      "first_observed_stage": "real_critic_claim_validation",
+      "root_cause_layer": "critic_wire_schema_and_target_scope_contract",
+      "change_type": "explicit_response_schema_named_plan_atoms_and_review_target_catalog",
+      "real_counterexample": {
+        "run": "private/pdac-critic-suite-scale05-live-20261129-r1",
+        "completed_conditions": 0,
+        "provider_calls": 6
+      },
+      "implementation": "Expose a complete response JSON Schema with enum strings and allowed model-output target IDs. PLAN atoms wrap the actual named field. Exclude snapshot-absence sentinels from F0 and source-only preliminary inputs. Locked preliminary judgments remain context, not critic targets. Real r2 F0/F2 used bare field names instead of JSON pointers. The response schema now states a pointer pattern and literal examples; bare paths still fail.",
+      "positive_control": "Full three-condition source/model chain uses explicit legal values and exact model-output target IDs.",
+      "negative_control": "Unseen targets/sources remain rejected; preliminary IDs are outside the target enum; all original raw outputs remain retained.",
+      "required_tests": [
+        "tests/sequential/test_critic_live_chain.py::test_eh_b_002_real_failure_wire_schema_and_current_only_scope_are_explicit",
+        "tests/sequential/test_critic_live_chain.py::test_eh_b_001_critic_cannot_bind_claims_to_unseen_outputs_or_sources"
+      ],
+      "status": "real_final_critic_r5_wire_and_target_contracts_verified",
+      "additional_execution_evidence": "Final target scope, string enums and JSON pointers validate; F0 source scope excludes synthetic absence sentinels."
+    },
+    {
+      "id": "EH-A-007",
+      "problem": "Real r6 Z2 emitted ADDED+previous_object_id=null for reused evidence IDs. After quote repair, strict memory matching rejected CURRENT_OBJECT_MISSING_EXPLICIT_MATCH_LOG. The pipeline lacked a producer log-feedback path.",
+      "first_observed_stage": "later_cp_memory_object_alignment_validation",
+      "root_cause_layer": "model_log_binding_noncompliance_and_missing_bounded_feedback",
+      "change_type": "one_model_log_only_repair_with_locked_clinical_arrays",
+      "real_counterexample": {
+        "run": "private/pdac-z-suite-scale05-live-20261129-r6/Z2",
+        "completed_other_conditions": [
+          "Z0",
+          "Z1",
+          "Z3"
+        ]
+      },
+      "implementation": "One model feedback call may replace only update_log, receiving locked current object arrays and prior memory. Exact source/object validators run again, one quote repair and one log repair maximum, all requests counted. Clinical E/B/U objects and IDs cannot change.",
+      "positive_control": "All four conditions finish after a reused-ID log defect with one counted producer-feedback call each.",
+      "negative_control": "A feedback response containing any clinical array is rejected; no repeated unbounded retry or silent clinical correction.",
+      "required_tests": [
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_007_reused_id_added_log_gets_one_model_log_feedback_without_object_change",
+        "tests/sequential/test_ablation_live_chain.py::test_eh_a_007_memory_log_feedback_cannot_replace_clinical_arrays",
+        "tests/sequential/test_development.py::test_eh_t6_001_later_quote_repair_realigns_update_types_against_final_objects"
+      ],
+      "status": "real_z_r7_z2_memory_log_feedback_completed",
+      "additional_execution_evidence": "The actual final Z2 run used one log-only real model feedback call, preserved E/B/U content and passed strict downstream checks."
+    },
+    {
+      "id": "EH-B-003",
+      "problem": "Learning Critic can incorrectly claim non-verbatim quotes even after exact source validation; generated claims must not self-authorize repair or learning. A durable independent literal-verification consumer was missing.",
+      "root_cause_layer": "post_critic_source_verification_and_feedback_release_contract",
+      "change_type": "independent_program_literal_predicate_verification_only",
+      "implementation": "A separate program verifies only FACT+QUOTE_NOT_VERBATIM or UNKNOWN_CITATION_ID. It binds the actual request and raw claim to sealed saved Memory and same-side permitted citations, verifies storage/content hashes, ignores Critic rationale, and writes independent SUPPORTED/REFUTED records. Clinical or semantic claims remain pending.",
+      "positive_control": "Source-valid quotes produce REFUTED even when the Critic requests correction, through a complete synthetic source→Critic→verification chain.",
+      "negative_control": "Clinical claims cannot receive a program clinical verdict; no automatic repair, learning, RSI or fabricated expert reference.",
+      "required_tests": [
+        "tests/sequential/test_critic_live_chain.py::test_eh_b_003_literal_verifier_reads_locked_sources_and_refutes_false_quote_claims",
+        "tests/sequential/test_critic_live_chain.py::test_eh_b_003_clinical_claims_remain_pending_without_program_clinical_verdict"
+      ],
+      "status": "real_final_literal_verification_refuted_2_pending_17",
+      "additional_execution_evidence": "Final independently checked source predicates refute two false quote claims. Seventeen semantic/clinical claims remain pending; no clinical verdict or learning is fabricated."
+    },
+    {
+      "id": "EH-B-004",
+      "problem": "Real final-source Critic r4 F0 filled defect_type with the feedback_kind value CLINICAL_EVALUATION. Strict domain validation stopped that condition. The same source chain F1/F2 completed, and failures remain retained.",
+      "first_observed_stage": "real_critic_claim_dictionary_validation",
+      "root_cause_layer": "model_metadata_noncompliance_and_missing_bounded_feedback",
+      "change_type": "one_model_metadata_only_validation_feedback",
+      "real_counterexample": {
+        "run": "private/pdac-critic-suite-scale05-live-20261129-r4/F0",
+        "error": "CRITIC_DEFECT_TYPE_NOT_IN_DRAFT_DICTIONARY"
+      },
+      "implementation": "One additional real model call may change only defect_type, feedback_kind and field_path for the fixed ordered claim IDs. Claim text, target, source evidence, expected change and claim count remain locked. All three conditions use the same three-request cap. Strict validation reruns after feedback; no second repair. Claims are stored only after the entire candidate validates.",
+      "positive_control": "All three conditions finish after the exact invalid metadata pattern in a full source→preliminary→Critic→feedback chain.",
+      "negative_control": "A feedback response modifying claim text or any other semantic field fails. Unseen source/target errors are never repaired by this path.",
+      "required_tests": [
+        "tests/sequential/test_critic_live_chain.py::test_eh_b_004_metadata_feedback_preserves_claim_and_target_content",
+        "tests/sequential/test_critic_live_chain.py::test_eh_b_004_metadata_feedback_cannot_rewrite_claim_text"
+      ],
+      "status": "real_failed_response_metadata_replay_completed",
+      "additional_execution_evidence": "One new real model call repaired the actual r4/F0 failed metadata for 11 fixed claims. Text, targets, evidence and counts stayed locked. This is a separate metadata replay, not 11 new feedback claims or a clinical evaluation."
     }
   ]
 }

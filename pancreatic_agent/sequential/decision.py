@@ -19,6 +19,24 @@ from pancreatic_agent.contracts.pdac_v21.memory_decision import (
 from .contracts import canonical_sha256, seal, validate_object, verify_sealed
 from .replay import ReplayBundle, object_ref
 
+COMMITMENT_CANDIDATE_FIELDS = (
+    "commitment_id", "depends_on_evidence_ids", "depends_on_uncertainty_ids",
+    "constrained_next_step", "original_expression", "predicates", "predicate_combination",
+    "on_satisfied", "on_not_satisfied", "on_undetermined", "supersedes_commitment_ref",
+    "revision_reason",
+)
+
+
+def commitment_candidate_schema() -> dict[str, Any]:
+    """Expose the same commitment fields/enums that build_decision validates."""
+    schema = ConditionCommitment.model_json_schema()
+    return {
+        "type": "object", "additionalProperties": False,
+        "properties": {key: schema["properties"][key] for key in COMMITMENT_CANDIDATE_FIELDS},
+        "required": [key for key in schema["required"] if key in COMMITMENT_CANDIDATE_FIELDS],
+        "$defs": schema.get("$defs", {}),
+    }
+
 
 class DecisionValidationError(ValueError):
     pass
@@ -121,12 +139,7 @@ def build_decision(
     })[:24]
     active: dict[str, ConditionCommitment] = dict(old_by_id)
     for body in commitment_candidates:
-        allowed_fields = {
-            "commitment_id", "depends_on_evidence_ids", "depends_on_uncertainty_ids",
-            "constrained_next_step", "original_expression", "predicates",
-            "predicate_combination", "on_satisfied", "on_not_satisfied", "on_undetermined",
-            "supersedes_commitment_ref", "revision_reason",
-        }
+        allowed_fields = set(COMMITMENT_CANDIDATE_FIELDS)
         if not isinstance(body, dict) or not set(body).issubset(allowed_fields):
             raise DecisionValidationError("CONDITION_CANDIDATE_CONTAINS_RESERVED_OR_UNKNOWN_FIELD")
         commitment_id = body["commitment_id"]
@@ -215,11 +228,11 @@ def build_decision(
         raise DecisionValidationError("PLAN_UNCERTAINTY_REFERENCE_UNKNOWN")
     if not set(plan.supporting_evidence_refs).issubset(evidence_ids):
         raise DecisionValidationError("PLAN_EVIDENCE_REFERENCE_UNKNOWN")
-    for value in final_commitments:
-        verify_sealed(value)
-        if not set(value.depends_on_evidence_ids).issubset(evidence_ids):
+    for commitment in final_commitments:
+        verify_sealed(commitment)
+        if not set(commitment.depends_on_evidence_ids).issubset(evidence_ids):
             raise DecisionValidationError("COMMITMENT_EVIDENCE_REFERENCE_UNKNOWN")
-        if not set(value.depends_on_uncertainty_ids).issubset(uncertainty_ids):
+        if not set(commitment.depends_on_uncertainty_ids).issubset(uncertainty_ids):
             raise DecisionValidationError("COMMITMENT_UNCERTAINTY_REFERENCE_UNKNOWN")
     if set(plan.commitment_ids) != {value.commitment_id for value in final_commitments}:
         raise DecisionValidationError("PLAN_COMMITMENT_SET_MISMATCH")

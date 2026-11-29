@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -42,6 +44,107 @@ def _safe_error(exc: Exception, api_key: str | None) -> str:
     return message[:1000]
 
 
+def _execution_provenance(migration_report: Path, report: dict[str, Any], *,
+                          repository_root: Path | None = None) -> dict[str, Any]:
+    root = repository_root if repository_root is not None else Path(__file__).resolve().parents[3]
+    paths: set[Path] = set()
+    for relative in ("pancreatic_agent/sequential", "pancreatic_agent/contracts/pdac_v21"):
+        paths.update(path for path in (root / relative).rglob("*")
+                     if path.is_file() and path.suffix in {".py", ".json"})
+    package = root / "scripts/cohort_construction/p2_checkpoint_harness"
+    for pattern in ("*.py", "stages/*.py", "tools/*.py"):
+        paths.update(package.glob(pattern))
+    for relative in ("pyproject.toml", "scripts/cohort_construction/model_api.py"):
+        path = root / relative
+        if path.is_file():
+            paths.add(path)
+    hashes = {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in sorted(paths)}
+    try:
+        head = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, stderr=subprocess.DEVNULL,
+            timeout=10).decode().strip()
+        dirty = bool(subprocess.check_output(
+            ["git", "--no-optional-locks", "status", "--porcelain", "--", *hashes],
+            cwd=root, stderr=subprocess.DEVNULL, timeout=10))
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        head, dirty = None, None
+    return {
+        "execution": {
+            "git_head": head,
+            "working_tree_dirty": dirty,
+            "source_file_sha256": hashes,
+            "source_tree_sha256": canonical_sha256(hashes),
+        },
+        "migration_input": {
+            "code_commit": report["code_commit"],
+            "report_byte_sha256": hashlib.sha256(migration_report.read_bytes()).hexdigest(),
+        },
+    }
+
+
+def prepare_development_transition(delivery_root: Path, migration_report: Path,
+                                   case_id: str, transition_id: str):
+    report = _load(migration_report)
+    execution_provenance = _execution_provenance(migration_report, report)
+    case_report = next(
+        item for item in report["cases"] if item.get("case_id") == case_id)
+    if case_report.get("development_replay_status") != "PASS":
+        raise ValueError("CASE_NOT_DEVELOPMENT_REPLAYABLE")
+    run, _ = load_delivery_case(
+        delivery_root / case_id,
+        created_at=report["created_at"],
+        code_commit=report["code_commit"],
+        data_origin=report["data_origin"],
+    )
+    exported = adapt_frozen_run(run, run.get("exact_sources"), report["policy_versions"])
+    harness = EpisodeHarness(exported)
+    episodes = harness.get_episodes(case_id)
+    matches = [
+        (episode, transition)
+        for episode in episodes
+        for transition in harness.get_transitions(episode.episode_id)
+        if transition.transition_id == transition_id
+    ]
+    if len(matches) != 1:
+        raise ValueError("SELECTED_TRANSITION_NOT_UNIQUE_IN_CASE")
+    episode, transition = matches[0]
+    frozen_path = (migration_report.parent / case_id / "transitions" /
+                   (transition_id + ".json"))
+    frozen = _load(frozen_path)
+    if frozen != transition.model_dump(mode="json"):
+        raise ValueError("REBUILT_TRANSITION_DIFFERS_FROM_FROZEN_R2")
+    delta = harness.get_evidence_delta(transition_id)
+    before_release, before_packet = harness.development_release(
+        transition.from_checkpoint_ref.artifact_id)
+    after_release, after_packet = harness.development_release(
+        transition.to_checkpoint_ref.artifact_id)
+    preflight = {
+        "format": "pdac-development-transition-preflight-1.0.0",
+        "status": "PASS" if transition.mechanical_receipt.status == "PASS" else "REVIEW_REQUIRED",
+        "case_id": case_id,
+        "data_origin": run["data_origin"],
+        "execution_provenance": execution_provenance,
+        "episode_id": episode.episode_id,
+        "transition_id": transition_id,
+        "transition_content_sha256": transition.content_sha256,
+        "frozen_transition_sha256": canonical_sha256(frozen),
+        "reconstruction_matches_frozen_r2": True,
+        "before_checkpoint_id": transition.from_checkpoint_ref.artifact_id,
+        "after_checkpoint_id": transition.to_checkpoint_ref.artifact_id,
+        "before_citation_count": len(before_release.permitted_citations),
+        "after_citation_count": len(after_release.permitted_citations),
+        "before_packet_sha256": before_packet["packet_sha256"],
+        "after_packet_sha256": after_packet["packet_sha256"],
+        "candidate_clinical_delta_count": len(delta.deltas),
+        "candidate_processing_delta_count": len(delta.processing),
+        "candidate_pending_delta_count": len(delta.pending),
+        "formal_analysis_eligibility": transition.analysis_eligibility,
+        "independent_review_status": "NOT_REVIEWED",
+    }
+    return harness, episode, transition, preflight
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Replay one r61 candidate transition with four base calls and bounded quote-only repairs.")
@@ -61,61 +164,11 @@ def main(argv: list[str] | None = None) -> int:
     api_key = None
     requested_model = args.model
     output_created = False
+    execution_provenance = None
     try:
-        report = _load(args.migration_report)
-        case_report = next(
-            item for item in report["cases"] if item.get("case_id") == args.case_id)
-        if case_report.get("development_replay_status") != "PASS":
-            raise ValueError("CASE_NOT_DEVELOPMENT_REPLAYABLE")
-        run, _ = load_delivery_case(
-            args.delivery_root / args.case_id,
-            created_at=report["created_at"],
-            code_commit=report["code_commit"],
-            data_origin=report["data_origin"],
-        )
-        exported = adapt_frozen_run(run, run.get("exact_sources"), report["policy_versions"])
-        harness = EpisodeHarness(exported)
-        episodes = harness.get_episodes(args.case_id)
-        matches = [
-            (episode, transition)
-            for episode in episodes
-            for transition in harness.get_transitions(episode.episode_id)
-            if transition.transition_id == args.transition_id
-        ]
-        if len(matches) != 1:
-            raise ValueError("SELECTED_TRANSITION_NOT_UNIQUE_IN_CASE")
-        episode, transition = matches[0]
-        frozen_path = (args.migration_report.parent / args.case_id / "transitions" /
-                       (args.transition_id + ".json"))
-        frozen = _load(frozen_path)
-        if frozen != transition.model_dump(mode="json"):
-            raise ValueError("REBUILT_TRANSITION_DIFFERS_FROM_FROZEN_R2")
-        delta = harness.get_evidence_delta(args.transition_id)
-        before_release, before_packet = harness.development_release(
-            transition.from_checkpoint_ref.artifact_id)
-        after_release, after_packet = harness.development_release(
-            transition.to_checkpoint_ref.artifact_id)
-        preflight = {
-            "format": "pdac-development-transition-preflight-1.0.0",
-            "status": "PASS" if transition.mechanical_receipt.status == "PASS" else "REVIEW_REQUIRED",
-            "case_id": args.case_id,
-            "episode_id": episode.episode_id,
-            "transition_id": args.transition_id,
-            "transition_content_sha256": transition.content_sha256,
-            "frozen_transition_sha256": canonical_sha256(frozen),
-            "reconstruction_matches_frozen_r2": True,
-            "before_checkpoint_id": transition.from_checkpoint_ref.artifact_id,
-            "after_checkpoint_id": transition.to_checkpoint_ref.artifact_id,
-            "before_citation_count": len(before_release.permitted_citations),
-            "after_citation_count": len(after_release.permitted_citations),
-            "before_packet_sha256": before_packet["packet_sha256"],
-            "after_packet_sha256": after_packet["packet_sha256"],
-            "candidate_clinical_delta_count": len(delta.deltas),
-            "candidate_processing_delta_count": len(delta.processing),
-            "candidate_pending_delta_count": len(delta.pending),
-            "formal_analysis_eligibility": transition.analysis_eligibility,
-            "independent_review_status": "NOT_REVIEWED",
-        }
+        harness, episode, transition, preflight = prepare_development_transition(
+            args.delivery_root, args.migration_report, args.case_id, args.transition_id)
+        execution_provenance = preflight["execution_provenance"]
         if args.preflight_only:
             print(canonical_json(preflight))
             return 0 if preflight["status"] == "PASS" else 2
@@ -142,7 +195,8 @@ def main(argv: list[str] | None = None) -> int:
             model=model,
             system_version="PDAC21-episode-harness-development-1.0.0",
             memory_policy_version="PDAC21-development-memory-1.0.0",
-            code_commit=report["code_commit"],
+            code_commit=execution_provenance["execution"]["git_head"],
+            execution_provenance=execution_provenance,
             provider_thinking=provider.thinking,
             provider_fresh_client_per_request=True,
             max_output_tokens=args.max_output_tokens,
@@ -165,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
             "case_id": args.case_id,
             "transition_id": args.transition_id,
             "requested_model": model,
+            "execution_provenance": execution_provenance,
             "provider_thinking": provider.thinking,
             "provider_fresh_client_per_request": True,
             "inter_request_delay_seconds": args.inter_request_delay_seconds,
@@ -192,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
             "case_id": args.case_id,
             "transition_id": args.transition_id,
             "requested_model": requested_model,
+            "execution_provenance": execution_provenance,
             "error": _safe_error(exc, api_key),
             "completion_receipt_created": False,
             "critic_model_called": False,
