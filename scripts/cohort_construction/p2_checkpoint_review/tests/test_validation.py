@@ -68,10 +68,8 @@ class ReviewValidationTests(unittest.TestCase):
         for kind in ("open-choice", "attachment", "dateTime", "quantity", "url", ["choice"]):
             with self.subTest(kind=kind):
                 self.assert_error("UNSUPPORTED_ITEM_TYPE", validate_questionnaire, questionnaire([{"linkId": "q", "type": kind}]))
-        for kind in ("group", "string", "text", "boolean", "integer", "decimal", "date"):
+        for kind in ("string", "text", "boolean", "integer", "decimal", "date"):
             item = {"linkId": "q", "type": kind, "repeats": True}
-            if kind == "group":
-                item["item"] = [{"linkId": "x", "type": "string"}]
             with self.subTest(kind=kind):
                 self.assert_error("ONLY_CHOICE_REPETITION_SUPPORTED", validate_questionnaire, questionnaire([item]))
 
@@ -393,6 +391,15 @@ class ReviewValidationTests(unittest.TestCase):
         self.assert_error("INVALID_UNICODE_STRING", validate_questionnaire_response, q,
                           response([{"linkId": "x", "answer": [{"valueString": "\ud800"}]}]))
         validate_questionnaire_response(q, response([{"linkId": "x", "answer": [{"valueString": "😀"}]}]))
+    def test_PDAC21_REG033_repeating_group_instance_identity(self):
+        q = questionnaire([{"linkId": "g", "type": "group", "repeats": True,
+                            "item": [{"linkId": "x", "type": "string", "required": True}]}])
+        r = response([{"linkId": "g", "id": "instance-1", "item": [{"linkId": "x", "answer": [{"valueString": "甲"}]}]},
+                      {"linkId": "g", "id": "instance-2", "item": [{"linkId": "x", "answer": [{"valueString": "乙"}]}]}])
+        self.assertEqual(["instance-1", "instance-2"],
+                         validate_questionnaire_response(q, r)["item_instance_ids"])
+        r["item"][1]["id"] = "instance-1"
+        self.assert_error("DUPLICATE_ITEM_INSTANCE_ID", validate_questionnaire_response, q, r)
 
 
 if __name__ == "__main__":

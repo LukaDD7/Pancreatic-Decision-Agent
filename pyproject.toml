@@ -6,11 +6,27 @@ build-backend = "setuptools.build_meta"
 name = "pancreatic-decision-agent"
 version = "0.2.0"
 description = "Audited offline state machine for pancreatic surgical decision research"
-requires-python = ">=3.11"
-dependencies = ["openai>=2,<3", "jsonschema>=4,<5"]
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "openai>=2.29,<3",
+  "pydantic>=2.12,<3",
+  "jsonschema>=4.25,<5",
+]
 
 [project.optional-dependencies]
-test = ["pytest>=8,<10"]
+sequential = [
+  "langgraph>=1.2,<2",
+  "langgraph-checkpoint-sqlite>=3,<4",
+  "statsmodels>=0.14,<1",
+  "pandas>=2.0,<3",
+]
+test = [
+  "build>=1.2,<2",
+  "hypothesis>=6.140,<7",
+  "mypy>=1.18,<2",
+  "pytest>=8,<10",
+  "ruff>=0.14,<1",
+]
 cohort = [
   "openpyxl>=3.1,<4",
   "pandas>=2.0,<3",
@@ -23,7 +39,9 @@ include = ["pancreatic_agent*"]
 
 [tool.setuptools.package-data]
 "pancreatic_agent.evaluation" = ["resources/*.json", "resources/*.txt"]
+"pancreatic_agent.contracts.pdac_v21" = ["resources/*.json", "resources/schemas/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "--strict-markers"

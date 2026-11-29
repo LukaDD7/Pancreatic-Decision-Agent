@@ -1,0 +1,748 @@
+{
+  "format": "pdac-v21-development-task-manifest-1.1",
+  "document_status": "IMPLEMENTATION_PLAN_NOT_EXECUTION_RECEIPT",
+  "date": "2026-11-29",
+  "plan_file": "开发方案.md",
+  "protocol": {
+    "path": "/Users/lucachangretta/Downloads/PDAC_研究方案_v2.1_完整讨论版_含研究时间表.docx",
+    "sha256": "f73dbf9ffae483287c9fb01a4fb1beffe67aeaf4834c3be5538f1bb220e7e743",
+    "version": "v2.1"
+  },
+  "target_branch": "pdac/sequential-decision-agent",
+  "observed_target_head": "bae2463935119c4741989d2af3ceab270fa6f3be",
+  "proposed_pdac_baseline": "9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257",
+  "current_directory_branch": "ipmn/data-readiness-audit",
+  "branch_action": "RECHECK_AND_SYNCHRONIZE_PDAC_BASELINE_BEFORE_IMPLEMENTATION",
+  "scope": "M1优先，其余按依赖及真实冻结/审核门槛推进",
+  "tasks": [
+    {
+      "task_id": "PDAC21-00",
+      "title": "PDAC基线同步与r61来源核对",
+      "status": "PLANNED",
+      "depends_on": [],
+      "deliverables": [
+        "baseline_manifest.json",
+        "基线及环境核对回执"
+      ],
+      "scope": [
+        "git基线",
+        "r61只读回执",
+        "实际配置与依赖"
+      ],
+      "required_regressions": [],
+      "acceptance": [
+        "PDAC分支包含核对的r61实现",
+        "不引入后续IPMN/NAT专属改动",
+        "真实数据与旧运行保持只读"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null
+    },
+    {
+      "task_id": "PDAC21-16",
+      "title": "技术底座与编排验证",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-00"
+      ],
+      "deliverables": [
+        "技术架构ADR",
+        "专用Python环境与uv.lock",
+        "Pydantic生成与wheel资源验证",
+        "LangGraph SQLite合成中断恢复样例",
+        "工程验证回执"
+      ],
+      "scope": [
+        "环境重建",
+        "Schema唯一来源",
+        "编排边界",
+        "事务/持久化设计",
+        "SDK能力与重试职责"
+      ],
+      "required_regressions": [],
+      "required_engineering_checks": [
+        "PDAC21-TECH-001",
+        "PDAC21-TECH-002",
+        "PDAC21-TECH-004"
+      ],
+      "acceptance": [
+        "干净环境可重建，不依赖个人环境偶然安装",
+        "类型与生成Schema一致",
+        "新进程恢复合成任务，不调用真实模型",
+        "正式版本锁只来源于兼容测试"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null
+    },
+    {
+      "task_id": "PDAC21-01",
+      "title": "公共Schema与冻结登记",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-00",
+        "PDAC21-16"
+      ],
+      "deliverables": [
+        "contracts/pdac/v2.1/",
+        "pancreatic_agent/sequential/contracts.py"
+      ],
+      "scope": [
+        "公共字段",
+        "状态机",
+        "版本",
+        "hash域",
+        "消费者映射",
+        "Pydantic唯一类型定义及生成Schema",
+        "StageResult判别联合",
+        "PDAC21-ARCH-001最小修复与回归"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-002",
+        "PDAC21-REG-014",
+        "PDAC21-REG-034"
+      ],
+      "acceptance": [
+        "统一验证入口及正负例",
+        "临床草案与正式冻结分离",
+        "Schema与运行语义验证分开"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null,
+      "required_engineering_checks": [
+        "PDAC21-TECH-001",
+        "PDAC21-TECH-002",
+        "PDAC21-TECH-003",
+        "PDAC21-TECH-010"
+      ]
+    },
+    {
+      "task_id": "PDAC21-02",
+      "title": "证据台账与可用时间",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-01"
+      ],
+      "deliverables": [
+        "stages/evidence_ledger.py",
+        "EvidenceObject与EvidenceVersion"
+      ],
+      "scope": [
+        "来源绑定",
+        "坐标域",
+        "多时钟",
+        "报告与非报告事实"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-003",
+        "PDAC21-REG-004",
+        "PDAC21-REG-005",
+        "PDAC21-REG-006",
+        "PDAC21-REG-007",
+        "PDAC21-REG-008",
+        "PDAC21-REG-009",
+        "PDAC21-REG-023"
+      ],
+      "acceptance": [
+        "对象/观察/版本分开",
+        "不可访问与原文未提及分开",
+        "时间代理不得自动认证"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null
+    },
+    {
+      "task_id": "PDAC21-03",
+      "title": "CP与Episode适配及转换",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-01"
+      ],
+      "deliverables": [
+        "stages/transitions.py",
+        "CheckpointRecord",
+        "EpisodeRecord",
+        "CheckpointTransition"
+      ],
+      "scope": [
+        "管理问题",
+        "导航边",
+        "内部comparator",
+        "独立关系审核"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-002",
+        "PDAC21-REG-011",
+        "PDAC21-REG-012",
+        "PDAC21-REG-013"
+      ],
+      "acceptance": [
+        "候选与独立审核分开",
+        "不按时间相邻自动纳入正式转换",
+        "拆分合并有版本迁移"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null
+    },
+    {
+      "task_id": "PDAC21-04",
+      "title": "证据快照与Delta E",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-02",
+        "PDAC21-03"
+      ],
+      "deliverables": [
+        "stages/evidence_delta.py",
+        "EvidenceSnapshot",
+        "EvidenceDelta"
+      ],
+      "scope": [
+        "对象匹配",
+        "新增/修订/失效/可用性变化"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-006",
+        "PDAC21-REG-007",
+        "PDAC21-REG-008",
+        "PDAC21-REG-009",
+        "PDAC21-REG-010",
+        "PDAC21-REG-014"
+      ],
+      "acceptance": [
+        "未变化不重复新增",
+        "处理/政策变化不进入临床Delta E",
+        "每条变化能回到来源和两端版本"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null
+    },
+    {
+      "task_id": "PDAC21-05",
+      "title": "正式材料与FHIR HTML适配",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-04"
+      ],
+      "deliverables": [
+        "release_adapter.py",
+        "版本化许可包",
+        "医生HTML与回收适配"
+      ],
+      "scope": [
+        "分区提案",
+        "独立语义审核",
+        "许可引用目录",
+        "逐CP交付"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-003",
+        "PDAC21-REG-004",
+        "PDAC21-REG-022",
+        "PDAC21-REG-023"
+      ],
+      "acceptance": [
+        "实际许可正文绑定hash",
+        "无未来节点或研究者原文隐藏数据",
+        "无独立审核不得自动放行"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null
+    },
+    {
+      "task_id": "PDAC21-06",
+      "title": "患者隔离与运行清单",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-01"
+      ],
+      "deliverables": [
+        "pancreatic_agent/sequential/isolation.py",
+        "DatasetAssignment",
+        "ResearchRunManifest",
+        "RunReceipt"
+      ],
+      "scope": [
+        "患者用途",
+        "接触史",
+        "reader权限",
+        "计划运行矩阵",
+        "cache隔离",
+        "SQLite事务台账",
+        "不可变artifact提交对账",
+        "租约与并发版本检查"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-001",
+        "PDAC21-REG-029",
+        "PDAC21-REG-030"
+      ],
+      "acceptance": [
+        "派生对象继承患者用途",
+        "失败仍保留预定运行记录",
+        "独立评价结果禁止学习回流"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null,
+      "required_engineering_checks": [
+        "PDAC21-TECH-004",
+        "PDAC21-TECH-005",
+        "PDAC21-TECH-006",
+        "PDAC21-TECH-007",
+        "PDAC21-TECH-008",
+        "PDAC21-TECH-011"
+      ]
+    },
+    {
+      "task_id": "PDAC21-07",
+      "title": "100与30患者独立审核",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-03",
+        "PDAC21-06"
+      ],
+      "deliverables": [
+        "EnvironmentAuditPlan",
+        "独立重建/裁定工具",
+        "事件匹配与遗漏审核"
+      ],
+      "scope": [
+        "患者级抽样",
+        "双人原文重建",
+        "第三人裁定",
+        "模型输出后开放"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-002",
+        "PDAC21-REG-011",
+        "PDAC21-REG-028"
+      ],
+      "acceptance": [
+        "30人是100人子集",
+        "失败患者保留分母",
+        "参考穷尽状态控制Recall"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null
+    },
+    {
+      "task_id": "PDAC21-08",
+      "title": "Memory Decision与最小回放",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-05",
+        "PDAC21-06"
+      ],
+      "deliverables": [
+        "sequential/replay.py",
+        "sequential/memory.py",
+        "sequential/decision.py",
+        "sequential/transitions.py"
+      ],
+      "scope": [
+        "E/B/U",
+        "三Mode多动作",
+        "条件锁定",
+        "模型转移",
+        "输入许可",
+        "LangGraph薄编排",
+        "ModelGateway与SDK适配",
+        "单层重试及外部执行结果未知状态"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-014",
+        "PDAC21-REG-015",
+        "PDAC21-REG-016",
+        "PDAC21-REG-017",
+        "PDAC21-REG-029",
+        "PDAC21-REG-034"
+      ],
+      "acceptance": [
+        "模型感知不被参考补齐",
+        "U未再提不自动解决",
+        "前后状态及输出可重放"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null,
+      "required_engineering_checks": [
+        "PDAC21-TECH-003",
+        "PDAC21-TECH-004",
+        "PDAC21-TECH-005",
+        "PDAC21-TECH-006",
+        "PDAC21-TECH-009",
+        "PDAC21-TECH-010",
+        "PDAC21-TECH-012"
+      ]
+    },
+    {
+      "task_id": "PDAC21-09",
+      "title": "临床CRF与共同参考",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-01",
+        "PDAC21-05",
+        "PDAC21-06"
+      ],
+      "deliverables": [
+        "版本化Questionnaire",
+        "重复对象表单",
+        "AcceptablePlanReference",
+        "共识与共同CP集合"
+      ],
+      "scope": [
+        "Q1至Q5",
+        "4/5",
+        "动作替代组",
+        "表单回收",
+        "匿名输出"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-022",
+        "PDAC21-REG-024",
+        "PDAC21-REG-025",
+        "PDAC21-REG-033"
+      ],
+      "acceptance": [
+        "Q1Q2先锁定再评输出",
+        "完整组合投票不拼零散动作",
+        "未共识/不足/未填写分别编码"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null,
+      "required_engineering_checks": [
+        "PDAC21-TECH-007"
+      ]
+    },
+    {
+      "task_id": "PDAC21-10",
+      "title": "指标与统计",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-01"
+      ],
+      "deliverables": [
+        "metric_specs.json",
+        "sequential/metrics.py",
+        "合成分母与患者聚类测试"
+      ],
+      "scope": [
+        "冻结分母",
+        "患者等权",
+        "不确定上下界",
+        "Bootstrap/GEE"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-016",
+        "PDAC21-REG-020",
+        "PDAC21-REG-021",
+        "PDAC21-REG-025",
+        "PDAC21-REG-026",
+        "PDAC21-REG-027",
+        "PDAC21-REG-028"
+      ],
+      "acceptance": [
+        "指标均带单位和实际分母",
+        "2000次患者配对Bootstrap",
+        "零分母NA且不穷尽不报完整Recall"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null,
+      "integration_dependencies": [
+        "PDAC21-07",
+        "PDAC21-08",
+        "PDAC21-09"
+      ]
+    },
+    {
+      "task_id": "PDAC21-11",
+      "title": "基础模型及Z0至Z3",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-08",
+        "PDAC21-10"
+      ],
+      "deliverables": [
+        "sequential/experiments.py的实验A",
+        "冻结模型及预算配置"
+      ],
+      "scope": [
+        "B1/B2/S0",
+        "结构化记忆消融",
+        "测量接口"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-001",
+        "PDAC21-REG-015",
+        "PDAC21-REG-029",
+        "PDAC21-REG-034"
+      ],
+      "acceptance": [
+        "同许可原文与工具范围",
+        "记忆构建成本计入预算",
+        "Z0测量不反向污染决策"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null,
+      "required_engineering_checks": [
+        "PDAC21-TECH-008"
+      ]
+    },
+    {
+      "task_id": "PDAC21-12",
+      "title": "F0至F2与局部修复",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-08",
+        "PDAC21-10"
+      ],
+      "deliverables": [
+        "sequential/critic.py",
+        "sequential/repair.py",
+        "FeedbackClaim",
+        "VerificationRecord",
+        "FeedbackInputManifest"
+      ],
+      "scope": [
+        "信息等价",
+        "独立核验",
+        "主张去重",
+        "受限修复"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-018",
+        "PDAC21-REG-019",
+        "PDAC21-REG-020",
+        "PDAC21-REG-021",
+        "PDAC21-REG-030"
+      ],
+      "acceptance": [
+        "F1/F2无事实或参考标签增量",
+        "独立会话及共同转换清单",
+        "修复成功同时满足纠错与不破坏计划"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null,
+      "clinical_verification_requires": "独立临床参考或实际独立临床审核；不影响事实/关系合成开发",
+      "required_engineering_checks": [
+        "PDAC21-TECH-008",
+        "PDAC21-TECH-009"
+      ]
+    },
+    {
+      "task_id": "PDAC21-13",
+      "title": "Evaluation Critic校准",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-09",
+        "PDAC21-10",
+        "PDAC21-12"
+      ],
+      "deliverables": [
+        "sequential/evaluator.py",
+        "EvaluatorRelease",
+        "D_cal独立核验报告"
+      ],
+      "scope": [
+        "固定rubric",
+        "错误接受/拒绝率",
+        "校准/核验患者隔离"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-001",
+        "PDAC21-REG-025",
+        "PDAC21-REG-031"
+      ],
+      "acceptance": [
+        "核验失败不在同一集反复调参",
+        "门槛未冻结不临床放行",
+        "Learning Critic与评价器权限分开"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null
+    },
+    {
+      "task_id": "PDAC21-14",
+      "title": "核心RSI修改验收与回滚",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-11",
+        "PDAC21-12"
+      ],
+      "deliverables": [
+        "sequential/rsi.py",
+        "LearningUnit",
+        "StrategyPatch",
+        "AcceptanceReceipt"
+      ],
+      "scope": [
+        "共同S0",
+        "S_long/S_single",
+        "受限修改",
+        "D_accept固定验收"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-019",
+        "PDAC21-REG-029",
+        "PDAC21-REG-030",
+        "PDAC21-REG-031",
+        "PDAC21-REG-032"
+      ],
+      "acceptance": [
+        "相同起点/患者/机会/预算",
+        "临床验收依赖13已通过",
+        "拒绝/失败/回滚完整保存"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null,
+      "formal_clinical_acceptance_requires": [
+        "PDAC21-13",
+        "冻结退化界值",
+        "已放行资料和实验配置"
+      ],
+      "required_engineering_checks": [
+        "PDAC21-TECH-010"
+      ]
+    },
+    {
+      "task_id": "PDAC21-15",
+      "title": "全链审计与独立评价",
+      "status": "PLANNED",
+      "depends_on": [
+        "PDAC21-00",
+        "PDAC21-01",
+        "PDAC21-02",
+        "PDAC21-03",
+        "PDAC21-04",
+        "PDAC21-05",
+        "PDAC21-06",
+        "PDAC21-07",
+        "PDAC21-08",
+        "PDAC21-09",
+        "PDAC21-10",
+        "PDAC21-11",
+        "PDAC21-12",
+        "PDAC21-13",
+        "PDAC21-14",
+        "PDAC21-16"
+      ],
+      "deliverables": [
+        "整合回归回执",
+        "冻结系统与实验清单",
+        "D_transfer/D_locked入口",
+        "migration_report.json"
+      ],
+      "scope": [
+        "Harness全链",
+        "用途隔离",
+        "盲评交付",
+        "冻结统计"
+      ],
+      "required_regressions": [
+        "PDAC21-REG-001",
+        "PDAC21-REG-002",
+        "PDAC21-REG-003",
+        "PDAC21-REG-004",
+        "PDAC21-REG-005",
+        "PDAC21-REG-006",
+        "PDAC21-REG-007",
+        "PDAC21-REG-008",
+        "PDAC21-REG-009",
+        "PDAC21-REG-010",
+        "PDAC21-REG-011",
+        "PDAC21-REG-012",
+        "PDAC21-REG-013",
+        "PDAC21-REG-014",
+        "PDAC21-REG-015",
+        "PDAC21-REG-016",
+        "PDAC21-REG-017",
+        "PDAC21-REG-018",
+        "PDAC21-REG-019",
+        "PDAC21-REG-020",
+        "PDAC21-REG-021",
+        "PDAC21-REG-022",
+        "PDAC21-REG-023",
+        "PDAC21-REG-024",
+        "PDAC21-REG-025",
+        "PDAC21-REG-026",
+        "PDAC21-REG-027",
+        "PDAC21-REG-028",
+        "PDAC21-REG-029",
+        "PDAC21-REG-030",
+        "PDAC21-REG-031",
+        "PDAC21-REG-032",
+        "PDAC21-REG-033",
+        "PDAC21-REG-034"
+      ],
+      "acceptance": [
+        "按实际完成层级报告",
+        "开发先统一冻结再开放独立集",
+        "真实临床结果不由合成PASS代替"
+      ],
+      "implementation_commit": null,
+      "validation_receipt": null,
+      "required_engineering_checks": [
+        "PDAC21-TECH-001",
+        "PDAC21-TECH-002",
+        "PDAC21-TECH-003",
+        "PDAC21-TECH-004",
+        "PDAC21-TECH-005",
+        "PDAC21-TECH-006",
+        "PDAC21-TECH-007",
+        "PDAC21-TECH-008",
+        "PDAC21-TECH-009",
+        "PDAC21-TECH-010",
+        "PDAC21-TECH-011",
+        "PDAC21-TECH-012"
+      ]
+    }
+  ],
+  "clinical_and_statistical_freeze_items": [
+    "CP有效性和转换可比性",
+    "对象匹配及事件粒度",
+    "时间可见性政策",
+    "B/U及下一关键步骤",
+    "Q2b与动作语义映射",
+    "S0编排与Z0测量",
+    "预算与失败处理",
+    "Delta E计数粒度",
+    "患者级Q_plan与多轨迹汇总",
+    "环境门槛与评价器核验门槛",
+    "正式患者名单/R/样本量/MCID"
+  ],
+  "execution_claims": {
+    "implementation_done": false,
+    "tests_run_for_implementation": false,
+    "remote_patient_calls_performed": false,
+    "human_reference_created": false,
+    "branch_modified": false,
+    "synthetic_existing_harness_defect_reproduced": true,
+    "new_langgraph_stack_integration_tested": false
+  },
+  "architecture_file": "技术栈与架构决策.md",
+  "architecture_decision_status": "RECOMMENDED_PENDING_IMPLEMENTATION_PROBE",
+  "recommended_stack": {
+    "python": "3.11 project environment; exact patch pinned after compatibility checks",
+    "contracts": "Pydantic 2 models generate frozen JSON Schema Draft 2020-12; jsonschema 4 validates exchange boundary",
+    "new_orchestration": "LangGraph 1.x thin layer, after synthetic durability probe",
+    "existing_harness": "retain and adapt r61 Python implementation",
+    "model_gateway": "OpenAI Python SDK 2.x plus legacy-compatible adapter",
+    "local_storage": "SQLite transaction ledger plus official SQLite checkpointer and immutable artifacts",
+    "service_storage": "PostgreSQL when shared multi-machine coordination is required",
+    "langchain_high_level_agent": "not a direct dependency for this phase",
+    "dependency_lock": "uv.lock"
+  },
+  "observed_architecture_issues": [
+    {
+      "issue_id": "PDAC21-ARCH-001",
+      "status": "REPRODUCED_NOT_FIXED",
+      "receipt": "architecture_defect_receipt.json",
+      "reproducer": "reproduce_arch001.py",
+      "responsible_tasks": [
+        "PDAC21-01",
+        "PDAC21-08"
+      ],
+      "required_engineering_checks": [
+        "PDAC21-TECH-003"
+      ]
+    }
+  ]
+}

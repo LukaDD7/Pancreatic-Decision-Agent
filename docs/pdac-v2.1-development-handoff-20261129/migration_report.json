@@ -1,0 +1,75 @@
+{
+  "format": "pdac-v21-public-migration-summary-1.0",
+  "receipt_date": "2026-11-29",
+  "status": "ADAPTED_REVIEW_REQUIRED",
+  "data_origin": "REAL_CLINICAL",
+  "privacy_scope": "仅含聚合计数、状态及私有报告引用；不含患者标识、正文、逐例来源清单。",
+  "source": {
+    "release": "r61 ten-case delivery",
+    "old_outputs_modified": false,
+    "new_model_inference_performed": false,
+    "source_text_channel": "R61_DELIVERY_EMBEDDED_TEXT_HASH_VERIFIED",
+    "original_source_bundle_independently_re_read": false
+  },
+  "counts": {
+    "cases": 10,
+    "old_checkpoints": 117,
+    "new_checkpoints": 117,
+    "candidate_transitions": 44,
+    "eligible_transitions": 0,
+    "episodes": 10,
+    "ledger_bindings": 117,
+    "unique_ledger_objects": 116,
+    "snapshots": 117,
+    "migration_records": 127,
+    "snapshot_entry_bindings": 49167,
+    "per_case_unique_source_version_count_sum": 8848,
+    "documented_delivery_supplement_versions": 814,
+    "available_time_verified_versions": 0,
+    "unavailable_or_unverified_versions": 8848,
+    "artifact_entries": 689,
+    "directory_files_including_report_and_manifest": 690,
+    "versioned_contract_objects": 648,
+    "doctor_releases": 0,
+    "clinical_references": 0,
+    "formal_clinical_or_statistical_freezes": 0
+  },
+  "validation": {
+    "checkpoint_identity_conserved_all_cases": true,
+    "all_tasks_time_boundary_status": "REVIEW_REQUIRED",
+    "all_snapshot_entries_availability_status": "REVIEW_REQUIRED",
+    "schema_and_pydantic_roundtrip": "PASS",
+    "content_seal_verification": "PASS",
+    "source_binding_verification": "PASS_WITHIN_DELIVERY_EMBEDDED_TEXT",
+    "legacy_input_hash_unchanged": "PASS",
+    "doctor_or_clinical_release_claimed": false
+  },
+  "lineage_choices": {
+    "proxy_clock": "日期精度、无时区及代理时钟保留结构化待核，不补零、不认证 available_at。",
+    "dual_hash_domains": "交付副本姓名等长替换分别保存 legacy_declared_source_sha256 与 delivery_text_sha256，标为 PROCESSING_CORRECTION，不进入临床 Delta E。",
+    "ledger_count_denominator": "117 是 Checkpoint 到 Ledger 的绑定数；116 是按证据集合 canonical hash 去重后的唯一 Ledger 对象数。"
+  },
+  "external_dependencies": [
+    {
+      "dependency": "独立重读原始 source bundle，并逐版本核对真实 available_at。",
+      "completed_part": "已核验交付内嵌正文、双 hash、来源锚点及旧输入 hash；未把交付证明扩大为原 bundle 独立证明。",
+      "resume_step": "在原始 bundle 可访问且时间政策冻结后，按 source_id、原 hash 与坐标重读，逐版本形成独立来源和时间审核记录。"
+    },
+    {
+      "dependency": "独立 Episode、Checkpoint、转换可比性及许可材料审核。",
+      "completed_part": "已生成全部候选对象及 REVIEW_REQUIRED 问题，无候选自动升级。",
+      "resume_step": "由独立审核者按许可原文完成关系和分区审核；仅在审核通过后重新计算正式转换及 Release。"
+    },
+    {
+      "dependency": "冻结临床任务、动作语义及统计政策。",
+      "completed_part": "契约、候选导出及门禁已实现；临床与统计登记保持 DRAFT。",
+      "resume_step": "研究负责人签署冻结版本及内容 hash 后，才能进入正式实验、医生交付和独立评价。"
+    }
+  ],
+  "private_full_receipt": {
+    "path": "private/pdac-v21-r61-migration-20261129-r2/migration_report.json",
+    "sha256": "8b6877b93ed724f17cc3c749101f40b0afe0f642242f2cad5e3971ad89048a45",
+    "artifact_manifest_path": "private/pdac-v21-r61-migration-20261129-r2/artifact_manifest.json",
+    "artifact_manifest_sha256": "925c3805a1ad2549c7adb9667b090818379c9cc41cf16d3a964a4cf88ea4fddd"
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "format": "pdac-v21-system-experiment-freeze-manifest-1.0",
+  "receipt_date": "2026-11-29",
+  "status": "DEVELOPMENT_CANDIDATE_NOT_RESEARCH_FREEZE",
+  "code": {
+    "baseline_commit": "9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257",
+    "implementation_commit": null,
+    "state": "UNCOMMITTED_WORKTREE",
+    "claim": "代码及契约已实现并通过登记范围内的测试；未形成可引用的提交级系统冻结。",
+    "dependency_lock_sha256": "e812173684a0703c4dd7a4edc3f5a2c58fbf3f10b1faf0eebee79a1543d0d14d",
+    "schema_pack_sha256": "36ee34a15e9426dd70078ca6f496b41700b568f05cd8594e15d1db0acadd3749",
+    "metric_specs_sha256": "42ef05605228ed01eb55d7e0fd25da2cc8aad77717c0bf35caace643af1b3809",
+    "fhir_r4_schema_sha256": "2230406893b4cf002a4ee1e5e2bbeca22ac5d2d4931b3e9ef7b9594bbc376a01"
+  },
+  "clinical_and_statistical_registry": {
+    "path": "contracts/pdac/v2.1/freeze_registry.json",
+    "sha256": "47b64b9299389e675fc893af01bd780a62bb49470a7301003840a7d6d86069aa",
+    "entry_count": 10,
+    "statuses": ["DRAFT"],
+    "frozen_entry_count": 0,
+    "synthetic_pass_can_freeze": false
+  },
+  "experiment_configuration_interfaces": [
+    {"suite": "A_Z0_Z3", "implementation": "PASS_STATIC_PRODUCTION_EXECUTION_AND_CONFIGURATION_GATES", "research_freeze": "DRAFT", "real_model_run": "NOT_RUN"},
+    {"suite": "A_B1_B2", "implementation": "PASS_STATIC_PRODUCTION_EXECUTION_AND_CONFIGURATION_GATES", "research_freeze": "DRAFT", "real_model_run": "NOT_RUN"},
+    {"suite": "B_F0_F2", "implementation": "PASS_STATIC_PRODUCTION_EXECUTION_AND_CONFIGURATION_GATES", "research_freeze": "DRAFT", "real_model_run": "NOT_RUN"},
+    {"suite": "S0_BASELINE", "implementation": "PASS_STATIC_EXPLICIT_ORCHESTRATION_GATE", "research_freeze": "DRAFT", "real_model_run": "NOT_RUN"},
+    {"suite": "S_long_S_single_RSI", "implementation": "PASS_STATIC_PAIRED_PRODUCTION_TRAJECTORIES_AND_ACCEPTANCE_GATES", "research_freeze": "DRAFT", "real_model_run": "NOT_RUN"}
+  ],
+  "required_before_formal_experiment_freeze": [
+    "研究负责人确认模型面板、provider 配置、prompt、工具、预算、随机种子、重复次数及失败政策的内容 hash。",
+    "冻结 S0 调用顺序和 Z0 测量方式；Z0 测量不得进入 Decision 输入。",
+    "冻结 Delta E 粒度、患者级 Q_plan 全失败政策、多轨迹汇总和 GEE 协变量编码。",
+    "形成正式患者名单、用途隔离、R、样本量与 MCID，并完成独立资料许可。",
+    "Evaluation Critic 在患者隔离的校准/核验集完成一次独立核验，阈值及退化界值预先冻结。",
+    "将上述版本写入 ResearchRunManifest，再开放 D_transfer 或 D_locked；不得用本开发清单代替。"
+  ],
+  "endpoint_interpretation_for_research_lead_confirmation": {
+    "clinical_endpoint_name": "G_clinical",
+    "D_transfer_role": "仅用于隔离迁移评价，不选择版本、不决定 D_locked 病例纳入、不充当临床放行门禁。",
+    "status": "ENGINEERING_IMPLEMENTATION_CHOICE_PENDING_RESEARCH_LEAD_CONFIRMATION",
+    "engineering_reference": "engineering_choices.json#PDAC21-ENG-018"
+  },
+  "real_outputs": {
+    "real_r61_candidate_migration": "ADAPTED_REVIEW_REQUIRED",
+    "doctor_release_count": 0,
+    "human_reference_count": 0,
+    "real_model_experiment_count": 0,
+    "development_real_model_smoke_run_count": 2,
+    "development_real_model_smoke_report": "real_model_smoke_report.json",
+    "development_smoke_is_formal_experiment": false,
+    "independent_evaluator_verification_count": 0,
+    "D_transfer_or_D_locked_formal_result_count": 0
+  }
+}

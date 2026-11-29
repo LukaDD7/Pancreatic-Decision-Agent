@@ -1,0 +1,12 @@
+{
+  "resource": "fhir-r4.schema.json",
+  "source_url": "https://hl7.org/fhir/R4/fhir.schema.json",
+  "retrieved_at": "2026-11-29",
+  "sha256": "2230406893b4cf002a4ee1e5e2bbeca22ac5d2d4931b3e9ef7b9594bbc376a01",
+  "bytes": 3386892,
+  "schema_dialect": "http://json-schema.org/draft-06/schema#",
+  "schema_id": "http://hl7.org/fhir/json-schema/4.0",
+  "content_class": "NON_PATIENT_PUBLIC_STANDARD",
+  "migration_reason": "Replace the unavailable external-archive path with a hash-locked, source-recorded standard test and runtime resource.",
+  "clinical_validation_scope": "FHIR R4 JSON structure only; not terminology, FHIRPath invariants, local profile publication, clinical truth, or release permission."
+}

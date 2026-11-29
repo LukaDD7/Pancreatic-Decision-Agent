@@ -1,0 +1,215 @@
+{
+  "format": "pdac-v21-engineering-choice-register-1.0",
+  "receipt_date": "2026-11-29",
+  "purpose": "单独登记方案未完全规定或需要具体落地解释的工程选择；这些选择不构成临床、统计或模型配置冻结。",
+  "choices": [
+    {
+      "choice_id": "PDAC21-ENG-001",
+      "topic": "开发基线",
+      "choice": "在独立 worktree 的 pdac/sequential-decision-agent 分支，以 9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257 为基线；不合并 IPMN/NAT 分支，不提交或推送。",
+      "rationale": "方案明确给出 proposed_pdac_baseline，隔离开发可避免修改主工作树和混入其他研究线。",
+      "evidence": ["baseline_manifest.json", "validation_receipt.json"],
+      "audit_note": "当前是可复现的未提交工作树，不是提交级 Release。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-002",
+      "topic": "Python 与依赖",
+      "choice": "Python 3.11.15，uv.lock，运行/测试/队列依赖拆为 sequential、test、cohort extras；pandas 同时进入 sequential 与 cohort，statsmodels 进入 sequential。",
+      "rationale": "GEE 的实际实现需要 pandas/statsmodels，不能只声明接口而依赖偶然安装；锁文件供其他 Agent 重建。",
+      "evidence": ["pyproject.toml", "uv.lock", "tests/sequential/test_metrics_stats.py"],
+      "audit_note": "锁环境同步通过；无缓存全依赖重建仍有 PDAC21-EXT-ENV-001 网络阻断。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-003",
+      "topic": "契约单向生成",
+      "choice": "Pydantic 2 模型生成并冻结 JSON Schema Draft 2020-12；parse/load/外部消费者统一 jsonschema 入口，之后再做研究语义校验。",
+      "rationale": "避免 Packet 有限关键词验证器和标准验证器并存造成字段检查漂移。",
+      "evidence": ["pancreatic_agent/contracts/pdac_v21/", "pancreatic_agent/sequential/contracts.py", "contracts/pdac/v2.1/schema_pack.json"],
+      "audit_note": "类型与 Schema 通过不代表来源真实性、时间许可或临床有效性。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-004",
+      "topic": "FHIR 标准 Schema",
+      "choice": "随项目保存 HL7 官方 FHIR R4 JSON Schema，并单独保存 URL、日期、字节数与 SHA-256 provenance。",
+      "rationale": "替代不可访问的外部归档路径，同时固定标准资源版本。",
+      "evidence": ["scripts/cohort_construction/p2_checkpoint_fhir/contracts/fhir-r4.schema.json", "scripts/cohort_construction/p2_checkpoint_fhir/contracts/fhir-r4.provenance.json"],
+      "audit_note": "仅覆盖 FHIR JSON 结构，不覆盖术语、FHIRPath、地方 profile 或临床真值。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-005",
+      "topic": "重复表单对象身份",
+      "choice": "FHIR item.id 承载稳定 item_instance_id；重复实例按 parent_link_id 与实例作用域校验，条件不得跨实例解析；Python、JavaScript、FHIR 共用反例。",
+      "rationale": "仅用 linkId 无法区分重复对象，删除或条件隐藏可能留下幽灵答案。",
+      "evidence": ["tests/sequential/test_repeating_groups.py", "scripts/cohort_construction/p2_checkpoint_review_app/tests/browser_checks.cjs"],
+      "audit_note": "实际 Chrome 测试通过；未用隐藏 DOM 或脚本携带被遮原文。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-006",
+      "topic": "Decision、B 与 Replay 表示",
+      "choice": "Decision 使用 commitment_ids 绑定锁定条件；B 每个维度一个对象；Replay 对精确输入采用 canonical JSON SHA-256。",
+      "rationale": "避免字符串条件静默漂移、维度数不固定和非规范序列化导致同输入不同 hash。",
+      "evidence": ["pancreatic_agent/contracts/pdac_v21/memory_decision.py", "pancreatic_agent/sequential/replay.py", "tests/sequential/test_memory_decision.py"],
+      "audit_note": "hash 是绑定而非身份认证；对象内容变更必须形成新版本。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-007",
+      "topic": "结构完整性与研究语义分离",
+      "choice": "Schema 完整性通过后，另行检查 Mode 完整性、来源许可、时间可见性、转换可比性、临床参考和盲评锁定。",
+      "rationale": "结构合法对象不自动成为有效 CP、临床 Reference 或可放行材料。",
+      "evidence": ["pancreatic_agent/sequential/decision.py", "pancreatic_agent/sequential/reference.py", "scripts/cohort_construction/p2_checkpoint_harness/release_adapter.py"],
+      "audit_note": "所有 r61 候选仍保持 REVIEW_REQUIRED。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-008",
+      "topic": "业务幂等与跨进程恢复",
+      "choice": "LangGraph 只作薄编排；业务结果以 run/unit/attempt/input hash 幂等提交，SQLite 事务台账与不可变 artifact 对账；发送后失联记 UNKNOWN。",
+      "rationale": "图恢复可能重执行节点，不能依赖框架保证外部副作用只发生一次，也不能把未知 usage 写成 0。",
+      "evidence": ["pancreatic_agent/sequential/graphs.py", "pancreatic_agent/sequential/persistence.py", "tests/sequential/test_business_graph.py", "tests/sequential/test_model_gateway.py"],
+      "audit_note": "三进程合成崩溃恢复通过；没有真实模型调用。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-009",
+      "topic": "r61 迁移时间与 lineage",
+      "choice": "日期、无时区和代理时钟一律结构化 REVIEW_REQUIRED；交付正文和旧来源使用双 hash；117 个 Ledger 绑定与 116 个唯一对象分开计数。",
+      "rationale": "不补造 available_at，不把脱敏副本坐标混用，也不把去重误报为漏绑定。",
+      "evidence": ["migration_report.json", "private/pdac-v21-r61-migration-20261129-r2/migration_report.json", "tests/sequential/test_migration_export.py"],
+      "audit_note": "姓名等长替换属于 PROCESSING_CORRECTION，不进入临床 Delta E。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-010",
+      "topic": "患者级配对区间",
+      "choice": "固定 2000 次有种子的患者级配对 Bootstrap，重抽患者时保留该患者全部 CP、系统及重复运行。",
+      "rationale": "防止多 CP 患者主导及把 CP 当独立样本；与方案统计主分析一致。",
+      "evidence": ["pancreatic_agent/sequential/stats.py", "tests/sequential/test_metrics_stats.py"],
+      "audit_note": "目前仅合成分布验证；真实 CI、MCID 和显著性结论未产生。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-011",
+      "topic": "Q_plan 与 GEE",
+      "choice": "Q_plan 的全失败患者政策和 GEE 阶段、转换、顺序、重复运行及轨迹编码必须显式配置；未冻结时拒绝猜测。",
+      "rationale": "这些统计语义不能从代码默认值反推；无转换单点 CP 尤其不能静默填 0。",
+      "evidence": ["pancreatic_agent/sequential/metrics.py", "pancreatic_agent/sequential/stats.py", "tests/sequential/test_metrics_stats.py"],
+      "audit_note": "冻结登记保持 DRAFT；技术失败不误写为临床不可接受。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-012",
+      "topic": "反馈主张承接对象",
+      "choice": "FeedbackClaim 以 subject_object_id 明确反馈作用对象，并保留 transition、condition、来源与原始主张引用。",
+      "rationale": "防止复核意见写回错误患者、错误状态层或错误时间对象。",
+      "evidence": ["pancreatic_agent/contracts/pdac_v21/environment.py", "pancreatic_agent/sequential/critic.py", "tests/sequential/test_feedback_repair.py"],
+      "audit_note": "Learning Critic 不能自行核验自己的主张。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-013",
+      "topic": "局部修复审计例外",
+      "choice": "局部修复仅允许指定 E/B/U 叶字段，但追加 update_log 是受控审计例外；固定输入、原输出、未变投影 hash 和独立评价必须保留。",
+      "rationale": "严格未变内容规则需要同时容纳不可变历史与可追溯修复，不允许借修复改写来源或身份。",
+      "evidence": ["pancreatic_agent/sequential/repair.py", "tests/sequential/test_feedback_repair.py"],
+      "audit_note": "纠错但破坏原计划返回 CORRECT_PLAN_DISRUPTED；没有独立临床参考只能技术评价。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-014",
+      "topic": "学习单元人工授权",
+      "choice": "LearningAuthorization 必须来自独立人工，并把 authorization_ref 绑定到 LearningUnit 内容 hash；只接受 D_evo 已独立核验单元。",
+      "rationale": "避免授权对象变化后复用旧批准，阻断 D_transfer/D_locked 学习回流。",
+      "evidence": ["pancreatic_agent/sequential/rsi.py", "tests/sequential/test_evaluator_rsi.py"],
+      "audit_note": "代码门禁通过不表示真实人工批准已发生。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-015",
+      "topic": "Z0 测量隔离",
+      "choice": "Z0 只能选择 FROZEN_MEASUREMENT_OUTPUT 或 ISOLATED_MEASUREMENT_STEP；测量输出和 Decision 输入分开，成本仍计入预算。",
+      "rationale": "避免为了测量无记忆条件而反向注入结构化记忆，且不可隐藏构建成本。",
+      "evidence": ["pancreatic_agent/sequential/experiments.py", "pancreatic_agent/sequential/__main__.py", "tests/sequential/test_experiments.py"],
+      "audit_note": "实际选择、模型面板和预算仍待预登记。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-016",
+      "topic": "离线 CLI",
+      "choice": "提供 precheck、durable-probe、replay、validate-experiment；JSON 回执只写新文件，失败非零且明确 model_called=false。",
+      "rationale": "使环境和精确输入可独立复核，避免探针意外调用真实模型或覆盖历史回执。",
+      "evidence": ["pancreatic_agent/sequential/__main__.py", "tests/sequential/test_cli.py"],
+      "audit_note": "CLI 配置有效不是实验已运行。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-017",
+      "topic": "wheel 资源与环境验收",
+      "choice": "把 resources/schemas/*.json 纳入 package-data，并保留 wheel 子目录资源回归；干净环境验收分依赖下载和 wheel 加载两部分报告。",
+      "rationale": "首轮 wheel 探针发现 schemas 子目录漏打包；修复后不能在下载受阻时把 PYTHONPATH 探针扩大为全依赖重建。",
+      "evidence": ["pyproject.toml", "tests/sequential/test_contracts.py", "validation_receipt.json"],
+      "audit_note": "恢复步骤是在可访问包索引的环境新建空环境执行 uv sync --locked 后再构建 wheel、隔离安装和 import。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-018",
+      "topic": "终点术语与 D_transfer",
+      "choice": "采用 G_clinical 术语；D_transfer 不选版、不决定 D_locked 病例纳入、不作临床放行门禁。",
+      "rationale": "按方案第10至11章及开发方案1.1的解释实施，避免 G_usable/G_clinical 两套平行终点。",
+      "evidence": ["pancreatic_agent/sequential/stats.py", "system_experiment_freeze_manifest.json"],
+      "audit_note": "此项仍需研究负责人确认；未由代码自行形成临床协议修订。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-019",
+      "topic": "静态类型检查范围",
+      "choice": "mypy 仅对 pancreatic_agent/sequential 使用 --follow-imports=skip --ignore-missing-imports --disable-error-code=import-untyped；配合 Ruff 和运行测试。",
+      "rationale": "在既有项目缺少统一严格类型配置时，为新增模块建立可执行定向检查，不借参数宣称全项目严格通过。",
+      "evidence": ["validation_receipt.json", "pancreatic_agent/sequential/reference.py", "pancreatic_agent/sequential/evaluator.py"],
+      "audit_note": "22 个源文件无错误；未检查旧代码及被 skip 的导入内部，未启用 check-untyped-defs。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-020",
+      "topic": "同 evidence_id 无版本关系的新内容",
+      "choice": "登记 PDAC21-DELTA-001：同 evidence_id 内容变化但无正式版本关系时输出 DIFFERENT_CONTENT_WITHOUT_VERSION_RELATION 待核，不计 ADDED，也不自动失效旧版本。",
+      "rationale": "真实迁移反例揭示旧实现把内容不同当新增，会夸大临床 Delta E；对象、观察和版本关系必须先独立核实。",
+      "evidence": ["scripts/cohort_construction/p2_checkpoint_harness/stages/evidence_delta.py", "tests/sequential/test_research_transitions.py", "tests/sequential/test_evidence.py"],
+      "audit_note": "这是 Delta E 解析修复，不改变患者纳入、CP 身份或临床 Reference。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-021",
+      "topic": "AUD-002 历史承诺继承",
+      "choice": "新 ConditionCommitment 继续反向锁定当前 DecisionPlan hash；DecisionPlan 以 inherited_commitment_refs 显式引用未修改的历史承诺，后续 Replay 校验完整继承链，不改写旧承诺 hash。",
+      "rationale": "方案未规定跨多个 CP 不变承诺的双向 hash 表示；独立继承引用消除循环 hash 并保留原锁定对象。",
+      "evidence": ["pancreatic_agent/contracts/pdac_v21/memory_decision.py", "pancreatic_agent/sequential/decision.py", "pancreatic_agent/sequential/replay.py", "tests/sequential/test_memory_decision.py"],
+      "audit_note": "覆盖四 CP 保持、明确修订、伪造继承及跨患者反例；属于契约语义修复，需审计新 Schema diff。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-022",
+      "topic": "AUD-003 业务恢复绑定",
+      "choice": "恢复 LangGraph 中断前比较 run/unit/attempt/input、executor、review assignment、runtime graph 和 Schema 版本；不一致直接拒绝，不自动迁移。",
+      "rationale": "方案要求精确恢复但未给出全部比较字段；选择失败关闭，避免换输入后沿用旧业务提交。",
+      "evidence": ["pancreatic_agent/sequential/graphs.py", "tests/sequential/test_business_graph.py"],
+      "audit_note": "合法迁移必须另建显式版本流程，不能通过更换 thread_id 绕过。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-023",
+      "topic": "AUD-004/005 模型调用预留与未知结果",
+      "choice": "网关在缓存读取和发送前核对 run 的患者/用途；以 run/request hash/cache namespace 事务预留逻辑调用，IN_FLIGHT 或 EXTERNAL_OUTCOME_UNKNOWN 重入阻断，确定终态失败才可新调用。",
+      "rationale": "外部请求不能保证恰好一次；选择保留未知状态并要求人工或独立对账，而不是自动重发。",
+      "evidence": ["pancreatic_agent/sequential/persistence.py", "pancreatic_agent/sequential/model_gateway.py", "tests/sequential/test_model_gateway.py"],
+      "audit_note": "取消反例证明程序不主动重发，不证明供应商没有接收或计费；显式新用途、新运行或对账后才可另发。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-024",
+      "topic": "AUD-001 生产领域执行器",
+      "choice": "新增同步 SequentialDomainExecutor 和 execute-trajectory CLI，由生产代码组装许可输入请求、调用统一 Gateway、构建 Memory/Decision、执行受限修复、提交业务结果、等待真实 submission、恢复并驱动下一 CP；同步 executor 内使用 asyncio.run，运行中 event loop 明确拒绝。",
+      "rationale": "方案未指定同步 CLI 与异步 OpenAI SDK 的衔接；集中领域服务可避免测试或调用方自行串联形成平行真值。",
+      "evidence": ["pancreatic_agent/sequential/execution.py", "pancreatic_agent/sequential/__main__.py", "tests/sequential/test_execution.py"],
+      "audit_note": "自动评审提交只接受 SYNTHETIC；真实数据返回 WAITING_FOR_REVIEW。静态供应商端到端通过不等于真实模型或临床验证。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-025",
+      "topic": "B2 与 RSI 执行衔接",
+      "choice": "B2 的冻结指南内容作为显式许可输入提供，不新增动态检索器；B/Z/F 共用生产执行器，RSI S_long/S_single 先验证共同患者、机会、预算和独立种子，再以独立 run/cache namespace 执行同一轨迹服务。",
+      "rationale": "方案未冻结指南检索基础设施和完整自动修改器；先实现可审计的输入与轨迹执行边界，不把配置校验冒充正式实验。",
+      "evidence": ["pancreatic_agent/sequential/execution.py", "pancreatic_agent/sequential/experiments.py", "pancreatic_agent/sequential/rsi.py", "tests/sequential/test_execution.py"],
+      "audit_note": "未自动生成或接受 LearningUnit/StrategyPatch；其独立人工授权、硬门禁和验收状态机保持原有约束。"
+    },
+    {
+      "choice_id": "PDAC21-ENG-026",
+      "topic": "系统默认模型",
+      "choice": "按 2026-11-29 用户指定，将 config/model_provider.json 默认 model 从 kimi-k3 改为 deepseek-v4.1-flash；保留 BOYU_MODEL 显式覆盖，不设置模型 fallback。",
+      "rationale": "用户以响应速度为优先作出明确选择；集中配置避免各模块默认值漂移。",
+      "evidence": ["config/model_provider.json", "docs/boyu-semantic-api.md", "README.md"],
+      "audit_note": "历史 kimi-k3 回执保持原样；新默认模型的真实可用性和输出质量必须单独验证。"
+    }
+  ]
+}

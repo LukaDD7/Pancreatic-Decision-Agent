@@ -113,6 +113,16 @@
         "test_javascript_python_validity_agrees_on_fixed_corpus",
         "test_datetime_rejects_offset_normalization_and_out_of_fhir_range"
       ]
+    },
+    {
+      "issue_id": "PDAC21-REG-033",
+      "problem": "Repeating groups require stable per-instance identity and identical Python/JavaScript semantics; deletion and disabled ancestry must not leave ghost answers",
+      "required_tests": [
+        "test_PDAC21_REG033_repeating_group_instance_identity",
+        "test_unsupported_types_and_repetitions_rejected",
+        "test_javascript_python_validity_agrees_on_fixed_corpus"
+      ]
     }
+
   ]
 }

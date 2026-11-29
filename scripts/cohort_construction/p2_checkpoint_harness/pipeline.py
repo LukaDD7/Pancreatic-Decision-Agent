@@ -69,6 +69,7 @@ class CaseRunner:
             store = ProposalStore(source_index=self.index, unit_id=unit["unit_id"],
                                   unit_kind=unit.get("kind"))
             stop, requests, failure = None, 0, None
+            result = None
             spent_before = self.harness.spend()["requests"]
             recovery = dict(attempts=0, recovered=False, exhausted=False,
                             sessions=[])
@@ -135,8 +136,7 @@ class CaseRunner:
                           requests=requests, summary=store.summary(),
                           diagnostic_candidate_reviews=diagnostic_reviews,
                           diagnostic_candidate_review_revisions=diagnostic_revisions,
-                          final=dict(getattr(result, "final", None) or {}) \
-                              if "result" in locals() else {},
+                          final=dict(getattr(result, "final", None) or {}),
                           failure=failure, recovery=recovery,
                           problems=[dict(local_id=entry["record"]["local_id"],
                                          citation_verdicts=[

@@ -1,11 +1,14 @@
 """Shared FHIR wire-format helpers; no clinical classification or data discovery."""
 from __future__ import annotations
+
 import copy
+import hashlib
 import json
 import math
 import uuid
 from functools import lru_cache
 from pathlib import Path
+
 from scripts.cohort_construction.p2_checkpoint_packet import canonical_sha256
 
 BASE = "https://checkpoint-research.invalid/fhir"
@@ -110,13 +113,20 @@ def parse_json_unique(text: str):
     return result
 
 
+FHIR_R4_SCHEMA_SHA256 = "2230406893b4cf002a4ee1e5e2bbeca22ac5d2d4931b3e9ef7b9594bbc376a01"
+
+
 @lru_cache(maxsize=1)
 def _schema_validator():
     import jsonschema
-    path = Path(__file__).resolve().parents[3] / "private/p2_auto_checkpoint_v0.1_20261024/standards/fhir.schema.json"
+
+    path = Path(__file__).with_name("contracts") / "fhir-r4.schema.json"
     if not path.is_file():
         fail("FHIR_R4_SCHEMA_UNAVAILABLE")
-    schema = json.loads(path.read_text(encoding="utf-8"))
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != FHIR_R4_SCHEMA_SHA256:
+        fail("FHIR_R4_SCHEMA_HASH_MISMATCH")
+    schema = json.loads(raw)
     jsonschema.Draft6Validator.check_schema(schema)
     return jsonschema.Draft6Validator(schema)
 

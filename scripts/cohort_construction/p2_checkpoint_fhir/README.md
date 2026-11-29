@@ -70,6 +70,6 @@ python -m scripts.cohort_construction.p2_checkpoint_fhir research-export --input
 
 输出以独占创建模式写入，拒绝覆盖已有文件。所有 API/CLI 均离线，不调用临床 LLM。正式临床资料还需获准的独立材料审核与可信分配台账。
 
-`validate_fhir_r4` 使用仓库既有完整 R4 JSON Schema：`private/p2_auto_checkpoint_v0.1_20261024/standards/fhir.schema.json`。测试同时执行包级 allowlist、完整 JSON Schema、篡改及跨语言对照。需要 Python `jsonschema`，测试另外需要 `pytest`。机械通过不证明临床资料范围正确或专家意见正确。
+`validate_fhir_r4` 使用随代码固定的官方完整 R4 JSON Schema：`contracts/fhir-r4.schema.json`。来源为 HL7 `https://hl7.org/fhir/R4/fhir.schema.json`，SHA-256 及迁移原因登记于 `contracts/fhir-r4.provenance.json`，运行时再次核验该 hash，不再依赖个人外置归档路径。测试同时执行包级 allowlist、完整 JSON Schema、篡改及跨语言对照。需要 Python `jsonschema`，测试另外需要 `pytest`。机械通过不证明临床资料范围正确或专家意见正确。
 
 规范依据：[FHIR R4 Basic](https://hl7.org/fhir/R4/basic.html)、[Bundle](https://hl7.org/fhir/R4/bundle.html)、[DocumentReference](https://hl7.org/fhir/R4/documentreference.html)、[Questionnaire](https://hl7.org/fhir/R4/questionnaire.html)、[QuestionnaireResponse](https://hl7.org/fhir/R4/questionnaireresponse.html)、[Extensibility](https://hl7.org/fhir/R4/extensibility.html)、[Attachment.hash 定义](https://hl7.org/fhir/R4/datatypes-definitions.html#Attachment.hash)。

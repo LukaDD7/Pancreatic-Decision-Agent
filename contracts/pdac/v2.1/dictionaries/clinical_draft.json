@@ -1,0 +1,15 @@
+{
+  "format": "pdac-v21-clinical-dictionary-draft-1.0",
+  "status": "DRAFT",
+  "protocol_version": "2.1",
+  "clinical_values_frozen": false,
+  "belief_dimensions": [
+    {"dimension": "ANATOMY", "states": [], "state_status": "CLINICAL_FREEZE_REQUIRED"},
+    {"dimension": "BIOLOGY", "states": [], "state_status": "CLINICAL_FREEZE_REQUIRED"},
+    {"dimension": "PATIENT_CONDITION", "states": [], "state_status": "CLINICAL_FREEZE_REQUIRED"}
+  ],
+  "uncertainty_states": ["UNRESOLVED", "PARTIALLY_RESOLVED", "RESOLVED", "NO_LONGER_RELEVANT", "UNDETERMINED"],
+  "action_dictionary_ref": "configs/action_dictionary.v0.2.draft.json",
+  "action_semantic_mapping_status": "DRAFT_NOT_CLINICAL_REFERENCE",
+  "missing_value_rule": "No state is inferred from absent evidence; no default negative or no-adverse-evidence category is supplied."
+}

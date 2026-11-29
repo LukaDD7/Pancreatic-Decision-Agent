@@ -1,0 +1,105 @@
+{
+  "format": "pdac-v21-real-model-development-smoke-1.0",
+  "receipt_date": "2026-11-29",
+  "status": "PASS_TRANSPORT_EXACT_BASELINE_MATCH_LIMITED_DISCOVERY_SMOKE",
+  "purpose": "应用户要求，对同一真实去标识病例的新旧 Harness 各执行最多一次真实发现阶段模型请求，核对实际前后差异。",
+  "scope": {
+    "development_smoke": true,
+    "formal_model_experiment": false,
+    "full_case_completed": false,
+    "clinical_validation": false,
+    "doctor_release_created": false,
+    "clinical_reference_created": false,
+    "patient_text_in_this_report": false
+  },
+  "common_input": {
+    "source_sha256": "79b89472af01e4f4999d633ffa6643837ed7686f75660f79102f37b55b9b3e89",
+    "config_sha256": "4f984a3a663a53acef036e1b0152f77c8bc10dd3a020fc050956226e6dd7e779",
+    "provider_profile": "boyu",
+    "model": "kimi-k3",
+    "stage": "discovery",
+    "max_requests_per_run": 1,
+    "max_total_tokens_per_run": 50000,
+    "temperature": 0,
+    "independent_empty_cache_per_run": true
+  },
+  "runs": {
+    "baseline": {
+      "commit": "9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257",
+      "code_sha256": "a778d8bead1f4f6644e5cc8837317f9eb369030399a69b3709da385e33191fb5",
+      "contract_sha256": "066f655cfd9939ef6395140a6dc37a39ad2b5777390c700ec2fb5003e23bd1a4",
+      "private_output_root": "private/pdac-v21-real-smoke-baseline-20261129",
+      "invocation_id": "2b01e7a72eff4584bb6aefaac2c087a7",
+      "provider_invocation_occurred": true,
+      "cached": false,
+      "http_status": 200,
+      "http_attempts": 1,
+      "elapsed_seconds": 1.537,
+      "process_exit_code": 1,
+      "run_status": "INCOMPLETE",
+      "stop": "request_budget",
+      "failure": null,
+      "usage": {
+        "prompt_tokens": 3321,
+        "completion_tokens": 16,
+        "total_tokens": 3337
+      }
+    },
+    "current": {
+      "baseline_commit": "9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257",
+      "state": "UNCOMMITTED_PDAC_V21_WORKTREE",
+      "code_sha256": "6e20b6cc0f7a3b6c012e8c72237b025628ba8cdb892c4264c2dbb05a08242430",
+      "contract_sha256": "9aee92d45be5e6045081e847ad0fee5e3f6ca2d76f90f4d4be787c8e53823059",
+      "private_output_root": "private/pdac-v21-real-smoke-20261129",
+      "invocation_id": "4c82429ec31f4cab89a339fef1b6349a",
+      "provider_invocation_occurred": true,
+      "cached": false,
+      "http_status": 200,
+      "http_attempts": 1,
+      "elapsed_seconds": 4.372,
+      "process_exit_code": 1,
+      "run_status": "INCOMPLETE",
+      "stop": "request_budget",
+      "failure": null,
+      "usage": {
+        "prompt_tokens": 3321,
+        "completion_tokens": 16,
+        "total_tokens": 3337
+      }
+    }
+  },
+  "comparison": {
+    "exact_request_match": true,
+    "request_sha256": "bf5e9b92596b2c42cbc521888d78e0f892e328a30fac0937d890e5f3de410c88",
+    "declared_messages_sha256": "395cde7a3aaf60861dd93230ed7cd171d3c162e9696b66bc595adc6679a3e3b2",
+    "declared_system_sha256": "fb2634aea3884a92bdc5171bbcc0d48501506a30ea07b6dc20638e8759d4c119",
+    "exact_raw_response_match": true,
+    "response_sha256": "b9c651785e944ed8acd53685f81f5441e1edbefc6451277d79b22753917cb691",
+    "exact_parsed_content_match": true,
+    "content_sha256": "3885aab3ccd0852d36c7fe10b9330f4ec8b5700275094a91124b11012440973d",
+    "parsed_content_kind": "SKILL_SHORTHAND",
+    "parsed_content": {
+      "skill": {
+        "name": "discovery"
+      }
+    },
+    "usage_match": true,
+    "case_result_byte_identical": true,
+    "case_result_sha256": "de3f7369dfd601f5fcd46155a64df7773402adda08a235e9df1a14cf7e9085fd",
+    "first_unit_final_empty_in_both": true,
+    "candidate_spans_in_both": 0,
+    "total_provider_invocations": 2,
+    "total_tokens_across_both_runs": 6674
+  },
+  "interpretation": {
+    "observed_model_output_difference": "NONE_IN_THIS_SINGLE_REQUEST_PAIR",
+    "process_exit_code_meaning": "预算使病例未完成，入口按设计返回 1；不是 provider 或解析失败。",
+    "zero_candidate_meaning": "首次响应为技能加载简写，Harness 发出格式纠错反馈后即达到一次请求预算；零候选不是临床阴性，也不是完整发现结果。",
+    "contract_difference": "运行契约包含代码 hash；当前 worktree 修复 pipeline 并新增模块，因此契约 hash 不同，但本次实际模型请求完全相同。",
+    "arch001_failure_final_carryover_exercised": false,
+    "arch001_reason": "该缺陷要求前一单位成功、后一单位请求失败；本次没有构造或遇到此真实序列，不能据此宣称真实病例缺陷影响已验证。",
+    "sequential_langgraph_decision_rsi_exercised": false,
+    "formal_experiment_count_after_this_smoke": 0,
+    "generalization_limit": "仅一例、每版一次 discovery 请求；不评价完整病例、临床准确性、五人 Reference、正式模型面板、统计终点或独立评价。"
+  }
+}

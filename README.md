@@ -4,7 +4,7 @@
 
 2026-10-23 当前按 [P2验证与医生盲评衔接流程 v0.3](docs/P2-重建验证与医生盲评衔接流程-v0.3-20261023.md) 推进：小规模独立原文重建标注，加全量医生checkpoint有效性检查与Clinical Reference；结构问题修订后重新盲评。已修复事件评估和FP分母，提供独立调用与追加式评审台账。算法保留 [Decision Graph v0.2](scripts/cohort_construction/p2_relation_graph/README.md) 和run07候选检索。临床数据和结果均保存在本地忽略目录，人工标注及正式医生盲评尚待实际执行。
 
-后续语义模型调用与自动化默认复用 [博约 / kimi-k3 配置](docs/boyu-semantic-api.md)。密钥沿用本机配置，不进入代码。模型提议不构成医生 Reference。
+后续语义模型调用与自动化默认复用 [博约 / deepseek-v4.1-flash 配置](docs/boyu-semantic-api.md)（2026-11-29 用户指定；此前默认 `kimi-k3`）。密钥沿用本机配置，不进入代码；`BOYU_MODEL` 仅作显式覆盖，不做静默回退。模型提议不构成医生 Reference。
 
 Phase A 交接入口为 `python -m pancreatic_agent.phase_a`：冻结四问输入与来源复核记录、离线校验、按指定模型独立复跑。克隆后的虚构示例、真实样本交接包使用方式、历史 Codex 复核执行过程与数据流转见 [Phase A 交接指南](docs/phase-a-handoff.md)。真实样本另以本地包交接，不进入公开仓库。
 

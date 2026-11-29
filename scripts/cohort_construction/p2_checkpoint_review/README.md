@@ -19,11 +19,11 @@ validate_submission(submission, frozen_checkpoint_packet)
 
 - 必须 `resourceType=Questionnaire`、`status=active`，提供绝对 URI `url` 和明确 `version`。`active` 仅是传输生命周期要求，不代表研究临床方案已经冻结。
 - 题型：`group`、`display`、`choice`、`string`、`text`、`boolean`、`integer`、`decimal`、`date`。
-- `group` 可以嵌套，必须包含子项，不能重复。required group 至少包含一个可作答的后代问题；不能仅含 display。只有 `choice` 允许 `repeats=true`；相应响应使用一个 `item` 的多个 `answer`。问题下嵌套子题、重复非 choice 题及 `open-choice` 均拒绝。
+- `group` 可以嵌套，必须包含子项；required group 至少包含一个可作答后代，不能仅含 display。`group.repeats=true`表示受控对象列表，响应中每个实例使用相同 `linkId` 和不同的 FHIR 原生 `QuestionnaireResponse.item.id`；该 `id` 即本应用的稳定 `item_instance_id`，限 1–64 个字母、数字、连字符或点，且整张响应内唯一。非重复 item 不允许该实例 `id`。重复 group 可以不包含实例；已出现的实例仍按其子题规则检查空项和必答。`choice.repeats=true`仍使用一个 `item` 的多个 `answer`，其他题型不允许重复。
 - `choice` 必须携带非空 `answerOption`，同题仅一种选项类型：`valueCoding` 或 `valueString`。Coding 身份按 `system`、`code`、可选 `version` 精确匹配；`display` 不充当代码身份。未知选项、重复选项或重复作答均拒绝。
 - `initial`、`initialSelected`（包括 false）、`answerValueSet`、`definition`、扩展、动态取值及未知字段出现即拒绝。`readOnly=true` 拒绝；`readOnly=false` 可用于问题或 group，但 display 禁止该字段。
 - `maxLength` 仅支持 string/text 的正整数，按 Unicode codepoint 计数。Boolean 必须为真正布尔值，integer 为 FHIR 32 位整数；`1.0` 或 `1e0` 不充当 integer。decimal 为有限 JSON 数字且绝对值不超过 `9007199254740991`。date 限完整有效 `YYYY-MM-DD`。资源 `date`/响应 `authored` 限完整带时区 dateTime，偏移范围不得超过 ±14:00，拒绝无效偏移归一化及闰秒。
-- `enableWhen` 可以引用深度优先顺序中已出现的叶问题；拒绝未来、自身、group、display 引用。支持 `exists`、`=`、`!=`；`>`、`<`、`>=`、`<=` 限数字或完整日期。条件类型必须与引用问题一致；多个条件必须明确 `enableBehavior=all|any`。前序依赖限制是本应用的安全子集要求。
+- `enableWhen` 可以引用深度优先顺序中已出现的叶问题；拒绝未来、自身、group、display 引用。支持 `exists`、`=`、`!=`；`>`、`<`、`>=`、`<=` 限数字或完整日期。条件类型必须与引用问题一致；多个条件必须明确 `enableBehavior=all|any`。前序依赖限制是本应用的安全子集要求。重复 group 内外的条件解析按最近重复祖规划分作用域：条件源和目标必须具有相同作用域，禁止跨实例或从实例内引用外层问题，避免把另一对象的答案串入当前对象。
 
 多个答案时，`=` 和大小比较按“至少一个答案满足该运算”计算；`!=` 按“不存在等于目标的答案”计算，例如 `{A,B} != A` 为假，`{B} != A` 为真，无答案时 `!= A` 也为真。`false` 和 `0` 均为真实已答值。禁用父 group 会禁用全部后代；禁用项不得出现在响应中，界面必须在条件变化后清掉对应答案。空白字符串和空 `answer` 数组不能充当答案。
 
@@ -31,7 +31,7 @@ validate_submission(submission, frozen_checkpoint_packet)
 
 纯空白字符串的判定使用明确的跨语言集合：Python Unicode `isspace()` 字符加 U+FEFF。普通 JS `trim()` 与 Python `strip()` 的集合不同，不能直接替代本规则。URI 必须具有非空的冒号后部分，并排除同一集合中的空白/BOM。
 
-响应必须绑定 `url|version`，提交默认只接收 `completed`。`require_completed=False` 供草稿结构检查使用；其 PASS 不代表可进入正式盲评台账。回答必须保留表单树结构及兄弟项顺序，可省略未答可选问题。未知 linkId、重复 item、显示文本作答、group 作答、一个答案包含多种 value[x]、额外附件或字段均拒绝。
+响应必须绑定 `url|version`，提交默认只接收 `completed`。`require_completed=False` 供草稿结构检查使用；其 PASS 不代表可进入正式盲评台账。回答必须保留表单树结构及兄弟项顺序，可省略未答可选问题。未知 linkId、非重复 item 重复、重复 group 实例身份缺失/重复、显示文本作答、group 作答、一个答案包含多种 value[x]、额外附件或字段均拒绝。禁用父项或条件项不得携带残留答案；界面在条件变化后清除对应答案和重复实例。
 
 ## 完整字段白名单
 
@@ -40,7 +40,7 @@ validate_submission(submission, frozen_checkpoint_packet)
 |Questionnaire|resourceType, id, url, version, status, experimental, name, title, description, purpose, publisher, date, language, item|
 |Questionnaire.item|linkId, prefix, text, type, required, repeats, readOnly, maxLength, answerOption, enableWhen, enableBehavior, item|
 |QuestionnaireResponse|resourceType, id, questionnaire, status, authored, item|
-|QuestionnaireResponse.item|linkId, text, answer, item|
+|QuestionnaireResponse.item|linkId, id（仅重复 group 实例）, text, answer, item|
 |Coding|system, version, code, display|
 
 子结构中的 `answerOption` 仅允许一个 `valueCoding` 或 `valueString`；`enableWhen` 仅允许 `question`、`operator` 和一个受支持的 `answer[x]`；实际 answer 仅允许该题对应的一个 `value[x]`。响应可附题目 `text`，但必须与冻结题目原文完全一致。

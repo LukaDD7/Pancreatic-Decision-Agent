@@ -13,12 +13,12 @@ from datetime import date, datetime
 import math
 import re
 
-VALIDATOR_VERSION = "0.1.0"
+VALIDATOR_VERSION = "0.2.0"
 SUPPORTED_TYPES = frozenset({"group", "display", "choice", "string", "text", "boolean", "integer", "decimal", "date"})
 Q_FIELDS = frozenset({"resourceType", "id", "url", "version", "status", "experimental", "name", "title", "description", "purpose", "publisher", "date", "language", "item"})
 ITEM_FIELDS = frozenset({"linkId", "prefix", "text", "type", "required", "repeats", "readOnly", "maxLength", "answerOption", "enableWhen", "enableBehavior", "item"})
 R_FIELDS = frozenset({"resourceType", "id", "questionnaire", "status", "authored", "item"})
-R_ITEM_FIELDS = frozenset({"linkId", "text", "answer", "item"})
+R_ITEM_FIELDS = frozenset({"linkId", "id", "text", "answer", "item"})
 CODING_FIELDS = frozenset({"system", "version", "code", "display"})
 VALUE_FIELDS = {"boolean": "valueBoolean", "integer": "valueInteger", "decimal": "valueDecimal", "date": "valueDate", "string": "valueString", "text": "valueString"}
 OPERATORS = frozenset({"exists", "=", "!=", ">", "<", ">=", "<="})
@@ -145,6 +145,7 @@ class _Model:
     parents: dict
     option_kinds: dict
     option_values: dict
+    repeat_scopes: dict
 
 
 def _compile(q):
@@ -164,7 +165,7 @@ def _compile(q):
         _bool(q["experimental"], "$.experimental")
     if "date" in q:
         _date_time(q["date"], "$.date")
-    model = _Model(q=q, by_id={}, order=[], parents={}, option_kinds={}, option_values={})
+    model = _Model(q=q, by_id={}, order=[], parents={}, option_kinds={}, option_values={}, repeat_scopes={})
 
     def walk(items, parent, path):
         _array(items, path)
@@ -187,8 +188,12 @@ def _compile(q):
                 _fail("READ_ONLY_UNSUPPORTED", p + ".readOnly")
             if kind == "display" and any(key in item for key in ("required", "repeats", "readOnly")):
                 _fail("DISPLAY_CANNOT_HAVE_QUESTION_FLAGS", p)
-            if item.get("repeats") and kind != "choice":
+            if item.get("repeats") and kind not in ("choice", "group"):
                 _fail("ONLY_CHOICE_REPETITION_SUPPORTED", p + ".repeats")
+            repeat_scope = [] if parent is None else list(model.repeat_scopes[parent])
+            if parent is not None and model.by_id[parent].get("repeats"):
+                repeat_scope.append(parent)
+            model.repeat_scopes[link] = repeat_scope
             if "maxLength" in item:
                 if kind not in ("string", "text") or type(item["maxLength"]) is not int or item["maxLength"] <= 0:
                     _fail("UNSUPPORTED_MAX_LENGTH", p + ".maxLength")
@@ -224,6 +229,8 @@ def _compile(q):
                 source = condition.get("question")
                 if not isinstance(source, str) or source not in model.by_id or model.by_id[source]["type"] in ("group", "display"):
                     _fail("CONDITION_REQUIRES_PRECEDING_QUESTION", cp + ".question")
+                if model.repeat_scopes[source] != repeat_scope:
+                    _fail("CONDITION_CROSS_REPEAT_SCOPE_UNSUPPORTED", cp + ".question")
                 operator = condition.get("operator")
                 if not isinstance(operator, str) or operator not in OPERATORS:
                     _fail("UNSUPPORTED_CONDITION_OPERATOR", cp + ".operator")
@@ -272,7 +279,7 @@ def validate_questionnaire(q: dict) -> dict:
 
 
 def validate_questionnaire_response(q: dict, response: dict, *, require_completed: bool = True) -> dict:
-    """Validate exact form binding, tree, types, options and enabled requirements."""
+    """Validate form binding, instance identity, tree, types and enabled requirements."""
     model = _compile(q)
     _object(response, "$response", R_FIELDS)
     if response.get("resourceType") != "QuestionnaireResponse":
@@ -289,36 +296,64 @@ def validate_questionnaire_response(q: dict, response: dict, *, require_complete
         _date_time(response["authored"], "$response.authored")
     if "id" in response:
         _string(response["id"], "$response.id")
-    present, answers = {}, {}
 
-    def walk(items, expected, parent, path):
+    scopes = {}
+    answers_by_node, children_by_node = {}, {}
+    instance_ids, instance_order = set(), []
+
+    def scope_data(scope_key):
+        return scopes.setdefault(scope_key, {"answers": {}, "enabled": {}})
+
+    def parse(items, expected, parent, scope_key, container_key, path):
         _array(items, path)
         siblings = {item["linkId"]: index for index, item in enumerate(expected)}
-        last_position = -1
+        grouped, seen, last_position = {}, set(), -1
         for index, ritem in enumerate(items):
             p = f"{path}[{index}]"
             _object(ritem, p, R_ITEM_FIELDS)
             link = _string(ritem.get("linkId"), p + ".linkId")
             if link not in model.by_id:
                 _fail("UNKNOWN_RESPONSE_LINK_ID", p + ".linkId")
-            if link in present:
-                _fail("DUPLICATE_RESPONSE_ITEM", p + ".linkId")
             if link not in siblings or model.parents[link] != parent:
                 _fail("RESPONSE_HIERARCHY_MISMATCH", p + ".linkId")
-            if siblings[link] <= last_position:
+            if link in seen:
+                _fail("DUPLICATE_RESPONSE_ITEM", p + ".linkId")
+            if siblings[link] < last_position:
                 _fail("RESPONSE_ORDER_MISMATCH", p + ".linkId")
             last_position = siblings[link]
             item = model.by_id[link]
-            present[link] = ritem
+            repeating_group = item["type"] == "group" and item.get("repeats", False)
+            if repeating_group:
+                instance_id = ritem.get("id")
+                if not isinstance(instance_id, str) or not re.fullmatch(r"[A-Za-z0-9\-.]{1,64}", instance_id):
+                    _fail("ITEM_INSTANCE_ID_REQUIRED", p + ".id")
+                if instance_id in instance_ids:
+                    _fail("DUPLICATE_ITEM_INSTANCE_ID", p + ".id")
+                instance_ids.add(instance_id)
+                instance_order.append(instance_id)
+            else:
+                if "id" in ritem:
+                    _fail("UNEXPECTED_ITEM_INSTANCE_ID", p + ".id")
+                if link in seen:
+                    _fail("DUPLICATE_RESPONSE_ITEM", p + ".linkId")
+                seen.add(link)
+            grouped.setdefault(link, []).append((ritem, p))
             if "text" in ritem and ritem["text"] != item.get("text"):
                 _fail("RESPONSE_TEXT_MISMATCH", p + ".text")
             kind = item["type"]
             if kind in ("group", "display"):
                 if "answer" in ritem:
                     _fail("NONQUESTION_CANNOT_HAVE_ANSWERS", p + ".answer")
-                if kind == "group" and "item" in ritem:
-                    walk(ritem["item"], item["item"], link, p + ".item")
-                elif kind == "display" and "item" in ritem:
+                if kind == "group":
+                    child_scope = scope_key
+                    child_container = container_key + "/" + link
+                    if repeating_group:
+                        child_scope = scope_key + "/" + link + ":" + ritem["id"]
+                        child_container += ":" + ritem["id"]
+                    children_by_node[id(ritem)] = parse(
+                        ritem["item"], item["item"], link, child_scope, child_container, p + ".item",
+                    ) if "item" in ritem else {}
+                elif "item" in ritem:
                     _fail("DISPLAY_CANNOT_HAVE_CHILDREN", p + ".item")
                 continue
             if "item" in ritem:
@@ -342,22 +377,22 @@ def validate_questionnaire_response(q: dict, response: dict, *, require_complete
                     if value in values:
                         _fail("DUPLICATE_ANSWER", ap)
                     values.append(value)
-            answers[link] = values
+            answers_by_node[id(ritem)] = values
+            scope_data(scope_key)["answers"][link] = values
+        return grouped
 
-    if "item" in response:
-        walk(response["item"], q["item"], None, "$response.item")
-    enabled = {}
+    root = parse(response["item"], q["item"], None, "", "$response", "$response.item") if "item" in response else {}
+    required_check = require_completed or status in ("completed", "amended")
+    enabled_links, answered_count = set(), 0
 
-    def condition_met(condition):
+    def condition_met(condition, data):
         source = condition["question"]
-        values = answers.get(source, []) if enabled.get(source, False) else []
+        values = data["answers"].get(source, []) if data["enabled"].get(source, False) else []
         operator = condition["operator"]
         if operator == "exists":
             return bool(values) == condition["answerBoolean"]
         key = next(key for key in condition if key.startswith("answer"))
         value = _primitive("value" + key[6:], condition[key], "$condition")
-        # != is absence of an equal answer, not existence of a different one.
-        # This matters for multiple selections and unanswered optional questions.
         if operator == "!=":
             return not any(answer == value for answer in values)
         checks = {"=": lambda a: a == value,
@@ -365,39 +400,55 @@ def validate_questionnaire_response(q: dict, response: dict, *, require_complete
                   ">=": lambda a: a >= value, "<=": lambda a: a <= value}
         return any(checks[operator](answer) for answer in values)
 
-    required_check = require_completed or status in ("completed", "amended")
+    def evaluate(expected, grouped, scope_key, parent_enabled):
+        nonlocal answered_count
+        data = scope_data(scope_key)
+        subtree_answered = False
+        for item in expected:
+            link = item["linkId"]
+            repeating_group = item["type"] == "group" and item.get("repeats", False)
+            entries = grouped.get(link, [])
+            implicit_repeat = repeating_group and not entries
+            if not entries:
+                entries = [(None, f"$.linkId[{link}]")]
+            for ritem, path in entries:
+                conditions = item.get("enableWhen", [])
+                results = [condition_met(condition, data) for condition in conditions]
+                own_enabled = (all(results) if item.get("enableBehavior") == "all" else any(results)) if results else True
+                enabled = parent_enabled and own_enabled
+                data["enabled"][link] = enabled
+                if enabled:
+                    enabled_links.add(link)
+                if ritem is not None and not enabled:
+                    _fail("DISABLED_ITEM_PRESENT", path)
+                values = answers_by_node.get(id(ritem), []) if ritem is not None else []
+                if enabled and values:
+                    answered_count += 1
+                    subtree_answered = True
+                child_answered = False
+                if item["type"] == "group" and not implicit_repeat:
+                    child_scope = scope_key
+                    if repeating_group:
+                        child_scope = scope_key + "/" + link + ":" + ritem["id"]
+                    child_answered = evaluate(
+                        item["item"], children_by_node.get(id(ritem), {}) if ritem is not None else {},
+                        child_scope, enabled,
+                    )
+                if required_check and enabled and item.get("required"):
+                    if item["type"] == "group":
+                        if ritem is None or not child_answered:
+                            _fail("REQUIRED_GROUP_MISSING", path)
+                    elif not values:
+                        _fail("REQUIRED_ANSWER_MISSING", path)
+                subtree_answered = subtree_answered or child_answered
+        return subtree_answered
 
-    def answered_descendant_of(group):
-        for answer_link, values in answers.items():
-            if not values:
-                continue
-            ancestor = model.parents[answer_link]
-            while ancestor is not None:
-                if ancestor == group:
-                    return True
-                ancestor = model.parents[ancestor]
-        return False
-
-    for link in model.order:
-        item, parent = model.by_id[link], model.parents[link]
-        conditions = item.get("enableWhen", [])
-        results = [condition_met(condition) for condition in conditions]
-        own_enabled = (all(results) if item.get("enableBehavior") == "all" else any(results)) if results else True
-        enabled[link] = own_enabled and (parent is None or enabled[parent])
-        if not enabled[link]:
-            if link in present:
-                _fail("DISABLED_ITEM_PRESENT", f"$response.linkId[{link}]")
-            continue
-        if required_check and item.get("required"):
-            if item["type"] == "group":
-                if link not in present or not answered_descendant_of(link):
-                    _fail("REQUIRED_GROUP_MISSING", f"$response.linkId[{link}]")
-            elif not answers.get(link):
-                _fail("REQUIRED_ANSWER_MISSING", f"$response.linkId[{link}]")
+    evaluate(q["item"], root, "", True)
     return {"status": "PASS", "validator_version": VALIDATOR_VERSION,
             "questionnaire": canonical, "response_status": status,
-            "answered_item_count": sum(bool(values) for values in answers.values()),
-            "enabled_link_ids": [link for link in model.order if enabled[link]]}
+            "answered_item_count": answered_count,
+            "enabled_link_ids": [link for link in model.order if link in enabled_links],
+            "item_instance_ids": instance_order}
 
 
 def validate_submission(submission: dict, packet: dict) -> dict:

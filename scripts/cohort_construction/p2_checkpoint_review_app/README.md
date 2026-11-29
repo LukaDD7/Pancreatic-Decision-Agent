@@ -34,7 +34,8 @@ python3 -m scripts.cohort_construction.p2_checkpoint_review_app.build \
 ## 表单操作
 
 - `choice.repeats=true`产生多选；单选和布尔题可以清除，恢复未作答。所有题目初始不填答案。
-- 依赖题依据冻结问卷的`enableWhen/enableBehavior`显示；条件不成立时，清空旧答案并从导出中省略。
+- `group.repeats=true`显示“新增条目/删除此条目”。每个新增实例生成 UUID 并写入响应 `item.id`，删除其他实例不会改变幸存实例身份；嵌套重复 group 使用同一规则。
+- 依赖题依据冻结问卷的`enableWhen/enableBehavior`显示；条件不成立时，清空旧答案并从导出中省略。重复 group 的父条件关闭会移除其实例及后代答案，不会在重新开启时恢复旧实例。
 - 必填、选项代码/系统/版本、类型、组结构、字符数与表单版本均校验。`false`、整数0与空答案分别处理。
 - 纯空白不算已答；字符数按Unicode code point，保留原文换行和BOM，不做NFC/NFKC规范化。
 - 原始JSON拒绝重复key、非有限数和未配对surrogate。整数题及整数约束保留文件内原数字词法，拒绝`1.0`或`1e0`冒充整数；普通JavaScript对象自身无法追溯其原始数字拼写，因此文件入口必须使用`parseJsonUnique`。

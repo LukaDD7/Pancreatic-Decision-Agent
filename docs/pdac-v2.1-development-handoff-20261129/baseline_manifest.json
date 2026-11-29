@@ -1,0 +1,70 @@
+{
+  "format": "pdac-v21-baseline-manifest-1.0",
+  "receipt_date": "2026-11-29",
+  "status": "IMPLEMENTED_UNCOMMITTED_WORKTREE",
+  "protocol": {
+    "declared_path": "/Users/lucachangretta/Downloads/PDAC_研究方案_v2.1_完整讨论版_含研究时间表.docx",
+    "declared_sha256": "f73dbf9ffae483287c9fb01a4fb1beffe67aeaf4834c3be5538f1bb220e7e743",
+    "hash_source": "任务清单.json",
+    "version": "2.1"
+  },
+  "git": {
+    "worktree": "/Users/lucachangretta/Documents/ChatGPT/_wt_pdac_sequential_agent",
+    "branch": "pdac/sequential-decision-agent",
+    "selected_baseline_commit": "9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257",
+    "selected_baseline_subject": "docs(p2): record fresh ten-case checkpoint validation",
+    "observed_target_head_in_plan": "bae2463935119c4741989d2af3ceab270fa6f3be",
+    "selected_baseline_is_ancestor_of_observed_target_head": true,
+    "selection_reason": "按方案的 proposed_pdac_baseline 开发，保留 PDAC r61 重建 Harness，不合并其他分支的 IPMN/NAT 专属改动。",
+    "implementation_commit": null,
+    "commit_or_push_performed": false,
+    "main_worktree_modified_by_this_task": false,
+    "tracked_diff_sha256": "d56e5917b94630045c51597319597e292c5ea1e30d23a909cc6c05b0bf5bf22d",
+    "tracked_diff_scope": "git diff，不含新增未跟踪文件；新增实现由本目录及 validation_receipt.json 的验证范围界定，不是提交级冻结。"
+  },
+  "environment": {
+    "python": "3.11.15",
+    "python_requirement": ">=3.11,<3.12",
+    "uv": "0.11.6",
+    "platform": "macOS 27.0.1",
+    "dependency_manager": "uv",
+    "dependency_lock_path": "uv.lock",
+    "dependency_lock_sha256": "e812173684a0703c4dd7a4edc3f5a2c58fbf3f10b1faf0eebee79a1543d0d14d",
+    "pyproject_sha256": "f7cf3058822e3707ae0e83343b7b3f780bfc1b2d17a61bf19cd8960bf683e85c",
+    "python_version_file_sha256": "db82937e1f1830581a9553c7814f5c5fcacb6dfdef8310b43e9a812c887acaf5",
+    "locked_sync_command": "uv sync --locked --extra sequential --extra test --extra cohort",
+    "locked_sync_status": "PASS_EXISTING_PROJECT_ENVIRONMENT_79_PACKAGES_LOCK_UNCHANGED",
+    "fully_clean_environment_rebuild_status": "EXTERNAL_NETWORK_BLOCKER",
+    "clean_rebuild_limit": "尚未证明无缓存干净环境可下载全部锁定依赖；wheel 资源探针使用项目已锁依赖的 PYTHONPATH，不能冒称全依赖离线重建。"
+  },
+  "contract_resources": {
+    "schema_pack_sha256": "36ee34a15e9426dd70078ca6f496b41700b568f05cd8594e15d1db0acadd3749",
+    "metric_specs_sha256": "42ef05605228ed01eb55d7e0fd25da2cc8aad77717c0bf35caace643af1b3809",
+    "freeze_registry_sha256": "47b64b9299389e675fc893af01bd780a62bb49470a7301003840a7d6d86069aa",
+    "fhir_r4_schema_sha256": "2230406893b4cf002a4ee1e5e2bbeca22ac5d2d4931b3e9ef7b9594bbc376a01",
+    "fhir_r4_provenance_sha256": "0ad2be154e0b0fd85e654d379e5c72573ab753206273761f953d8d7188f2e8c0"
+  },
+  "r61_real_migration": {
+    "input_root": "/Users/lucachangretta/Documents/ChatGPT/不可逆胰腺癌根治术决策智能体/private/p2_harness_live_20261119/materials-r61-ten-case-delivery",
+    "input_accessibility": "READ_ONLY_INPUT_ACCESSIBLE",
+    "assembly_receipt_byte_sha256": "599f209a73c38c8af460894aebf19fe6ce7c1d3d380a9fbe282f673c75dab008",
+    "output_root": "private/pdac-v21-r61-migration-20261129-r2",
+    "output_accessibility": "ACCESSIBLE_IGNORED_PRIVATE_DIRECTORY",
+    "old_outputs_modified": false,
+    "new_model_inference_performed": false,
+    "migration_report_sha256": "8b6877b93ed724f17cc3c749101f40b0afe0f642242f2cad5e3971ad89048a45",
+    "artifact_manifest_sha256": "925c3805a1ad2549c7adb9667b090818379c9cc41cf16d3a964a4cf88ea4fddd",
+    "artifact_entries": 689,
+    "directory_file_count_including_manifest_and_report": 690,
+    "directory_bytes": 267133265,
+    "original_source_bundles_independently_re_read": false
+  },
+  "p1_regression_receipt": {
+    "path": "private/pdac-v21-p1-regression-20261129-r1.json",
+    "sha256": "ea7f4f23e1102e697cc262da8646432c1ce6a8f109afb5545a7527cc6d4704ff",
+    "status": "PASS",
+    "active_tests": 55,
+    "legacy_tests": 51,
+    "required_tests_skipped": []
+  }
+}

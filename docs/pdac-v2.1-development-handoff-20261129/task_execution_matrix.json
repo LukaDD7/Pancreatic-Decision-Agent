@@ -1,0 +1,280 @@
+{
+  "format": "pdac-v21-task-execution-matrix-1.0",
+  "receipt_date": "2026-11-29",
+  "source_plan": "任务清单.json",
+  "source_plan_status_preserved": true,
+  "status_semantics": {
+    "CODE_AND_SYNTHETIC_PASS": "当前可实现的代码、契约及合成反例已验证；不等于真实临床、模型或统计研究完成。",
+    "REAL_DATA_ADAPTED_REVIEW_REQUIRED": "真实 r61 已只读适配并验证交付内 lineage，但未获独立临床或来源时间认证。",
+    "EXTERNAL_DEPENDENCY_PENDING": "仅有登记的真实外部事项未完成，已列已完成部分与恢复步骤。",
+    "EXTERNAL_NETWORK_BLOCKER": "本地实现和现有锁环境通过，但完全干净环境的依赖下载受外部网络阻断。"
+  },
+  "tasks": [
+    {
+      "task_id": "PDAC21-00",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "REAL_DATA_ADAPTED_REVIEW_REQUIRED",
+      "implementation": ["9e59158 PDAC 基线独立 worktree", "r61 十例只读迁移与 hash lineage", "未合并 IPMN/NAT 或修改主工作树"],
+      "validation": ["tests/sequential/test_migration_export.py", "baseline_manifest.json", "migration_report.json", "P1 106 项回执"],
+      "external_dependencies": ["PDAC21-EXT-SOURCE-001"]
+    },
+    {
+      "task_id": "PDAC21-16",
+      "implementation_status": "EXTERNAL_NETWORK_BLOCKER",
+      "real_data_status": "NOT_APPLICABLE_INFRASTRUCTURE",
+      "implementation": ["Python 3.11.15 与 uv.lock", "Pydantic 到 Draft 2020-12 单向生成", "LangGraph/SQLite 跨进程恢复", "OpenAI SDK 统一 Gateway", "wheel schemas 子目录资源修复"],
+      "validation": ["tests/sequential/test_contracts.py", "tests/sequential/test_graphs.py", "tests/sequential/test_business_graph.py", "tests/sequential/test_persistence.py", "tests/sequential/test_model_gateway.py"],
+      "external_dependencies": ["PDAC21-EXT-ENV-001"]
+    },
+    {
+      "task_id": "PDAC21-01",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "REAL_DATA_ADAPTED_REVIEW_REQUIRED",
+      "implementation": ["84 个生成 Schema 加四个契约清单", "公共版本/hash/StageResult 判别联合", "统一验证入口", "PDAC21-ARCH-001 final 串用修复", "临床与统计 DRAFT 冻结登记"],
+      "validation": ["tests/sequential/test_contracts.py", "tests/sequential/test_harness_arch001.py", "tests/sequential/test_research_transitions.py::test_reg002_reg012_structural_candidate_does_not_gain_independent_validity"],
+      "external_dependencies": ["PDAC21-EXT-HUMAN-001", "PDAC21-EXT-STAT-001"]
+    },
+    {
+      "task_id": "PDAC21-02",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "REAL_DATA_ADAPTED_REVIEW_REQUIRED",
+      "implementation": ["EvidenceObject/Version/Ledger", "来源坐标、多时钟、非报告事实", "不可访问、未提及、计划和待核分态"],
+      "validation": ["tests/sequential/test_evidence.py", "tests/sequential/test_migration_export.py", "r61 全部 available_at 未获代理认证"],
+      "external_dependencies": ["PDAC21-EXT-SOURCE-001"]
+    },
+    {
+      "task_id": "PDAC21-03",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "REAL_DATA_ADAPTED_REVIEW_REQUIRED",
+      "implementation": ["Checkpoint/Episode/Transition 适配", "导航边与研究转换分开", "候选、独立可比性及拆分合并版本迁移"],
+      "validation": ["tests/sequential/test_research_transitions.py", "tests/sequential/test_migration_export.py", "r61 117 CP、44 候选 Transition、0 ELIGIBLE"],
+      "external_dependencies": ["PDAC21-EXT-HUMAN-001"]
+    },
+    {
+      "task_id": "PDAC21-04",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "REAL_DATA_ADAPTED_REVIEW_REQUIRED",
+      "implementation": ["EvidenceSnapshot/Delta E", "修订、失效、可用性与处理迁移分态", "PDAC21-DELTA-001 同 evidence_id 无版本关系待核修复"],
+      "validation": ["tests/sequential/test_evidence.py", "tests/sequential/test_research_transitions.py", "scripts/cohort_construction/p2_checkpoint_harness/tests"],
+      "external_dependencies": ["PDAC21-EXT-HUMAN-001", "PDAC21-EXT-STAT-001"]
+    },
+    {
+      "task_id": "PDAC21-05",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["ReleasePackage 与版本化许可引用", "独立语义审核门禁", "FHIR R4 与单文件 HTML", "真实浏览器导出回收与零网络请求"],
+      "validation": ["tests/sequential/test_release.py", "tests/sequential/test_repeating_groups.py", "185 项 Packet/FHIR/review/app 测试及 400 子测试"],
+      "external_dependencies": ["PDAC21-EXT-HUMAN-001", "PDAC21-EXT-HUMAN-003"]
+    },
+    {
+      "task_id": "PDAC21-06",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["患者用途、接触史、reader 与精确 artifact 权限", "session/cache/独立运行目录", "SQLite 事务、幂等、租约、备份与对账", "计划失败和 NOT_RUN 保留分母"],
+      "validation": ["tests/sequential/test_isolation.py", "tests/sequential/test_persistence.py", "tests/sequential/test_model_gateway.py"],
+      "external_dependencies": ["PDAC21-EXT-EXP-001", "PDAC21-EXT-EVAL-001"]
+    },
+    {
+      "task_id": "PDAC21-07",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["100/30 患者抽样计划及 30 为 100 子集", "双人盲态原文重建、第三人裁定", "一对一匹配、遗漏与非穷尽 Recall 门禁", "失败保留患者分母"],
+      "validation": ["tests/sequential/test_environment_audit.py"],
+      "external_dependencies": ["PDAC21-EXT-HUMAN-002"]
+    },
+    {
+      "task_id": "PDAC21-08",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["E/B/U Memory、三 Mode 多动作 Decision、条件承诺及显式继承", "生产 SequentialDomainExecutor、模型转移、精确输入 Replay", "LangGraph 薄编排、Gateway、事务预留、单层重试、UNKNOWN 副作用", "三进程崩溃恢复、真实 submission 等待/恢复"],
+      "validation": ["tests/sequential/test_execution.py", "tests/sequential/test_memory_decision.py", "tests/sequential/test_graphs.py", "tests/sequential/test_business_graph.py", "tests/sequential/test_model_gateway.py", "tests/sequential/test_cli.py"],
+      "external_dependencies": ["PDAC21-EXT-EXP-001", "PDAC21-EXT-HUMAN-001"]
+    },
+    {
+      "task_id": "PDAC21-09",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["Q1-Q5、重复对象、匿名输出绑定", "五人 4/5 共识、Q4 Major/Uncertain 分离", "完整计划替代组与共同 CP 集合", "未填写、不适用、未共识分态"],
+      "validation": ["tests/sequential/test_reference.py", "tests/sequential/test_repeating_groups.py", "实际 Chrome 导出/FHIR 回收"],
+      "external_dependencies": ["PDAC21-EXT-HUMAN-003"]
+    },
+    {
+      "task_id": "PDAC21-10",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["版本化指标和实际分母/单位", "患者等权、不确定上下界、零分母 NA", "2000 次患者配对 Bootstrap", "患者聚类二项 logit 交换型稳健 GEE"],
+      "validation": ["tests/sequential/test_metrics_stats.py", "tests/sequential/test_environment_audit.py"],
+      "external_dependencies": ["PDAC21-EXT-STAT-001", "PDAC21-EXT-HUMAN-002", "PDAC21-EXT-HUMAN-003", "PDAC21-EXT-EXP-001"]
+    },
+    {
+      "task_id": "PDAC21-11",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["B1/B2、Z0-Z3、S0 配置门禁与共用生产执行入口", "记忆消融、同工具预算与成本归账", "Z0 测量与 Decision 输入隔离", "B2 显式冻结指南输入及静态生产执行 CLI"],
+      "validation": ["tests/sequential/test_execution.py::test_aud001_experiment_conditions_use_the_same_production_executor", "tests/sequential/test_experiments.py", "tests/sequential/test_cli.py"],
+      "external_dependencies": ["PDAC21-EXT-EXP-001", "PDAC21-EXT-STAT-001"]
+    },
+    {
+      "task_id": "PDAC21-12",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["F0/F1/F2 信息等价及独立核验", "主张去重和 subject_object_id 承接", "生产入口受限局部修复、修复后 Decision 重跑、原输入与审计保留", "正确计划破坏率语义"],
+      "validation": ["tests/sequential/test_execution.py", "tests/sequential/test_feedback_repair.py", "tests/sequential/test_experiments.py", "tests/sequential/test_cli.py"],
+      "external_dependencies": ["PDAC21-EXT-HUMAN-001", "PDAC21-EXT-HUMAN-003", "PDAC21-EXT-EXP-001"]
+    },
+    {
+      "task_id": "PDAC21-13",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["固定 rubric 引用和三类指标", "校准/核验患者隔离", "精确 Release 单次核验台账", "未冻结或失败不得临床放行"],
+      "validation": ["tests/sequential/test_evaluator_rsi.py", "tests/sequential/test_isolation.py"],
+      "external_dependencies": ["PDAC21-EXT-CAL-001"]
+    },
+    {
+      "task_id": "PDAC21-14",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["共同 S0、S_long/S_single 配对计划及独立 run/cache 生产轨迹", "受限 StrategyPatch 与父 hash", "人工授权 LearningUnit；生产执行不自动生成或接受", "追加式接受/拒绝/回滚历史", "无冻结评价器仅技术模式"],
+      "validation": ["tests/sequential/test_execution.py::test_aud001_rsi_pair_executes_with_common_opportunities_and_independent_runs", "tests/sequential/test_evaluator_rsi.py", "tests/sequential/test_feedback_repair.py"],
+      "external_dependencies": ["PDAC21-EXT-CAL-001", "PDAC21-EXT-EXP-001", "PDAC21-EXT-STAT-001"]
+    },
+    {
+      "task_id": "PDAC21-15",
+      "implementation_status": "CODE_AND_SYNTHETIC_PASS",
+      "real_data_status": "EXTERNAL_DEPENDENCY_PENDING",
+      "implementation": ["全链测试、P1 和仓库安全回执", "基线/迁移/26 项工程选择/系统实验清单", "AUD-001～005 独立修复回执", "D_transfer/D_locked 用途与隔离入口", "临床统计不自动冻结"],
+      "validation": ["validation_receipt.json", "audit_remediation.md", "system_experiment_freeze_manifest.json", "real_model_smoke_report.json", "284 项项目 pytest（含 124 项序贯）、509+93 Harness、185+400 交付测试"],
+      "external_dependencies": ["PDAC21-EXT-ENV-001", "PDAC21-EXT-EVAL-001", "PDAC21-EXT-STAT-001"]
+    }
+  ],
+  "research_regressions": [
+    {"regression_id": "PDAC21-REG-001", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_isolation.py::test_reg001_patient_cannot_be_reassigned_to_another_dataset"},
+    {"regression_id": "PDAC21-REG-002", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_research_transitions.py::test_reg002_reg012_structural_candidate_does_not_gain_independent_validity"},
+    {"regression_id": "PDAC21-REG-003", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evidence.py::test_reg003_availability_requires_explicit_precision_and_verification"},
+    {"regression_id": "PDAC21-REG-004", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evidence.py::test_reg004_later_secondary_statement_does_not_backfill_earlier_availability"},
+    {"regression_id": "PDAC21-REG-005", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evidence.py::test_reg005_planned_test_is_not_missing_report_or_negative_fact"},
+    {"regression_id": "PDAC21-REG-006", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evidence.py::test_reg006_same_observation_copy_does_not_create_duplicate_added_delta"},
+    {"regression_id": "PDAC21-REG-007", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evidence.py::test_reg007_different_examination_with_identical_text_remains_a_new_observation"},
+    {"regression_id": "PDAC21-REG-008", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evidence.py::test_reg008_formal_revision_creates_revised_and_preserves_old_snapshot"},
+    {"regression_id": "PDAC21-REG-009", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_research_transitions.py::test_reg009_different_exam_content_without_revision_relation_is_pending_not_invalidated"},
+    {"regression_id": "PDAC21-REG-010", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evidence.py::test_reg010_policy_or_processing_change_is_not_clinical_delta_e"},
+    {"regression_id": "PDAC21-REG-011", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_research_transitions.py::test_reg011_navigation_between_different_questions_is_not_a_research_transition"},
+    {"regression_id": "PDAC21-REG-012", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_research_transitions.py::test_reg002_reg012_structural_candidate_does_not_gain_independent_validity"},
+    {"regression_id": "PDAC21-REG-013", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_research_transitions.py::test_reg013_empty_delta_does_not_delete_independently_reviewed_management_reassessment"},
+    {"regression_id": "PDAC21-REG-014", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_research_transitions.py::test_reg014_missing_object_match_blocks_delta_scoring_without_deleting_versions"},
+    {"regression_id": "PDAC21-REG-015", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_memory_decision.py::test_memory_decision_and_transitions_form_a_replayable_synthetic_chain"},
+    {"regression_id": "PDAC21-REG-016", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_memory_decision.py::test_reg016_decision_update_uses_previous_model_mode_and_two_independent_references"},
+    {"regression_id": "PDAC21-REG-017", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_memory_decision.py::test_condition_rewrite_requires_locked_parent_hash_and_reason"},
+    {"regression_id": "PDAC21-REG-018", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_feedback_repair.py::test_f1_f2_common_content_exact_and_f2_only_adds_traceable_relations"},
+    {"regression_id": "PDAC21-REG-019", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_feedback_repair.py::test_critic_cannot_self_verify_and_clinical_claim_requires_clinical_verifier"},
+    {"regression_id": "PDAC21-REG-020", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_feedback_repair.py::test_dedup_preserves_originals_conditions_and_flags_dictionary_collision"},
+    {"regression_id": "PDAC21-REG-021", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_feedback_repair.py::test_reg021_corrected_defect_with_disrupted_acceptable_plan_is_a_failure"},
+    {"regression_id": "PDAC21-REG-022", "status": "PASS_SYNTHETIC_AND_ACTUAL_BROWSER", "evidence": "tests/sequential/test_release.py；scripts/cohort_construction/p2_checkpoint_review_app/tests/test_browser.py"},
+    {"regression_id": "PDAC21-REG-023", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_release.py::test_original_or_cross_hash_citation_coordinates_are_rejected；tests/sequential/test_migration_export.py"},
+    {"regression_id": "PDAC21-REG-024", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_reference.py::test_complete_group_votes_not_isolated_action_majorities_form_reference"},
+    {"regression_id": "PDAC21-REG-025", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_reference.py::test_five_person_four_vote_mode_belief_uncertainty_and_q4_are_separate"},
+    {"regression_id": "PDAC21-REG-026", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_metrics_stats.py::test_reg026_failure_and_undetermined_keep_common_denominator_with_distinct_upper_bound"},
+    {"regression_id": "PDAC21-REG-027", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_metrics_stats.py::test_patient_equal_q_prevents_ten_checkpoint_patient_domination"},
+    {"regression_id": "PDAC21-REG-028", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_environment_audit.py::test_100_and_30_patient_denominator_retains_failures_and_subset"},
+    {"regression_id": "PDAC21-REG-029", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_graphs.py::test_tech010_old_graph_or_changed_input_cannot_silently_resume；tests/sequential/test_model_gateway.py::test_tech008_cache_is_bound_to_patient_condition_run_and_independent_repetition"},
+    {"regression_id": "PDAC21-REG-030", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evaluator_rsi.py::test_learning_unit_only_d_evo_supported_authorized_and_s_single_has_no_longitudinal_feedback；tests/sequential/test_isolation.py"},
+    {"regression_id": "PDAC21-REG-031", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evaluator_rsi.py::test_unfrozen_thresholds_or_failed_verification_cannot_release_clinical_proxy"},
+    {"regression_id": "PDAC21-REG-032", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_evaluator_rsi.py::test_patch_allowlist_parent_and_append_only_accept_rollback_restore_exact_hash"},
+    {"regression_id": "PDAC21-REG-033", "status": "PASS_SYNTHETIC_AND_ACTUAL_BROWSER", "evidence": "tests/sequential/test_repeating_groups.py；PDAC21-REG-033 两份 review registry；实际 Chrome 测试"},
+    {"regression_id": "PDAC21-REG-034", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_memory_decision.py::test_reg034_legacy_mode_and_old_single_action_shape_are_not_automatically_migrated"}
+  ],
+  "engineering_checks": [
+    {"check_id": "PDAC21-TECH-001", "status": "PARTIAL_EXTERNAL_NETWORK_BLOCKER", "passed": "现有项目环境 uv sync --locked、import、锁不变、wheel schemas 子目录资源探针。", "blocked": "无缓存干净环境下载 pydantic/pydantic-core/openai 等依赖；PyPI TLS handshake EOF，offline 缓存不全。", "evidence": "baseline_manifest.json；tests/sequential/test_contracts.py::test_tech001_wheel_package_data_includes_generated_schema_subdirectory"},
+    {"check_id": "PDAC21-TECH-002", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_contracts.py 两个 TECH-002 反例及 Schema 生成检查"},
+    {"check_id": "PDAC21-TECH-003", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_harness_arch001.py 三个成功后失败/部分提案/恢复反例"},
+    {"check_id": "PDAC21-TECH-004", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_graphs.py::test_tech004_sqlite_graph_resumes_in_new_process_without_duplicate_commit"},
+    {"check_id": "PDAC21-TECH-005", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_business_graph.py 两个业务提交恢复反例；tests/sequential/test_persistence.py"},
+    {"check_id": "PDAC21-TECH-006", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_model_gateway.py::test_tech006_timeout_after_send_is_unknown_and_not_retried；tests/sequential/test_persistence.py"},
+    {"check_id": "PDAC21-TECH-007", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_persistence.py::test_tech007_concurrent_executor_and_review_double_submit_are_controlled"},
+    {"check_id": "PDAC21-TECH-008", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_model_gateway.py::test_tech008_cache_is_bound_to_patient_condition_run_and_independent_repetition"},
+    {"check_id": "PDAC21-TECH-009", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_model_gateway.py::test_tech009_only_gateway_retries_and_http_attempts_match_ledger"},
+    {"check_id": "PDAC21-TECH-010", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_graphs.py::test_tech010_old_graph_or_changed_input_cannot_silently_resume"},
+    {"check_id": "PDAC21-TECH-011", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_persistence.py::test_tech011_backup_and_artifact_reconciliation_detect_orphans_and_missing"},
+    {"check_id": "PDAC21-TECH-012", "status": "PASS_SYNTHETIC", "evidence": "tests/sequential/test_model_gateway.py 两个 SDK/legacy 语义适配反例"}
+  ],
+  "external_dependencies": [
+    {
+      "dependency_id": "PDAC21-EXT-ENV-001",
+      "type": "EXTERNAL_NETWORK_RESOURCE",
+      "reason": "完全干净环境依赖下载时 pypi.org/simple/openai TLS handshake EOF；uv offline 缓存缺 pydantic/pydantic-core。",
+      "completed_part": "锁文件生成、现有环境 locked sync、import、全部测试及 wheel 资源加载均通过；锁未改。",
+      "not_claimed": "未声称无缓存干净环境已完整重建。",
+      "resume_step": "网络或包镜像可用后，创建空缓存与全新虚拟环境，执行 uv sync --locked --extra sequential --extra test --extra cohort，再构建并隔离安装 wheel，重跑 precheck 和全套测试。"
+    },
+    {
+      "dependency_id": "PDAC21-EXT-SOURCE-001",
+      "type": "INDEPENDENT_SOURCE_AND_TIME_REVIEW",
+      "reason": "r61 交付内嵌正文可核，但不能替代独立重读原 source bundle；真实 available_at 与时间政策未获独立确认。",
+      "completed_part": "10 例全部候选对象、双 hash、来源坐标、旧输入 hash 与 REVIEW_REQUIRED 问题已保存。",
+      "resume_step": "恢复原 bundle 和来源审核，在时间可见性政策冻结后逐版本签署来源和 available_at，不用后续记录回填。"
+    },
+    {
+      "dependency_id": "PDAC21-EXT-HUMAN-001",
+      "type": "INDEPENDENT_CLINICAL_AND_MATERIAL_REVIEW",
+      "reason": "Episode/CP 有效性、转换可比性、反馈临床主张和许可材料需独立审核，程序候选不能充当 Reference。",
+      "completed_part": "候选适配、独立审核接口、盲态分区、Release 拒绝门禁及反例均完成。",
+      "resume_step": "独立审核者读取许可原文，签署关系和材料版本；程序只接收已锁定审核结果，再生成正式转换和 Release。"
+    },
+    {
+      "dependency_id": "PDAC21-EXT-HUMAN-002",
+      "type": "ACTUAL_100_AND_30_PATIENT_AUDIT",
+      "reason": "真实 100 人样本、30 人双人原文重建和第三人裁定尚未执行。",
+      "completed_part": "抽样、分配、裁定、匹配、分母及 Recall 工具已通过合成测试。",
+      "resume_step": "按预登记种子和概率选择真实患者，双人独立锁定注释后由第三人裁定；失败和零候选不得移出分母。"
+    },
+    {
+      "dependency_id": "PDAC21-EXT-HUMAN-003",
+      "type": "ACTUAL_FIVE_REVIEWER_REFERENCE",
+      "reason": "真实五人独立/确认/匿名输出评审未执行，无真实 Acceptable Mode/Plan Reference。",
+      "completed_part": "CRF、重复组、FHIR/HTML 回收、4/5 共识及共同集合工具已通过合成和真实浏览器测试。",
+      "resume_step": "冻结问卷和分配包，五人分别锁定 Q1/Q2 后再开放匿名输出；回收真实响应后形成参考，不能用测试票替代。"
+    },
+    {
+      "dependency_id": "PDAC21-EXT-EXP-001",
+      "type": "FROZEN_REAL_MODEL_EXPERIMENT",
+      "reason": "正式模型面板、预算、prompt、工具、患者名单和 S0/Z0 配置未冻结；仅完成一例新旧 Harness 各一次请求的开发冒烟，未执行正式模型实验。",
+      "completed_part": "生产 SequentialDomainExecutor、ModelGateway、B/Z/F/S0/RSI 轨迹、预算、失败、重试、隔离、回放和静态/显式 live CLI 已实现并合成验证；deepseek-v4.1-flash 已设默认但真实调用为 0 次；此前 kimi-k3 开发冒烟见 real_model_smoke_report.json，不构成正式实验。",
+      "resume_step": "由研究负责人冻结配置与患者矩阵并绑定 hash，在已许可 Release 上执行真实调用，保留原始响应、usage、错误、重试和恢复回执。"
+    },
+    {
+      "dependency_id": "PDAC21-EXT-CAL-001",
+      "type": "INDEPENDENT_EVALUATOR_CALIBRATION",
+      "reason": "真实 D_cal 校准/独立核验集、预注册阈值与临床 Reference 尚未形成。",
+      "completed_part": "EvaluatorRelease 指标、患者隔离、单次精确版本核验台账和临床放行门禁已验证。",
+      "resume_step": "先冻结 rubric 和阈值，在 D_cal 校准后用未接触患者核验一次；失败不得在同一核验集反复调参。"
+    },
+    {
+      "dependency_id": "PDAC21-EXT-EVAL-001",
+      "type": "FORMAL_INDEPENDENT_EVALUATION",
+      "reason": "没有已冻结系统、正式 D_transfer/D_locked 患者集及独立临床结果。",
+      "completed_part": "独立评价 reader、运行目录、结果隔离和禁止学习回流已实现；r61 没有正式放行。",
+      "resume_step": "先统一冻结系统和实验清单，再开放独立患者；D_transfer 不选版，D_locked 只评价冻结版本，结果不得回流学习。"
+    },
+    {
+      "dependency_id": "PDAC21-EXT-STAT-001",
+      "type": "CLINICAL_AND_STATISTICAL_FREEZE",
+      "reason": "Delta E 粒度、Q_plan 全失败政策、多轨迹汇总、GEE 编码、R、样本量和 MCID 等仍由负责人冻结。",
+      "completed_part": "全部 10 项 freeze_registry 条目保持 DRAFT；指标和未冻结拒绝门禁已实现。",
+      "resume_step": "负责人签署具体值、版本、确认引用和内容 hash；不得将合成测试期望值写成临床阈值或统计结论。"
+    }
+  ],
+  "execution_claims": {
+    "all_currently_implementable_code_scope_completed": true,
+    "all_34_research_regressions_have_targeted_synthetic_evidence": true,
+    "engineering_checks_fully_passed_except_TECH_001": true,
+    "real_r61_candidate_migration_performed": true,
+    "real_model_calls_performed": true,
+    "real_model_call_scope": "DEVELOPMENT_SMOKE_ONLY_TWO_HISTORICAL_KIMI_K3_DISCOVERY_INVOCATIONS_TOTAL; DEEPSEEK_V4_1_FLASH_CALLS_ZERO",
+    "formal_real_model_experiment_performed": false,
+    "actual_human_reference_created": false,
+    "doctor_release_created": false,
+    "clinical_or_statistical_freeze_created": false,
+    "formal_independent_evaluation_created": false,
+    "clean_offline_full_environment_rebuild_verified": false
+  }
+}

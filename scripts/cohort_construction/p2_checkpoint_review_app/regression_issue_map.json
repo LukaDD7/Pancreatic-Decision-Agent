@@ -48,6 +48,14 @@
         "scripts.cohort_construction.p2_checkpoint_review_app.tests.test_registry.test_issue_registry_rejects_unknown_test_names"
       ],
       "id": "CE-APP-005"
+    },
+    {
+      "id": "PDAC21-REG-033",
+      "problem": "Dynamic and nested repeating groups must preserve item_instance_id, remove only the selected instance, and clear all answers when ancestry becomes disabled.",
+      "required_tests": [
+        "scripts.cohort_construction.p2_checkpoint_review_app.tests.test_browser.test_CE_APP004_actual_browser_export_roundtrips_through_python_and_fhir"
+      ]
     }
+
   ]
 }

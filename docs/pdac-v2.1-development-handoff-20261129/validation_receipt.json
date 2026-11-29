@@ -1,0 +1,204 @@
+{
+  "format": "pdac-v21-validation-receipt-1.0",
+  "receipt_date": "2026-11-29",
+  "status": "IMPLEMENTATION_VERIFIED_WITH_EXTERNAL_DEPENDENCIES",
+  "code_scope": "9e59158ddfe5ff34fc5b7c06ee5027ec2a0f3257 + 当前未提交 PDAC v2.1 worktree",
+  "final_test_runs": [
+    {
+      "suite": "项目标准完整 pytest",
+      "command": ".venv/bin/python -m pytest -q -p no:cacheprovider",
+      "status": "PASS",
+      "result": "284 passed in 11.83s",
+      "scope": "包含 124 项序贯测试及既有项目测试；不要与其他分项计数重复相加。"
+    },
+    {
+      "suite": "序贯模块最终定向回归",
+      "command": ".venv/bin/python -m pytest -q -p no:cacheprovider tests/sequential",
+      "status": "PASS",
+      "result": "124 passed in 8.98s",
+      "scope": "34 项研究回归均有针对性映射；新增 AUD-001～005 反例和 9 项生产执行链测试，覆盖三 CP、修复、评审、恢复、B/Z/F、RSI 与静态 CLI。"
+    },
+    {
+      "suite": "Checkpoint Harness",
+      "command": ".venv/bin/python -m pytest -q -p no:cacheprovider scripts/cohort_construction/p2_checkpoint_harness/tests",
+      "status": "PASS",
+      "result": "509 passed, 93 subtests passed in 16.84s"
+    },
+    {
+      "suite": "Packet/FHIR/review/review_app",
+      "command": ".venv/bin/python -m pytest -q -p no:cacheprovider scripts/cohort_construction/p2_checkpoint_packet/tests scripts/cohort_construction/p2_checkpoint_fhir/tests scripts/cohort_construction/p2_checkpoint_review/tests scripts/cohort_construction/p2_checkpoint_review_app/tests",
+      "status": "PASS",
+      "result": "185 passed, 400 subtests passed in 10.30s",
+      "browser": "实际 Chrome 运行，零跳过；覆盖重复组删除/条件隐藏、导出、FHIR 回收及零网络请求。"
+    },
+    {
+      "suite": "P1 regression guard",
+      "command": "scripts/cohort_construction/p1_source_quality/regression_guard/run_checks.py",
+      "status": "PASS",
+      "result": "55 active + 51 legacy = 106 tests；required_tests_skipped=[]",
+      "receipt": "private/pdac-v21-p1-regression-20261129-r1.json",
+      "receipt_sha256": "ea7f4f23e1102e697cc262da8646432c1ce6a8f109afb5545a7527cc6d4704ff",
+      "scope": "合成、CLI fixture 和冻结旧基线；不是临床验证。"
+    }
+  ],
+  "static_and_contract_checks": [
+    {
+      "check": "mypy",
+      "command": ".venv/bin/mypy --follow-imports=skip --ignore-missing-imports --disable-error-code=import-untyped pancreatic_agent/sequential",
+      "status": "PASS",
+      "result": "Success: no issues found in 22 source files",
+      "limit": "仅新增序贯模块定向检查；跳过导入内部，未启用 check-untyped-defs，不是全项目严格 mypy。"
+    },
+    {
+      "check": "Ruff",
+      "command": ".venv/bin/ruff check pancreatic_agent/sequential tests/sequential scripts/cohort_construction/p2_checkpoint_harness/export_research_contract.py scripts/cohort_construction/p2_checkpoint_harness/stages/evidence_delta.py",
+      "status": "PASS",
+      "result": "All checks passed!"
+    },
+    {
+      "check": "Pydantic 生成 Schema 一致性",
+      "command": ".venv/bin/python -m pancreatic_agent.contracts.pdac_v21.schema_generator --check",
+      "status": "PASS",
+      "schema_pack_sha256": "36ee34a15e9426dd70078ca6f496b41700b568f05cd8594e15d1db0acadd3749"
+    },
+    {
+      "check": "离线环境 precheck",
+      "command": ".venv/bin/python -m pancreatic_agent.sequential precheck --output docs/pdac-v2.1-development-handoff-20261129/environment_precheck.json",
+      "status": "PASS",
+      "result": "Python 3.11.15；88 个生成契约文件；model_called=false",
+      "receipt": "environment_precheck.json"
+    },
+    {
+      "check": "仓库安全",
+      "command": ".venv/bin/python scripts/check_repo_safety.py",
+      "status": "PASS",
+      "result": "no protected data paths, detected keys or local patient identifiers"
+    },
+    {
+      "check": "交付文件一致性",
+      "status": "PASS",
+      "result": "17 个任务顺序与计划一致；34 REG、12 TECH、26 工程选择齐全；AUD-001～005 有独立修复登记；公开迁移计数与私有报告一致；引用测试函数存在；冻结项全部 DRAFT；公开交付无逐例 ID。"
+    }
+  ],
+  "dependency_and_package_verification": {
+    "locked_sync": {
+      "command": "uv sync --locked --extra sequential --extra test --extra cohort",
+      "status": "PASS",
+      "result": "79 packages；锁文件未改；现有项目环境 import 与完整测试通过。",
+      "dependency_lock_sha256": "e812173684a0703c4dd7a4edc3f5a2c58fbf3f10b1faf0eebee79a1543d0d14d"
+    },
+    "wheel_probe": {
+      "status": "PASS_WITH_DECLARED_DEPENDENCY_PATH",
+      "result": "隔离 wheel 加载 84 Schema 和 25 MetricSpec；修复 resources/schemas/*.json 漏打包。",
+      "limit": "探针使用项目已锁依赖的 PYTHONPATH，不是干净环境全依赖重建。"
+    },
+    "fully_clean_environment": {
+      "status": "BLOCKED_EXTERNAL_NETWORK",
+      "dependency_id": "PDAC21-EXT-ENV-001",
+      "observed": "pypi.org/simple/openai TLS handshake EOF；uv offline 缓存缺 pydantic/pydantic-core。",
+      "not_verified": "全新无缓存环境下载并安装所有锁定依赖。",
+      "resume_step": "包索引或镜像恢复后，以空缓存新环境执行 locked sync，再隔离安装 wheel 并重跑 precheck 与全部测试。"
+    }
+  },
+  "resolved_defects": [
+    {
+      "issue_id": "PDAC21-ARCH-001",
+      "first_abnormal_layer": "下一文书请求失败后的 final 状态承接",
+      "root_cause_layer": "Harness pipeline 在失败结果中继承上一文书完成 final",
+      "fix": "成功、失败、部分提案与恢复均只承接当前单位结果，失败不带旧 final。",
+      "evidence": "tests/sequential/test_harness_arch001.py 三个针对性反例；Harness 全套回归通过。",
+      "clinical_impact_claim": "未对真实病例影响作无依据推断；修复不等于历史真实输出已全面重跑。"
+    },
+    {
+      "issue_id": "PDAC21-DELTA-001",
+      "first_abnormal_layer": "真实 r61 迁移中同 evidence_id 内容变化的 Delta E 分类",
+      "root_cause_layer": "旧 evidence_delta 将无版本关系的新内容误计 ADDED",
+      "fix": "改为 DIFFERENT_CONTENT_WITHOUT_VERSION_RELATION 待核，不自动新增或失效。",
+      "evidence": "tests/sequential/test_research_transitions.py::test_reg009_different_exam_content_without_revision_relation_is_pending_not_invalidated；相关 Evidence/Harness 回归通过。",
+      "migration_effect": "Delta E 解析修复，不改变患者纳入、Checkpoint 身份或临床 Reference。"
+    },
+    {
+      "issue_id": "PDAC21-AUD-001",
+      "first_abnormal_layer": "生产模型实验执行链没有领域调用者",
+      "root_cause_layer": "LangGraph 仅执行外部通用 executor，CLI 只有离线校验，生产目录未组装 Memory/Decision 请求",
+      "fix": "新增 SequentialDomainExecutor 与 execute-trajectory CLI，统一执行准确请求、Memory/Decision、独立反馈修复、业务提交、真实 submission 恢复、跨 CP Replay、统计、B/Z/F 和 RSI 轨迹衔接。",
+      "evidence": "tests/sequential/test_execution.py 9 项生产入口测试；三 CP 7 次静态模型调用；提交后崩溃不重复调用；真实外部 submission 恢复；静态 CLI 端到端。",
+      "clinical_impact_claim": "全部为合成工程验证；没有真实患者外发、真实五人 Reference 或正式实验。"
+    },
+    {
+      "issue_id": "PDAC21-AUD-002",
+      "first_abnormal_layer": "第三 CP 承接未改写条件承诺失败",
+      "root_cause_layer": "生产者保留最初计划 hash，消费者却要求所有承诺绑定紧邻上一计划",
+      "fix": "DecisionPlan 显式保存 inherited_commitment_refs，Replay 区分当前计划新承诺和历史不变承诺并验证继承链。",
+      "evidence": "tests/sequential/test_memory_decision.py 四 CP 保持、明确修订、伪造继承和跨患者反例；DecisionPlan Schema 已重新生成。",
+      "clinical_impact_claim": "契约和 Replay 修复；未改写旧承诺 hash，未推断真实病例影响。"
+    },
+    {
+      "issue_id": "PDAC21-AUD-003",
+      "first_abnormal_layer": "业务图恢复接受调用方变更后的输入 hash",
+      "root_cause_layer": "resume 分支未比较持久状态与调用方完整绑定",
+      "fix": "恢复前核对 run/unit/attempt/input、executor、review、runtime graph 和 Schema，任何不匹配失败关闭。",
+      "evidence": "tests/sequential/test_business_graph.py::test_aud003_business_resume_rejects_changed_input_before_completing；相同输入合法恢复对照通过。",
+      "clinical_impact_claim": "恢复绑定修复；未自动迁移旧运行。"
+    },
+    {
+      "issue_id": "PDAC21-AUD-004",
+      "first_abnormal_layer": "模型网关允许跨患者或跨用途上下文使用既有 run",
+      "root_cause_layer": "缓存和发送前未强制核对运行台账归属",
+      "fix": "UnifiedModelGateway 在缓存读取、预留和发送前调用 RunRepository.authorize_model_invocation。",
+      "evidence": "tests/sequential/test_model_gateway.py 跨患者、跨用途、陈旧缓存上下文均拒绝且供应商调用数不增加。",
+      "clinical_impact_claim": "仅证明合成错绑被阻断，不宣称历史真实资料已经泄露。"
+    },
+    {
+      "issue_id": "PDAC21-AUD-005",
+      "first_abnormal_layer": "未决外部调用恢复时生成新 invocation 并重发",
+      "root_cause_layer": "重入只查 SUCCESS，未事务处理 IN_FLIGHT/EXTERNAL_OUTCOME_UNKNOWN",
+      "fix": "按 run/request hash/cache namespace 事务预留；未决状态重入阻断，取消封存 UNKNOWN，确定失败才允许显式新调用。",
+      "evidence": "tests/sequential/test_model_gateway.py 取消恢复、缓存并发和确定失败反例；生产服务崩溃恢复不重复发送。",
+      "clinical_impact_claim": "证明程序不主动重发，不证明供应商未接收或未计费；未知结果仍需对账。"
+    }
+  ],
+  "real_migration_verification": {
+    "status": "ADAPTED_REVIEW_REQUIRED",
+    "public_receipt": "migration_report.json",
+    "cases": 10,
+    "old_and_new_checkpoints": 117,
+    "candidate_transitions": 44,
+    "eligible_transitions": 0,
+    "snapshot_entry_bindings": 49167,
+    "versioned_contract_objects": 648,
+    "artifact_entries": 689,
+    "doctor_releases": 0,
+    "clinical_references": 0,
+    "scope": "真实交付适配、Schema/Pydantic roundtrip、content seal、来源绑定和旧输入 hash；未独立重读原始 source bundle，未认证代理时间。"
+  },
+  "real_model_development_smoke": {
+    "status": "PASS_TRANSPORT_EXACT_BASELINE_MATCH_LIMITED_DISCOVERY_SMOKE",
+    "report": "real_model_smoke_report.json",
+    "runs": 2,
+    "provider_invocations_per_run": 1,
+    "tokens_per_run": 3337,
+    "exact_request_response_and_case_result_match": true,
+    "scope": "同一真实去标识病例、同一输入与配置，旧基线及当前 Harness 各一次 discovery 请求；两次均 HTTP 200 且未命中缓存。",
+    "limit": "模型仅返回技能加载简写，纠错反馈后即达到预算；未覆盖完整病例、序贯 Decision/RSI、ARCH-001 特定失败序列或正式模型实验。"
+  },
+  "non_claims": {
+    "formal_real_model_experiment_performed": false,
+    "actual_five_reviewer_reference_created": false,
+    "actual_100_and_30_patient_audit_performed": false,
+    "independent_evaluator_calibration_performed": false,
+    "D_transfer_or_D_locked_evaluation_performed": false,
+    "clinical_or_statistical_freeze_created": false,
+    "doctor_release_created": false,
+    "clean_offline_full_environment_rebuild_verified": false,
+    "deepseek_v4_1_flash_real_model_call_performed": false,
+    "commit_or_push_performed": false
+  },
+  "external_dependency_register": "task_execution_matrix.json#external_dependencies",
+  "engineering_choice_register": "engineering_choices.json",
+  "freeze_manifest": "system_experiment_freeze_manifest.json",
+  "cleanup": {
+    "removed": "本轮 build、egg-info、mypy/pytest/ruff 缓存、项目 __pycache__、旧迁移中间目录、合成 smoke 目录和真实对照用临时 baseline 源码。",
+    "preserved": "private/pdac-v21-r61-migration-20261129-r2、private/pdac-v21-p1-regression-20261129-r1.json、private/pdac-v21-real-smoke-20261129、private/pdac-v21-real-smoke-baseline-20261129、对应授权文件、.venv 与全部正式交付文件。"
+  }
+}

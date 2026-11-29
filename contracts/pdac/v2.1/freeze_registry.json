@@ -1,0 +1,16 @@
+{
+  "format": "pdac-v21-freeze-registry-1.0",
+  "protocol_version": "2.1",
+  "entries": [
+    {"freeze_item_id": "CP_EPISODE_TRANSITION_VALIDITY", "owner_role": "临床及独立审核负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "候选结构可实现，独立临床有效性尚未审核。", "formal_blocks": ["INDEPENDENT_PERFORMANCE_EVALUATION", "FORMAL_TRANSITION_INCLUSION"]},
+    {"freeze_item_id": "OBJECT_MATCH_EVENT_GRANULARITY", "owner_role": "临床及独立审核负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "对象匹配与事件粒度待独立审核。", "formal_blocks": ["FORMAL_MATCH_SCORING"]},
+    {"freeze_item_id": "TIME_VISIBILITY_POLICY", "owner_role": "研究、来源与临床负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "报告或审核时间代理的正式用途未冻结。", "formal_blocks": ["FORMAL_INPUT_RELEASE"]},
+    {"freeze_item_id": "B_U_NEXT_STEP", "owner_role": "临床负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "B值集、U阻断性及下一关键步骤待临床确认。", "formal_blocks": ["FORMAL_MECHANISM_SCORING"]},
+    {"freeze_item_id": "Q2B_ACTION_SEMANTICS", "owner_role": "临床负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "动作语义映射与充分组合约束未冻结。", "formal_blocks": ["FORMAL_CLINICAL_ACCEPTABILITY"]},
+    {"freeze_item_id": "S0_Z0_BUDGET_MODEL_PANEL", "owner_role": "研究及算法负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "S0编排、Z0测量、预算和模型面板待预登记。", "formal_blocks": ["FORMAL_EXPERIMENT"]},
+    {"freeze_item_id": "DELTA_E_AND_PATIENT_AGGREGATION", "owner_role": "统计与研究负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "Delta E粒度、缺失规则及全失败患者汇总待冻结。", "formal_blocks": ["FORMAL_METRICS"]},
+    {"freeze_item_id": "ENVIRONMENT_EVALUATOR_THRESHOLDS", "owner_role": "临床、统计与研究负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "环境、评价器核验及退化界值未冻结。", "formal_blocks": ["CLINICAL_PROXY_RELEASE", "RSI_CLINICAL_ACCEPTANCE"]},
+    {"freeze_item_id": "FORMAL_COHORT_R_SAMPLE_MCID", "owner_role": "研究与统计负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "正式名单、R、轨迹数、样本量和MCID未冻结。", "formal_blocks": ["LOCKED_DATA_RELEASE"]},
+    {"freeze_item_id": "DECISION_UPDATE_AND_Q_PLAN", "owner_role": "统计与研究负责人", "status": "DRAFT", "value_sha256": null, "effective_version": null, "confirmation_ref": null, "unresolved_reason": "技术完成判定、Q_plan与多轨迹汇总规则待确认。", "formal_blocks": ["FORMAL_PRIMARY_ENDPOINT"]}
+  ]
+}

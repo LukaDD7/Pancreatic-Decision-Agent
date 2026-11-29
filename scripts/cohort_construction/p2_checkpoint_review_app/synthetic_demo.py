@@ -1,4 +1,6 @@
 """Fictional UI mechanism fixture, not a proposed clinical form or Reference."""
+import copy
+
 from scripts.cohort_construction.p2_checkpoint_packet import (
     build_source_manifest,compile_partition,canonical_sha256,freeze_checkpoint_packet,
 )
@@ -36,3 +38,35 @@ def synthetic_packet(*, literal_markup=False):
                   dict(linkId='review-comment',type='text',text='其他说明（可选）',maxLength=2000)])])
     q=dict(canonical=resource['url'],version=resource['version'],sha256=canonical_sha256(resource),frozen=True,resource=resource)
     return freeze_checkpoint_packet(compiled,semantic,q,packet_id='PK-UI-DEMO',packet_version='1')
+
+
+def synthetic_repeating_packet():
+    packet = copy.deepcopy(synthetic_packet())
+    resource = {
+        "resourceType": "Questionnaire",
+        "url": "urn:synthetic:checkpoint-ui-repeating-form",
+        "version": "demo-1",
+        "status": "active",
+        "experimental": True,
+        "title": "虚构重复对象表单",
+        "description": "仅验证动态实例、嵌套组合、条件清理与身份回收。",
+        "item": [
+            {"linkId": "gate", "type": "boolean", "text": "是否填写虚构问题列表？", "required": True},
+            {"linkId": "issues", "type": "group", "repeats": True, "text": "虚构问题列表",
+             "enableWhen": [{"question": "gate", "operator": "=", "answerBoolean": True}],
+             "item": [
+                 {"linkId": "label", "type": "string", "text": "虚构对象名", "required": True},
+                 {"linkId": "blocking", "type": "boolean", "text": "虚构阻断状态", "required": True},
+                 {"linkId": "detail", "type": "string", "text": "虚构条件详情", "required": True,
+                  "enableWhen": [{"question": "blocking", "operator": "=", "answerBoolean": True}]},
+                 {"linkId": "actions", "type": "group", "repeats": True, "text": "虚构嵌套动作",
+                  "item": [{"linkId": "action", "type": "string", "text": "虚构动作", "required": True}]},
+             ]},
+        ],
+    }
+    packet["questionnaire"] = {
+        "canonical": resource["url"], "version": resource["version"],
+        "sha256": canonical_sha256(resource), "frozen": True, "resource": resource,
+    }
+    packet["packet_sha256"] = canonical_sha256({k: v for k, v in packet.items() if k != "packet_sha256"})
+    return packet
