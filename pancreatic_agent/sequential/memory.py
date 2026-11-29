@@ -54,7 +54,7 @@ def _validate_evidence(evidence: ModelEvidence, citations: dict[str, Any]) -> No
     citation = citations.get(evidence.permitted_citation_id)
     if citation is None:
         raise MemoryUpdateError("EVIDENCE_CITATION_NOT_PERMITTED")
-    if evidence.exact_quote != citation.exact_quote:
+    if not evidence.exact_quote or evidence.exact_quote not in citation.exact_quote:
         raise MemoryUpdateError("EVIDENCE_QUOTE_DIFFERS_FROM_PERMITTED_CITATION")
 
 

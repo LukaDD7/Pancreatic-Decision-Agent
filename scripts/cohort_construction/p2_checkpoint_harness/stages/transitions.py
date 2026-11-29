@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from datetime import datetime
 from typing import Any
 
 from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, ValidationReceipt
@@ -15,6 +16,7 @@ from pancreatic_agent.contracts.pdac_v21.environment import (
 from pancreatic_agent.sequential.contracts import canonical_sha256, seal
 
 RESEARCH_RELATIONS = {"EVIDENCE_DEPENDENCY", "MANAGEMENT_REASSESSMENT"}
+DEFAULT_SHARED_EVALUATION_DOMAINS = ("curative_pathway_management",)
 
 
 def _cp_ref(checkpoint: CheckpointRecord) -> ArtifactRef:
@@ -25,6 +27,88 @@ def _cp_ref(checkpoint: CheckpointRecord) -> ArtifactRef:
 def _receipt(value: Any, issues=()) -> ValidationReceipt:
     return ValidationReceipt(status="PASS" if not issues else "REVIEW_REQUIRED", issues=tuple(issues),
                              input_sha256=canonical_sha256(value), output_sha256=None)
+
+
+def project_comparator_chain(
+    adjudication: dict[str, Any],
+    delivered_checkpoint_ids: Iterable[str], *,
+    evidence_ref_resolver: Callable[[dict[str, Any]], Iterable[ArtifactRef]] | None = None,
+) -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]]:
+    items = {item["checkpoint_id"]: item for item in adjudication.get("items", [])}
+    delivered = set(delivered_checkpoint_ids)
+    resolve = evidence_ref_resolver or (lambda citation: ())
+    candidates = []
+    provenance = []
+    for checkpoint_id in sorted(delivered):
+        item = items.get(checkpoint_id)
+        if not item:
+            continue
+        disposition = item.get("disposition")
+        evolution = item.get("evolution")
+        if not ((disposition == "RETAIN_CP" and evolution == "NEW_EVIDENCE_ROUND")
+                or disposition == "REVIEW_REQUIRED"):
+            continue
+        raw_comparator = item.get("comparator_checkpoint_id")
+        comparator = raw_comparator
+        context_ids = []
+        citations = list(item.get("evidence_supports") or [])
+        blocked = None
+        seen = set()
+        while comparator in items and comparator not in seen:
+            seen.add(comparator)
+            comparator_item = items[comparator]
+            comparator_disposition = comparator_item.get("disposition")
+            if comparator_disposition == "CONTEXT_ONLY":
+                context_ids.append(comparator)
+                citations.extend(comparator_item.get("evidence_supports") or [])
+                comparator = comparator_item.get("comparator_checkpoint_id")
+                continue
+            if comparator_disposition == "REVIEW_REQUIRED" and comparator != raw_comparator:
+                blocked = "INTERMEDIATE_REVIEW_REQUIRED_NOT_CROSSED"
+            break
+        base_provenance = {
+            "checkpoint_id": checkpoint_id,
+            "disposition": disposition,
+            "evolution": evolution,
+            "raw_comparator_checkpoint_id": raw_comparator,
+            "projected_comparator_checkpoint_id": comparator,
+            "intermediate_context_ids": context_ids,
+            "evidence_supports": citations,
+            "relation_origin": "EXISTING_COMPARATOR",
+        }
+        if blocked or comparator not in delivered or comparator == checkpoint_id:
+            provenance.append({**base_provenance, "projection_status": "REVIEW_REQUIRED",
+                               "reason": blocked or "PROJECTED_ENDPOINT_NOT_DELIVERED"})
+            continue
+        dependency_refs = [ref.model_dump(mode="json") for citation in citations for ref in resolve(citation)]
+        candidate = {
+            "from_checkpoint_id": comparator,
+            "to_checkpoint_id": checkpoint_id,
+            "relation_type": "MANAGEMENT_REASSESSMENT",
+            "relation_origin": "EXISTING_COMPARATOR",
+            "ordering_status": "REVIEW_REQUIRED" if disposition == "REVIEW_REQUIRED" else "SOURCE_SUPPORTED",
+            "ordering_evidence": (),
+            "dependency_evidence": dependency_refs,
+            "intermediate_context_ids": context_ids,
+            "projection_status": "REVIEW_REQUIRED" if disposition == "REVIEW_REQUIRED" else "PROJECTED",
+        }
+        candidate["candidate_id"] = "CAND-COMP-" + canonical_sha256(candidate)[:24]
+        candidates.append(candidate)
+        provenance.append({**base_provenance, "projection_status": candidate["projection_status"],
+                           "candidate_id": candidate["candidate_id"]})
+    return tuple(candidates), tuple(provenance)
+
+
+def _strictly_ordered(candidate: dict[str, Any], source_task: Any, target_task: Any) -> bool:
+    declared = candidate.get("ordering_status")
+    if declared:
+        return declared == "SOURCE_SUPPORTED"
+    if not source_task.time_boundary or not target_task.time_boundary:
+        return False
+    try:
+        return datetime.fromisoformat(source_task.time_boundary) < datetime.fromisoformat(target_task.time_boundary)
+    except (TypeError, ValueError):
+        return False
 
 
 def propose_transitions(candidate_graph: Iterable[dict[str, Any]],
@@ -43,34 +127,47 @@ def propose_transitions(candidate_graph: Iterable[dict[str, Any]],
                 and source.episode_id == target.episode_id)
         source_task = task_resolver(source.task_ref)
         target_task = task_resolver(target.task_ref)
-        same_question = source_task.management_question_id == target_task.management_question_id
-        mechanically_valid = same and same_question and relation_type in RESEARCH_RELATIONS
-        status = "PASS" if mechanically_valid else "REVIEW_REQUIRED"
+        same_goal = (source_task.management_goal == target_task.management_goal
+                     == episode.management_goal)
+        ordered = _strictly_ordered(candidate, source_task, target_task)
+        shared_domains = tuple(candidate.get("shared_evaluation_domains")
+                               or (DEFAULT_SHARED_EVALUATION_DOMAINS if same_goal else ()))
         issues = []
         if not same:
             issues.append("CROSS_PATIENT_OR_EPISODE_RELATION")
-        if not same_question:
-            issues.append("NAVIGATION_ACROSS_DIFFERENT_MANAGEMENT_QUESTIONS")
+        if not same_goal or not shared_domains:
+            issues.append("NO_SHARED_EPISODE_GOAL_OR_EVALUATION_DOMAIN")
+        if not ordered:
+            issues.append("STRICT_TRANSITION_ORDER_UNRESOLVED")
         if relation_type not in RESEARCH_RELATIONS:
             issues.append("NON_RESEARCH_RELATION_TYPE")
+        if candidate.get("projection_status") == "REVIEW_REQUIRED":
+            issues.append("COMPARATOR_PROJECTION_REVIEW_REQUIRED")
+        status = "PASS" if not issues else "REVIEW_REQUIRED"
         from pancreatic_agent.contracts.pdac_v21.common import ValidationIssue
         receipt = ValidationReceipt(status=status, issues=tuple(ValidationIssue(issue_id="PDAC21-TRANSITION-001",
             code=code, object_ref=candidate.get("candidate_id"), field_path=None, source_refs=(),
             first_observed_stage="transition_proposal", blocks=("FORMAL_TRANSITION_INCLUSION",),
             retryable=False, allowed_repair_scope="independent_transition_review") for code in issues),
             input_sha256=canonical_sha256(candidate), output_sha256=None)
+        question_ids = sorted({source_task.management_question_id, target_task.management_question_id})
+        question_group = (question_ids[0] if len(question_ids) == 1 else
+                          "MQ-PAIR-" + canonical_sha256(question_ids)[:24])
         endpoints = {"from": _cp_ref(source).model_dump(mode="json"), "to": _cp_ref(target).model_dump(mode="json"),
-                     "management_question_id": source_task.management_question_id}
+                     "relation_type": relation_type,
+                     "management_question_group_id": question_group,
+                     "shared_evaluation_domains": shared_domains}
         base = {"object_id": "TRANS-" + canonical_sha256(endpoints)[:24], "revision_id": "1",
                 "parent_revision_id": None, "created_at": target.created_at, "producer": target.producer,
                 "input_bindings": ()}
         comparability = ComparabilityAssessment(status=VerificationStatus.NOT_REVIEWED, reviewer_ref=None,
-            basis="Candidate only; temporal adjacency and internal comparator are not independent comparability evidence.",
+            basis="Candidate shared evaluation domains: " + ",".join(shared_domains)
+                  + "; episode-goal continuity is not independent clinical comparability review.",
             review_input_sha256=canonical_sha256(endpoints))
         transitions.append(seal(CheckpointTransition(**base, patient_id=source.patient_id,
             episode_id=source.episode_id, transition_id=base["object_id"],
             from_checkpoint_ref=_cp_ref(source), to_checkpoint_ref=_cp_ref(target),
-            management_question_id=source_task.management_question_id,
+            management_question_id=question_group,
             relation_type=relation_type, ordering_evidence=tuple(candidate.get("ordering_evidence", ())),
             dependency_evidence=tuple(candidate.get("dependency_evidence", ())),
             comparability_assessment=comparability, mechanical_receipt=receipt,

@@ -119,8 +119,43 @@ def test_reg010_policy_or_processing_change_is_not_clinical_delta_e():
     after_dispositions = snapshot("SNAP-POLICY", cp=checkpoint("CP-2"), versions=[old],
                                   dispositions={old.evidence_version_id: SnapshotDisposition.EXCLUDED})
     trans2 = transition(before, after_dispositions)
-    result2 = compile_evidence_delta(trans2, before, after_dispositions, {"E-R": artifact("MATCH")}, [old], [old])
-    assert result2.deltas == () and len(result2.pending) == 1
+    result2 = compile_evidence_delta(trans2, before, after_dispositions, {"E-R": artifact("MATCH")}, [old], [old],
+        origin_resolver=lambda *_: ChangeOrigin.POLICY_REVISION)
+    assert result2.deltas == () and len(result2.processing) == 1
+
+
+def test_candidate_transition_computes_delta_without_formal_analysis_eligibility():
+    old = evidence()
+    trans, before, after = delta_transition([], [old])
+    trans = transition(before, after, eligible="REVIEW_REQUIRED")
+    result = compile_evidence_delta(trans, before, after, {"E-R": artifact("MATCH")}, [], [old])
+    assert [item.change_type for item in result.deltas] == ["ADDED"]
+    assert trans.analysis_eligibility == "REVIEW_REQUIRED"
+
+
+def test_existing_ledger_object_becoming_visible_is_clinical_availability_delta():
+    value = evidence()
+    before = snapshot("SNAP-BEFORE", versions=[value],
+                      dispositions={value.evidence_version_id: SnapshotDisposition.EXCLUDED})
+    after = snapshot("SNAP-AFTER", cp=checkpoint("CP-2"), versions=[value])
+    trans = transition(before, after, eligible="REVIEW_REQUIRED")
+    result = compile_evidence_delta(trans, before, after, {"E-R": artifact("MATCH")}, [value], [value])
+    assert [item.change_type for item in result.deltas] == ["AVAILABILITY_CHANGED"]
+    assert result.deltas[0].availability_before.startswith("EXCLUDED:")
+    assert result.deltas[0].availability_after.startswith("INCLUDED:")
+
+
+def test_two_bilirubin_observations_remain_distinct_but_clinically_linked():
+    old = evidence(evidence_id="E-BILI-1", version_id="E-BILI-1-V", text="总胆红素220")
+    new = evidence(evidence_id="E-BILI-2", version_id="E-BILI-2-V", text="总胆红素65",
+                   available="2026-01-03T00:00:00Z")
+    trans, before, after = delta_transition([old], [old, new])
+    result = compile_evidence_delta(trans, before, after,
+        {"E-BILI-1": artifact("MATCH-1"), "E-BILI-2": artifact("MATCH-2")}, [old], [old, new])
+    assert [item.change_type for item in result.deltas] == ["ADDED"]
+    assert result.deltas[0].evidence_id == "E-BILI-2"
+    assert old.clinical_object_id == new.clinical_object_id
+    assert old.evidence_id != new.evidence_id
 
 
 def test_snapshot_update_invalidates_existing_transition_release():

@@ -32,13 +32,15 @@ class EvidenceLedgerError(ValueError):
     pass
 
 
-def _source_map(exact_sources: Iterable[dict[str, Any]] | dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def _source_map(exact_sources: Iterable[dict[str, Any]] | dict[str, dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
     result = {}
     iterable = exact_sources.values() if isinstance(exact_sources, dict) else exact_sources
     for source in iterable:
         source_id = source["source_id"]
-        if source_id in result:
-            raise EvidenceLedgerError("DUPLICATE_SOURCE_ID")
+        source_version = source.get("source_version") or source.get("sha256", source.get("source_sha256"))
+        key = (source_id, source_version)
+        if key in result:
+            raise EvidenceLedgerError("DUPLICATE_SOURCE_VERSION")
         if source.get("coordinate_unit", "UNICODE_CODEPOINT") == "UNICODE_CODEPOINT":
             text = source.get("text")
             if not isinstance(text, str):
@@ -46,15 +48,15 @@ def _source_map(exact_sources: Iterable[dict[str, Any]] | dict[str, dict[str, An
             import hashlib
             if hashlib.sha256(text.encode("utf-8")).hexdigest() != source.get("sha256", source.get("source_sha256")):
                 raise EvidenceLedgerError("SOURCE_HASH_MISMATCH")
-        result[source_id] = source
+        result[key] = source
     return result
 
 
 def verify_source_anchor(anchor: SourceAnchor, exact_sources: Iterable[dict[str, Any]]) -> None:
     sources = _source_map(exact_sources)
-    source = sources.get(anchor.source_id)
+    source = sources.get((anchor.source_id, anchor.source_version))
     if source is None:
-        raise EvidenceLedgerError("SOURCE_NOT_ACCESSIBLE")
+        raise EvidenceLedgerError("SOURCE_VERSION_NOT_ACCESSIBLE")
     if source.get("source_version") != anchor.source_version:
         raise EvidenceLedgerError("SOURCE_VERSION_MISMATCH")
     if source.get("sha256", source.get("source_sha256")) != anchor.source_sha256:
@@ -177,20 +179,42 @@ def assess_availability(version: EvidenceVersion, time_boundary: str | None, *,
 def build_evidence_snapshot(checkpoint: CheckpointRecord, ledger: EvidenceLedger,
                             task, visibility_policy_version: str, *,
                             citations: dict[str, PermittedCitation],
-                            formal: bool, producer: Producer) -> EvidenceSnapshot:
+                            formal: bool, producer: Producer,
+                            included_version_ids: Iterable[str] | None = None,
+                            frozen_projection_basis: str | None = None) -> EvidenceSnapshot:
     if checkpoint.patient_id != ledger.patient_id or checkpoint.task_ref.sha256 != task.content_sha256:
         raise EvidenceLedgerError("CHECKPOINT_TASK_OR_PATIENT_BINDING_MISMATCH")
+    if formal and included_version_ids is not None:
+        raise EvidenceLedgerError("FROZEN_DEVELOPMENT_PROJECTION_CANNOT_FORMAL_RELEASE")
+    frozen_versions = set(included_version_ids) if included_version_ids is not None else None
+    if frozen_versions is not None and not frozen_projection_basis:
+        raise EvidenceLedgerError("FROZEN_PROJECTION_BASIS_REQUIRED")
     entries = []
     for version in ledger.versions:
-        disposition, reason = assess_availability(version, task.time_boundary,
-                                                  policy_version=visibility_policy_version, formal=formal)
+        if frozen_versions is None:
+            disposition, reason = assess_availability(version, task.time_boundary,
+                                                      policy_version=visibility_policy_version, formal=formal)
+        elif version.evidence_version_id in frozen_versions:
+            if version.source_binding_status in (VerificationStatus.SOURCE_SUPPORTED, VerificationStatus.VALID):
+                disposition, reason = SnapshotDisposition.INCLUDED, "FROZEN_DEVELOPMENT_VISIBILITY_PROJECTION"
+            else:
+                disposition, reason = SnapshotDisposition.REVIEW_REQUIRED, "SOURCE_BINDING_NOT_VERIFIED"
+        else:
+            disposition, reason = SnapshotDisposition.EXCLUDED, "NOT_IN_FROZEN_CP_VISIBILITY_PROJECTION"
         citation = citations.get(version.evidence_version_id)
         if disposition == SnapshotDisposition.INCLUDED and citation is None:
             disposition, reason = SnapshotDisposition.REVIEW_REQUIRED, "PERMITTED_CITATION_NOT_COMPILED"
         if disposition != SnapshotDisposition.INCLUDED:
             citation = None
-        if citation is not None and (citation.evidence_version_ref.sha256 != version.content_sha256
-                                     or citation.exact_quote not in version.source_anchor.exact_quote):
+        citation_valid = citation is None or citation.evidence_version_ref.sha256 == version.content_sha256
+        if citation is not None and frozen_versions is None:
+            citation_valid = citation_valid and citation.exact_quote in version.source_anchor.exact_quote
+        elif citation is not None:
+            import hashlib
+            citation_valid = citation_valid and (
+                citation.permitted_text_sha256 == hashlib.sha256(citation.exact_quote.encode("utf-8")).hexdigest()
+                and citation.start == 0 and citation.end == len(citation.exact_quote))
+        if not citation_valid:
             disposition, reason, citation = SnapshotDisposition.REVIEW_REQUIRED, "CITATION_NOT_WITHIN_PERMITTED_SOURCE", None
         version_ref = ArtifactRef(artifact_id=version.evidence_version_id, revision_id=version.revision_id,
             sha256=version.content_sha256, hash_domain="CANONICAL_JSON_SHA256", media_type="application/json")
@@ -199,7 +223,8 @@ def build_evidence_snapshot(checkpoint: CheckpointRecord, ledger: EvidenceLedger
             permitted_citation_ref=ArtifactRef(artifact_id=citation.citation_id, revision_id="1",
                 sha256=canonical_sha256(citation.model_dump(mode="json")), hash_domain="CANONICAL_JSON_SHA256",
                 media_type="application/json") if citation else None,
-            availability_basis=visibility_policy_version + ":" + reason))
+            availability_basis=visibility_policy_version + ":" + reason
+                               + (":" + frozen_projection_basis if frozen_projection_basis else "")))
     snapshot_body = {"checkpoint": checkpoint.checkpoint_id, "checkpoint_revision": checkpoint.checkpoint_revision,
                      "policy": visibility_policy_version,
                      "entries": [entry.model_dump(mode="json") for entry in entries]}

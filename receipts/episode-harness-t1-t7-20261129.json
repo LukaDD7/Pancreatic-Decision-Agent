@@ -1,0 +1,402 @@
+{
+  "format": "episode-harness-t1-t7-receipt-1.0.0",
+  "receipt_id": "EPISODE-HARNESS-T1-T7-20261129",
+  "created_at": "2026-11-29",
+  "status": "DEVELOPMENT_CLOSED_FORMAL_RESEARCH_NOT_REVIEWED",
+  "strategy": {
+    "status": "FROZEN_IMPLEMENTATION_STRATEGY",
+    "path": "docs/episode-harness-implementation-strategy-20261129.md",
+    "freeze_path": "docs/episode-harness-strategy-freeze.json",
+    "codex_original_plan_status": "NOT_ADOPTED",
+    "implementation_scope": "T1_T7_COMPARATOR_PRESERVING_LOCAL_CLOSED_LOOP",
+    "clinical_or_statistical_freeze_created": false
+  },
+  "tasks": [
+    {
+      "task_id": "T1",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "implementation": [
+        "scripts/cohort_construction/p2_checkpoint_harness/export_research_contract.py"
+      ],
+      "observable_result": "Frozen r61 CP, disposition, comparator, evolution, evidence_supports, raw/projected comparator and context-chain provenance are retained in raw_artifacts and migration records. The ten-case export has 127 migration records: 117 CP records plus 10 Episode records.",
+      "targeted_tests": [
+        "tests/sequential/test_migration_export.py::test_load_delivery_case_verifies_and_preserves_raw_comparator",
+        "tests/sequential/test_migration_export.py::test_old_hash_or_source_tampering_is_rejected",
+        "tests/sequential/test_migration_export.py::test_documented_delivery_supplement_uses_separate_coordinate_hash"
+      ]
+    },
+    {
+      "task_id": "T2",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "implementation": [
+        "scripts/cohort_construction/p2_checkpoint_harness/stages/checkpoint_adjudication.py"
+      ],
+      "observable_result": "Explicit Episode boundaries now constrain latest-retained and same-time comparator lookup. Evidence consumption is limited to the selected comparator ancestry instead of all adjudication items. These are targeted synthetic counterexample fixes; the ten r61 cases each contain one Episode and do not demonstrate a real cross-Episode migration.",
+      "targeted_tests": [
+        "scripts/cohort_construction/p2_checkpoint_harness/tests/test_checkpoint_adjudication.py::CheckpointAdjudicationTests::test_eh_t2_001_latest_retained_does_not_cross_explicit_episode_boundary",
+        "scripts/cohort_construction/p2_checkpoint_harness/tests/test_checkpoint_adjudication.py::CheckpointAdjudicationTests::test_eh_t2_002_evidence_consumption_is_limited_to_current_comparator_ancestry"
+      ]
+    },
+    {
+      "task_id": "T3",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "implementation": [
+        "scripts/cohort_construction/p2_checkpoint_harness/stages/transitions.py",
+        "scripts/cohort_construction/p2_checkpoint_harness/export_research_contract.py"
+      ],
+      "observable_result": "Research transitions are projected from existing comparator chains and r61 diagnostic evidence-arrival relations without a second clinical adjudication. Context-only chains retain evidence_supports and unresolved intermediate relations are not silently crossed.",
+      "targeted_tests": [
+        "tests/sequential/test_research_transitions.py::test_comparator_projection_compresses_context_and_preserves_all_evidence",
+        "tests/sequential/test_research_transitions.py::test_intermediate_review_required_is_not_silently_crossed",
+        "tests/sequential/test_research_transitions.py::test_different_cp_subquestions_can_share_episode_level_evaluation_domain",
+        "tests/sequential/test_migration_export.py::test_comparator_migration_produces_candidate_delta_across_evolving_subquestions"
+      ]
+    },
+    {
+      "task_id": "T4",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "implementation": [
+        "scripts/cohort_construction/p2_checkpoint_harness/stages/evidence_ledger.py",
+        "scripts/cohort_construction/p2_checkpoint_harness/export_research_contract.py",
+        "pancreatic_agent/sequential/episode_harness.py"
+      ],
+      "observable_result": "A patient-level EvidenceLedger is projected into CP snapshots with source-bound citations, packet membership checks, processing-copy separation and unresolved temporal-availability states. All 117 r61 CP have snapshots and development releases; no actual available_at verification is claimed.",
+      "targeted_tests": [
+        "tests/sequential/test_episode_harness.py::test_snapshot_excludes_future_text_and_development_release_is_not_formal",
+        "tests/sequential/test_migration_export.py::test_r61_proxy_date_migrates_as_unresolved_without_fabricated_time",
+        "tests/sequential/test_migration_export.py::test_identical_evidence_sets_share_one_patient_level_ledger",
+        "tests/sequential/test_migration_export.py::test_cp_specific_masks_are_processing_copies_not_clinical_revisions",
+        "tests/sequential/test_evidence.py::test_reg003_availability_requires_explicit_precision_and_verification",
+        "tests/sequential/test_evidence.py::test_reg004_later_secondary_statement_does_not_backfill_earlier_availability"
+      ]
+    },
+    {
+      "task_id": "T5",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "implementation": [
+        "scripts/cohort_construction/p2_checkpoint_harness/stages/evidence_delta.py",
+        "pancreatic_agent/sequential/transitions.py",
+        "pancreatic_agent/sequential/replay.py"
+      ],
+      "observable_result": "Candidate EvidenceDelta and candidate model/decision transitions can be computed without independent review. Formal defaults still require independent eligibility. Duplicate observations, revisions, invalidation, processing corrections, availability changes and distinct longitudinal observations remain structurally distinct.",
+      "targeted_tests": [
+        "tests/sequential/test_evidence.py::test_candidate_transition_computes_delta_without_formal_analysis_eligibility",
+        "tests/sequential/test_evidence.py::test_existing_ledger_object_becoming_visible_is_clinical_availability_delta",
+        "tests/sequential/test_evidence.py::test_reg006_same_observation_copy_does_not_create_duplicate_added_delta",
+        "tests/sequential/test_evidence.py::test_reg008_formal_revision_creates_revised_and_preserves_old_snapshot",
+        "tests/sequential/test_evidence.py::test_reg010_policy_or_processing_change_is_not_clinical_delta_e",
+        "tests/sequential/test_evidence.py::test_two_bilirubin_observations_remain_distinct_but_clinically_linked",
+        "tests/sequential/test_development.py::test_complete_development_transition_preserves_memory_and_prepares_critic_without_review"
+      ]
+    },
+    {
+      "task_id": "T6",
+      "status": "IMPLEMENTED_AND_REAL_MODEL_VERIFIED",
+      "implementation": [
+        "pancreatic_agent/sequential/development.py",
+        "pancreatic_agent/sequential/memory.py",
+        "pancreatic_agent/sequential/model_gateway.py",
+        "pancreatic_agent/sequential/repair.py",
+        "scripts/cohort_construction/p2_checkpoint_harness/run_development_transition.py"
+      ],
+      "observable_result": "SCALE-05 r19 completed two base Decision calls, before/after Memory updates, candidate model/decision transitions and Critic input preparation with the configured deepseek-v4.1-flash. No Critic model call, clinical score or Clinical Reference was created.",
+      "targeted_tests": [
+        "tests/sequential/test_development.py",
+        "tests/sequential/test_memory_decision.py",
+        "tests/sequential/test_model_gateway.py"
+      ],
+      "real_run_receipt": "private/pdac-episode-harness-scale05-live-20261129-r19/development_receipt.json"
+    },
+    {
+      "task_id": "T7",
+      "status": "IMPLEMENTED_AND_TEN_CASE_VERIFIED",
+      "implementation": [
+        "scripts/cohort_construction/p2_checkpoint_harness/r61_case_audit.py",
+        "scripts/cohort_construction/p2_checkpoint_harness/export_research_contract.py"
+      ],
+      "observable_result": "Each of the ten r61 cases has a case_audit.json with CP and Transition diffs, task and material checks, context evidence provenance, candidate DeltaE counts, development qualification and formal NOT_REVIEWED status.",
+      "targeted_tests": [
+        "tests/sequential/test_episode_harness.py::test_r61_case_audit_separates_development_replay_from_formal_review",
+        "tests/sequential/test_episode_harness.py::test_six_downstream_interfaces_share_versioned_objects_and_candidate_delta"
+      ],
+      "actual_output_root": "private/pdac-episode-harness-r61-20261129-r2"
+    }
+  ],
+  "downstream_interfaces": {
+    "implementation": "pancreatic_agent/sequential/episode_harness.py",
+    "interfaces": [
+      "get_episodes(patient_id)",
+      "get_checkpoints(episode_id)",
+      "get_task(cp_id)",
+      "get_snapshot(cp_id)",
+      "get_transitions(episode_id)",
+      "get_evidence_delta(transition_id)"
+    ],
+    "test": "tests/sequential/test_episode_harness.py::test_six_downstream_interfaces_share_versioned_objects_and_candidate_delta"
+  },
+  "counterexample_coverage": [
+    {
+      "scenario": "Same CT repeated in later text must not create a new observation",
+      "test": "tests/sequential/test_evidence.py::test_reg006_same_observation_copy_does_not_create_duplicate_added_delta"
+    },
+    {
+      "scenario": "Multiple Context nodes must preserve interval evidence",
+      "test": "tests/sequential/test_research_transitions.py::test_comparator_projection_compresses_context_and_preserves_all_evidence"
+    },
+    {
+      "scenario": "Different CP subquestions can share an Episode-level evaluation domain",
+      "test": "tests/sequential/test_research_transitions.py::test_different_cp_subquestions_can_share_episode_level_evaluation_domain"
+    },
+    {
+      "scenario": "Empty candidate DeltaE must not delete an independently reviewed management reassessment",
+      "test": "tests/sequential/test_research_transitions.py::test_reg013_empty_delta_does_not_delete_independently_reviewed_management_reassessment"
+    },
+    {
+      "scenario": "Different Episodes must not be connected by latest-retained lookup",
+      "test": "scripts/cohort_construction/p2_checkpoint_harness/tests/test_checkpoint_adjudication.py::CheckpointAdjudicationTests::test_eh_t2_001_latest_retained_does_not_cross_explicit_episode_boundary"
+    },
+    {
+      "scenario": "Same-time or unresolved order must not be forced into a strict ordering",
+      "test": "tests/sequential/test_migration_export.py::test_unresolved_and_exact_task_boundaries_are_structurally_distinct"
+    },
+    {
+      "scenario": "Later secondary text must not backfill earlier availability",
+      "test": "tests/sequential/test_evidence.py::test_reg004_later_secondary_statement_does_not_backfill_earlier_availability"
+    },
+    {
+      "scenario": "Two bilirubin observations remain distinct and clinically linked",
+      "test": "tests/sequential/test_evidence.py::test_two_bilirubin_observations_remain_distinct_but_clinically_linked"
+    },
+    {
+      "scenario": "Future packet text must not enter the current development snapshot",
+      "test": "tests/sequential/test_episode_harness.py::test_snapshot_excludes_future_text_and_development_release_is_not_formal"
+    },
+    {
+      "scenario": "Mask, de-identification, parsing or policy processing changes are not clinical DeltaE",
+      "test": "tests/sequential/test_evidence.py::test_reg010_policy_or_processing_change_is_not_clinical_delta_e"
+    },
+    {
+      "scenario": "Evidence used by an unrelated management problem is not globally consumed",
+      "test": "scripts/cohort_construction/p2_checkpoint_harness/tests/test_checkpoint_adjudication.py::CheckpointAdjudicationTests::test_eh_t2_002_evidence_consumption_is_limited_to_current_comparator_ancestry"
+    },
+    {
+      "scenario": "After-only evidence must not create AFTER-to-AFTER or self alignment",
+      "test": "tests/sequential/test_development.py::test_complete_development_transition_preserves_memory_and_prepares_critic_without_review"
+    }
+  ],
+  "r61_ten_case_observation": {
+    "data_origin": "REAL_CLINICAL",
+    "case_count": 10,
+    "episode_count": 10,
+    "old_checkpoint_count": 117,
+    "new_checkpoint_count": 117,
+    "checkpoint_identity_conserved": true,
+    "checkpoint_added_count": 0,
+    "checkpoint_deleted_count": 0,
+    "checkpoint_merged_count": 0,
+    "checkpoint_diff_reason": "One-to-one r61 adaptation; no new clinical split, deletion or merge rule was applied.",
+    "replayable_checkpoint_count": 117,
+    "snapshot_count": 117,
+    "task_check_pass_case_count": 10,
+    "packet_scope_exclusion_pass_case_count": 10,
+    "old_candidate_relation_count": 239,
+    "old_candidate_relation_type_counts": {
+      "BEFORE_ACQUISITION": 45,
+      "evidence_arrival": 44,
+      "next_state": 75,
+      "previous_state": 75
+    },
+    "old_research_transition_count": 0,
+    "candidate_transition_count": 71,
+    "candidate_transition_reason": "The old delivery contained candidate relations, not Research Transition objects. New objects are traceable projections; unresolved or non-research relations are not promoted and are not misreported as deleted research transitions.",
+    "transition_mechanical_status_counts": {
+      "PASS": 66,
+      "REVIEW_REQUIRED": 5
+    },
+    "transition_relation_origin_counts": {
+      "EXISTING_COMPARATOR": 27,
+      "R61_DIAGNOSTIC_EVENT_PROJECTION": 44
+    },
+    "compressed_context_chain_count": 8,
+    "context_evidence_error_count": 0,
+    "transition_deleted_count": 0,
+    "transition_merged_count": 0,
+    "candidate_delta_computed_transition_count": 71,
+    "candidate_clinical_delta_count": 4665,
+    "candidate_clinical_change_type_counts": {
+      "AVAILABILITY_CHANGED": 4665
+    },
+    "candidate_processing_delta_count": 0,
+    "candidate_pending_delta_count": 0,
+    "available_time_verified_version_count": 0,
+    "temporal_availability_check": "REVIEW_REQUIRED",
+    "future_information_check_boundary": "Packet-scope exclusion passed for all ten cases. This is not a certified actual-available_at or future-information review.",
+    "development_replay_pass_case_count": 10,
+    "eligible_transition_count": 0,
+    "doctor_release_count": 0,
+    "clinical_reference_count": 0,
+    "formal_research_status": "NOT_REVIEWED",
+    "issue_counts": {
+      "R61_CANDIDATE_NOT_INDEPENDENTLY_REVIEWED": 117,
+      "R61_PROXY_CLOCK_NOT_AVAILABLE_AT": 117,
+      "SOURCE_BUNDLE_DELIVERY_ONLY": 48
+    },
+    "per_case": [
+      {"case_id": "SCALE-01", "episodes": 1, "cp": 9, "transitions": 5, "mechanical_pass": 5, "clinical_delta": 410},
+      {"case_id": "SCALE-02", "episodes": 1, "cp": 17, "transitions": 12, "mechanical_pass": 11, "clinical_delta": 981},
+      {"case_id": "SCALE-03", "episodes": 1, "cp": 15, "transitions": 8, "mechanical_pass": 8, "clinical_delta": 300},
+      {"case_id": "SCALE-04", "episodes": 1, "cp": 16, "transitions": 10, "mechanical_pass": 9, "clinical_delta": 397},
+      {"case_id": "SCALE-05", "episodes": 1, "cp": 13, "transitions": 9, "mechanical_pass": 8, "clinical_delta": 408},
+      {"case_id": "SCALE-06", "episodes": 1, "cp": 6, "transitions": 3, "mechanical_pass": 3, "clinical_delta": 574},
+      {"case_id": "SCALE-07", "episodes": 1, "cp": 7, "transitions": 4, "mechanical_pass": 3, "clinical_delta": 358},
+      {"case_id": "SCALE-08", "episodes": 1, "cp": 8, "transitions": 5, "mechanical_pass": 5, "clinical_delta": 373},
+      {"case_id": "SCALE-09", "episodes": 1, "cp": 13, "transitions": 8, "mechanical_pass": 8, "clinical_delta": 391},
+      {"case_id": "SCALE-10", "episodes": 1, "cp": 13, "transitions": 7, "mechanical_pass": 6, "clinical_delta": 473}
+    ]
+  },
+  "real_model_replay": {
+    "accepted_run": "r19",
+    "output_root": "private/pdac-episode-harness-scale05-live-20261129-r19",
+    "case_id": "SCALE-05",
+    "data_origin": "REAL_CLINICAL",
+    "episode_id": "ME-b24022ed271b6a73f892",
+    "transition_id": "TRANS-a6e2a424383e9cc2b26769fa",
+    "before_checkpoint_id": "CP-M-ad6eca1e49f83da0c0a3",
+    "after_checkpoint_id": "CP-M-6f65c6c887524f9d1cca",
+    "before_citation_count": 2,
+    "after_citation_count": 30,
+    "candidate_clinical_delta_count": 28,
+    "requested_model": "deepseek-v4.1-flash",
+    "provider_thinking": "disabled",
+    "status": "COMPLETED",
+    "base_stage_call_count": 4,
+    "provider_invocation_count": 4,
+    "local_quote_repair_call_count": 0,
+    "cache_hit_count": 0,
+    "model_call_statuses": ["SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS"],
+    "model_invocation_ids": [
+      "INV-8dde96ecaea50ec42f4b620f8d8a4357",
+      "INV-33b02596856160bd5c53b00c40fd7445",
+      "INV-08999781b98bca8241c57183e1102822",
+      "INV-05af8ea564941b827d80ea7cf2083e5a"
+    ],
+    "provider_request_ids": [
+      "chatcmpl-654ef918-2cd3-9eb3-bd72-90a6befaeb7d",
+      "chatcmpl-29726c62-9916-95ca-9fa0-1ef659bb5863",
+      "chatcmpl-35998cb5-2a45-99ae-93f3-bf620606eb3c",
+      "chatcmpl-87bfb989-6ea7-9c2a-b187-a838bf5fd1cc"
+    ],
+    "request_sha256": [
+      "8cc4d262db966311c4c1f81922fd4ecc97a3a103d1dd53b55806d6df1de3cc94",
+      "72af7b44e0dff1d6e4b4efbfe920989f91d00bbb1beb608219d2cceebe357d66",
+      "f4a9b63a067f7ed317787a17827e61d4c1cc0bfec025f1dc708798c873c7c3ba",
+      "8994fd8d672da6f179bd1ef55415f08b58b549ad5634959f1d49cc83182e4025"
+    ],
+    "usage": {
+      "status": "REPORTED",
+      "prompt_tokens": 92285,
+      "completion_tokens": 8392,
+      "total_tokens": 100677
+    },
+    "local_programmatic_update_type_repair_count": 9,
+    "programmatic_repair_scope": "After Memory changed nine reused evidence objects while labelling them KEPT; the program changed only those labels to MODIFIED and retained the patch details. No clinical text or object identity was repaired by this rule.",
+    "decision_completeness_statuses": ["PASS", "PASS"],
+    "domain_artifact_verification": "PASS",
+    "domain_artifact_verification_scope": "Before/after Memory and Decision, candidate cognitive/decision transitions and Critic preparation were read from artifacts; sealed content hashes and immutable storage hashes were independently recomputed. Provider request hashes, request IDs and usage were reconciled with the read-only SQLite ledger.",
+    "f1_alignment_count": 0,
+    "f2_alignment_count": 3,
+    "f2_alignment_direction": "BEFORE_TO_AFTER_ONLY",
+    "f2_self_pair_count": 0,
+    "f2_after_after_pair_count": 0,
+    "critic_model_called": false,
+    "feedback_manifest_created": false,
+    "clinical_evaluation_created": false,
+    "development_only": true,
+    "independent_review_status": "NOT_REVIEWED",
+    "formal_analysis_eligibility": "REVIEW_REQUIRED",
+    "temporal_availability_check": "REVIEW_REQUIRED"
+  },
+  "real_run_failure_and_repair_chain": [
+    {"run": "r1", "status": "FAILED", "observed_error": "MODEL_CALL_NOT_SUCCESSFUL:FAILED"},
+    {"run": "r2", "status": "FAILED", "observed_error": "MODEL_CALL_NOT_SUCCESSFUL:FAILED"},
+    {"run": "r3", "status": "FAILED", "observed_error": "JSON_SCHEMA_VALIDATION_FAILED: action/object_id/object_type additional properties"},
+    {"run": "r4", "status": "FAILED", "observed_error": "EVIDENCE_QUOTE_DIFFERS_FROM_PERMITTED_CITATION"},
+    {"run": "r5", "status": "FAILED", "observed_error": "EVIDENCE_QUOTE_DIFFERS_FROM_PERMITTED_CITATION"},
+    {"run": "r6", "status": "FAILED", "observed_error": "MODEL_CALL_NOT_SUCCESSFUL:EXTERNAL_OUTCOME_UNKNOWN"},
+    {"run": "r7", "status": "FAILED", "observed_error": "MODEL_CALL_NOT_SUCCESSFUL:EXTERNAL_OUTCOME_UNKNOWN"},
+    {"run": "r8", "status": "FAILED", "observed_error": "MODEL_CALL_NOT_SUCCESSFUL:EXTERNAL_OUTCOME_UNKNOWN"},
+    {"run": "r9", "status": "FAILED", "observed_error": "MODEL_CALL_NOT_SUCCESSFUL:EXTERNAL_OUTCOME_UNKNOWN"},
+    {"run": "r10", "status": "FAILED", "observed_error": "MODEL_CALL_NOT_SUCCESSFUL:FAILED", "observed_context": "After-CP output truncation at 6000 tokens"},
+    {"run": "r11", "status": "FAILED", "observed_error": "EVIDENCE_QUOTE_DIFFERS_FROM_PERMITTED_CITATION"},
+    {"run": "r12", "status": "FAILED", "observed_error": "KeyError during partial quote repair", "repair": "Repair only returned evidence bindings and preserve unreturned items; covered by targeted quote-patch tests."},
+    {"run": "r13", "status": "FAILED", "observed_error": "EVIDENCE_QUOTE_DIFFERS_FROM_PERMITTED_CITATION", "repair": "Disjoint model-written quotes were replaced by line-interval selection plus program-side verbatim slicing."},
+    {"run": "r14", "status": "FAILED", "observed_error": "MODEL_CALL_NOT_SUCCESSFUL:FAILED", "observed_context": "Before Memory, quote repair and Decision succeeded; after-CP output truncated at 12000 tokens"},
+    {"run": "r15", "status": "FAILED", "observed_error": "CURRENT_OBJECT_MISSING_EXPLICIT_MATCH_LOG", "repair": "The later-CP prompt and explicit previous-object update contract were corrected."},
+    {"run": "r16", "status": "FAILED", "observed_error": "MODEL_CALL_NOT_SUCCESSFUL:EXTERNAL_OUTCOME_UNKNOWN", "note": "No provider request ID or usage was available for the unresolved external outcome; it was not counted as success."},
+    {"run": "r17", "status": "FAILED", "observed_error": "MEMORY_UPDATE_TYPE_DOES_NOT_MATCH_OBJECTS", "repair": "Only deterministic KEPT/MODIFIED labels are now program-corrected with a complete patch receipt."},
+    {"run": "r18", "status": "COMPLETED_BUT_SUPERSEDED", "provider_invocation_count": 5, "local_quote_repair_call_count": 1, "usage_total_tokens": 100775, "defect": "Critic preparation contained 28 AFTER-to-AFTER self-pairs", "repair": "Alignment now requires the same evidence version to be present in both BEFORE and AFTER packets."},
+    {"run": "r19", "status": "COMPLETED_AND_ACCEPTED_FOR_DEVELOPMENT", "provider_invocation_count": 4, "local_quote_repair_call_count": 0, "usage_total_tokens": 100677, "f2_self_pair_count": 0}
+  ],
+  "engineering_choices_for_audit": [
+    {"choice_id": "EC-01", "choice": "Adapt r61 CP one-to-one; do not invent new clinical split, merge or deletion rules.", "reason": "The frozen strategy requires comparator-preserving incremental implementation."},
+    {"choice_id": "EC-02", "choice": "Shared evaluation domains are candidate engineering contracts, not frozen clinical equivalence rules.", "reason": "CP subquestions may evolve while Episode-level goals remain continuous; formal comparability still needs review."},
+    {"choice_id": "EC-03", "choice": "Packet membership is not treated as verified actual available_at.", "reason": "No independent available_at verification was delivered; temporal availability remains REVIEW_REQUIRED."},
+    {"choice_id": "EC-04", "choice": "Delivery-only text and CP-specific Mask versions are processing copies with separate coordinates.", "reason": "Processing corrections must not become clinical revisions or clinical DeltaE."},
+    {"choice_id": "EC-05", "choice": "Candidate DeltaE/DeltaM/DeltaA computation is decoupled from formal analysis eligibility.", "reason": "Development replay and formal research inclusion are different gates."},
+    {"choice_id": "EC-06", "choice": "The development runner does not create human-review waits or review assignments.", "reason": "Independent review is a verification and release activity, not a candidate-generation algorithm."},
+    {"choice_id": "EC-07", "choice": "Critic execution is limited to common-content and alignment preparation.", "reason": "No independent preliminary judgments or clinical evaluation were requested or available."},
+    {"choice_id": "EC-08", "choice": "Use a fresh OpenAI client per request, five-second inter-request delay and 12000-token output cap for the accepted real run.", "reason": "Reduce connection-state ambiguity and bound long-running development calls; these are runtime settings, not clinical parameters."},
+    {"choice_id": "EC-09", "choice": "Memory evidence quotes must be nonempty contiguous verbatim substrings of permitted citations.", "reason": "Prevent paraphrase and disjoint quote concatenation from becoming source evidence."},
+    {"choice_id": "EC-10", "choice": "Quote repair uses model-selected line intervals and program-side verbatim slicing, with at most one model repair per Memory.", "reason": "The model selects evidence location but does not rewrite source text; invalid intervals and cross-citation bindings fail closed."},
+    {"choice_id": "EC-11", "choice": "Only deterministic KEPT/MODIFIED mismatches are program-corrected, with every patch retained in the receipt.", "reason": "Object comparison determines these two labels; clinical content and object IDs are not program-repaired."},
+    {"choice_id": "EC-12", "choice": "F2 evidence alignment requires genuine cross-time visibility in both packets; after-only versions create no pair.", "reason": "Prevent AFTER-to-AFTER self-alignment from being misrepresented as a longitudinal relation."}
+  ],
+  "validation": {
+    "targeted_development_tests": {"command": ".venv/bin/python -m pytest tests/sequential/test_development.py -q", "result": "12 passed"},
+    "top_level_regression": {"command": ".venv/bin/python -m pytest tests -q", "result": "315 passed"},
+    "p2_harness_regression": {"command": ".venv/bin/python -m pytest scripts/cohort_construction/p2_checkpoint_harness/tests -q", "result": "511 passed, 93 subtests passed"},
+    "ruff": {"scope": "All changed and new Python files", "select": "E4,E7,E9,F", "result": "PASS"},
+    "targeted_mypy": {"scope": "development.py, episode_harness.py, r61_case_audit.py, run_development_transition.py", "options": "--follow-imports=skip", "result": "PASS", "whole_repository_mypy_claimed": false},
+    "git_diff_check": "PASS",
+    "offline_precheck": {"command": ".venv/bin/python -m pancreatic_agent.sequential precheck", "result": "PASS", "model_called": false, "schema_file_count": 88},
+    "repository_safety": {"command": ".venv/bin/python scripts/check_repo_safety.py", "result": "PASS"},
+    "private_outputs_committed": false
+  },
+  "changed_files": [
+    "docs/pdac-v2.1-development-handoff-20261129/任务清单.json",
+    "docs/pdac-v2.1-development-handoff-20261129/开发方案.md",
+    "docs/episode-harness-implementation-strategy-20261129.md",
+    "docs/episode-harness-strategy-freeze.json",
+    "pancreatic_agent/sequential/development.py",
+    "pancreatic_agent/sequential/episode_harness.py",
+    "pancreatic_agent/sequential/memory.py",
+    "pancreatic_agent/sequential/model_gateway.py",
+    "pancreatic_agent/sequential/repair.py",
+    "pancreatic_agent/sequential/replay.py",
+    "pancreatic_agent/sequential/transitions.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/export_research_contract.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/r61_case_audit.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/run_development_transition.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/stages/checkpoint_adjudication.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/stages/evidence_delta.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/stages/evidence_ledger.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/stages/transitions.py",
+    "scripts/cohort_construction/p2_checkpoint_harness/tests/test_checkpoint_adjudication.py",
+    "tests/sequential/test_development.py",
+    "tests/sequential/test_episode_harness.py",
+    "tests/sequential/test_evidence.py",
+    "tests/sequential/test_memory_decision.py",
+    "tests/sequential/test_migration_export.py",
+    "tests/sequential/test_model_gateway.py",
+    "tests/sequential/test_research_transitions.py",
+    "receipts/episode-harness-t1-t7-20261129.json"
+  ],
+  "not_completed_and_not_claimed": [
+    "Independent Episode, CP, Transition comparability and evidence review",
+    "Actual available_at verification and certified temporal future-information review",
+    "Doctor review release and Clinical Reference creation",
+    "Independent Critic preliminary judgments, Critic model execution and formal clinical evaluation",
+    "Frozen clinical task dictionary, action dictionary, evaluation thresholds and statistical analysis policy",
+    "Whole-repository mypy clean status"
+  ]
+}

@@ -111,7 +111,8 @@ def _validate_citations_and_references(memory: PatientMemorySnapshot, release: R
     if len(evidence_ids) != len(memory.evidence):
         raise RepairError("REPAIRED_EVIDENCE_ID_NOT_UNIQUE")
     for evidence in memory.evidence:
-        if citations.get(evidence.permitted_citation_id) != evidence.exact_quote:
+        source = citations.get(evidence.permitted_citation_id)
+        if source is None or not evidence.exact_quote or evidence.exact_quote not in source:
             raise RepairError("REPAIRED_CITATION_NOT_EXACT_PERMITTED_QUOTE")
     for item in (*memory.beliefs, *memory.uncertainties):
         if not set(item.support_evidence_ids).issubset(evidence_ids):

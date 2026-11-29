@@ -33,7 +33,7 @@ def candidate(event_id, source_id, text, quote, *, clock="2026-03-01",
 
 
 def checkpoint(checkpoint_id, members, *, kind=MANAGEMENT, clock="2026-03-01",
-               actions=None, source_ids=None):
+               actions=None, source_ids=None, episode_id=None):
     if actions is None:
         actions = [deepcopy(item["candidate_action"]) for item in members]
     if source_ids is None:
@@ -45,7 +45,8 @@ def checkpoint(checkpoint_id, members, *, kind=MANAGEMENT, clock="2026-03-01",
                 supporting_event_ids=[], candidate_actions=deepcopy(actions),
                 masked_spans=[deepcopy(item["span"]) for item in members],
                 review_status="REVIEW_REQUIRED",
-                candidate_status="CANDIDATE_NOT_CONFIRMED_CLINICAL_DECISION")
+                candidate_status="CANDIDATE_NOT_CONFIRMED_CLINICAL_DECISION",
+                episode_id=episode_id)
 
 
 def citation(source_id, text, quote):
@@ -301,6 +302,31 @@ class CheckpointAdjudicationTests(unittest.TestCase):
         summary = store.result(case_id="SYN-CONTEXT", stop="answered")["summary"]
         self.assertEqual(summary["disposition_counts"],
                          {"CONTEXT_ONLY": 1, "RETAIN_CP": 1, "SUPPORT_ONLY": 1})
+
+    def test_eh_t2_001_latest_retained_does_not_cross_explicit_episode_boundary(self):
+        early = checkpoint("CP-EARLY", [], clock="2026-03-01", episode_id="EP-A")
+        other = checkpoint("CP-OTHER", [], clock="2026-03-02", episode_id="EP-B")
+        current = checkpoint("CP-CURRENT", [], clock="2026-03-03", episode_id="EP-A")
+        store, _ = make_store([early, other, current], [], [])
+        store.retained_checkpoint_ids.update({"CP-EARLY", "CP-OTHER"})
+        self.assertEqual(store._latest_retained(current), {"CP-EARLY"})
+
+    def test_eh_t2_002_evidence_consumption_is_limited_to_current_comparator_ancestry(self):
+        current = checkpoint("CP-CURRENT", [], clock="2026-03-04")
+        retained = checkpoint("CP-RETAINED", [], clock="2026-03-03")
+        context = checkpoint("CP-CONTEXT", [], clock="2026-03-02")
+        unrelated = checkpoint("CP-UNRELATED", [], clock="2026-03-03")
+        store, _ = make_store([current, retained, context, unrelated], [], [])
+        store.items = {
+            "CP-RETAINED": dict(disposition="RETAIN_CP", comparator_checkpoint_id="CP-CONTEXT",
+                                evidence_supports=[dict(source_id="S-CURRENT", quote="当前证据")]),
+            "CP-CONTEXT": dict(disposition="CONTEXT_ONLY", comparator_checkpoint_id=None,
+                               evidence_supports=[dict(source_id="S-ANCESTOR", quote="祖先证据")]),
+            "CP-UNRELATED": dict(disposition="RETAIN_CP", comparator_checkpoint_id=None,
+                                 evidence_supports=[dict(source_id="S-UNRELATED", quote="其他问题证据")]),
+        }
+        consumed = store._consumed_state_evidence(latest={"CP-RETAINED"}, same_time=set())
+        self.assertEqual({item["source_id"] for item in consumed}, {"S-CURRENT", "S-ANCESTOR"})
 
     @staticmethod
     def _context_chain_fixture(*, same_time=False, extra=False):
@@ -1662,7 +1688,6 @@ class CheckpointAdjudicationTests(unittest.TestCase):
 
     def test_diagnostic_target_is_kept_when_report_contains_management_span(self):
         text = "增强CT未见转移。CT后拟行手术。"
-        ct_text = "增强CT未见转移。"
         member = candidate("EV-CURRENT", "S-CT", text, "CT后拟行手术。", clock="2026-03-03")
         diagnostic = checkpoint("CP-CT", [], kind=AFTER, clock="2026-03-02",
                                 source_ids=["S-CT"])

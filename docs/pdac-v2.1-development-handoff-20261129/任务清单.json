@@ -1,6 +1,9 @@
 {
   "format": "pdac-v21-development-task-manifest-1.1",
   "document_status": "IMPLEMENTATION_PLAN_NOT_EXECUTION_RECEIPT",
+  "adoption_status": "NOT_ADOPTED",
+  "superseded_by": "docs/episode-harness-implementation-strategy-20261129.md",
+  "adoption_note": "自 2026-11-29 起仅作历史审计材料；不得继续按本清单扩张平行实现。",
   "date": "2026-11-29",
   "plan_file": "开发方案.md",
   "protocol": {

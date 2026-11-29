@@ -29,10 +29,11 @@ def derive_model_transition(
     *,
     producer: Producer,
     created_at: str,
+    require_independent_review: bool = True,
 ) -> CognitiveTransition:
     for value in (transition, previous_memory, current_memory):
         verify_sealed(value)
-    if transition.independent_validity != VerificationStatus.VALID:
+    if require_independent_review and transition.independent_validity != VerificationStatus.VALID:
         raise TransitionDerivationError("TRANSITION_INDEPENDENT_REVIEW_REQUIRED")
     if transition.from_checkpoint_ref != previous_memory.checkpoint_ref:
         raise TransitionDerivationError("COGNITIVE_TRANSITION_FROM_BINDING_MISMATCH")

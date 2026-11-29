@@ -56,8 +56,6 @@ def compile_evidence_delta(transition: CheckpointTransition, before_snapshot: Ev
                            before_versions: Iterable[EvidenceVersion], after_versions: Iterable[EvidenceVersion], *,
                            origin_resolver: Callable[[str, EvidenceVersion | None, EvidenceVersion | None], ChangeOrigin]
                            | None = None) -> DeltaResult:
-    if transition.analysis_eligibility != "ELIGIBLE":
-        raise ValueError("TRANSITION_NOT_INDEPENDENTLY_ELIGIBLE")
     if transition.from_snapshot_hash != before_snapshot.snapshot_sha256 or transition.to_snapshot_hash != after_snapshot.snapshot_sha256:
         raise ValueError("STALE_TRANSITION_SNAPSHOT_HASH")
     before_map = {version.evidence_version_id: version for version in before_versions}
@@ -69,7 +67,8 @@ def compile_evidence_delta(transition: CheckpointTransition, before_snapshot: Ev
     for version in after_map.values():
         after_by_evidence.setdefault(version.evidence_id, []).append(version)
     resolver = origin_resolver or (lambda change, before, after: ChangeOrigin.CLINICAL_EVIDENCE
-                                   if change in ("ADDED", "REVISED", "INVALIDATED") else ChangeOrigin.UNRESOLVED)
+                                   if change in ("ADDED", "REVISED", "INVALIDATED", "AVAILABILITY_CHANGED")
+                                   else ChangeOrigin.UNRESOLVED)
     clinical, processing, pending, issues = [], [], [], []
     for evidence_id in sorted(set(before_by_evidence) | set(after_by_evidence)):
         old_versions = before_by_evidence.get(evidence_id, [])

@@ -38,12 +38,14 @@ from pancreatic_agent.contracts.pdac_v21.environment import (
     EvidenceTime,
     EvidenceVersion,
     MigrationRecord,
+    PermittedCitation,
     ProcessingStatus,
     SourceAnchor,
     SourceMatchStatus,
     TimePrecision,
     TimeRole,
     VerificationStatus,
+    VersionRelation,
 )
 from pancreatic_agent.sequential.contracts import (
     ContractValidationError,
@@ -52,13 +54,20 @@ from pancreatic_agent.sequential.contracts import (
     parse_json_bytes,
     seal,
 )
+from scripts.cohort_construction.p2_checkpoint_harness.r61_case_audit import build_r61_case_audit
+from scripts.cohort_construction.p2_checkpoint_harness.stages.evidence_delta import (
+    DeltaResult,
+    compile_evidence_delta,
+)
 from scripts.cohort_construction.p2_checkpoint_harness.stages.evidence_ledger import (
     EvidenceLedgerError,
     build_evidence_ledger,
     build_evidence_snapshot,
 )
+from scripts.cohort_construction.p2_checkpoint_harness.stages.ordering import compare
 from scripts.cohort_construction.p2_checkpoint_harness.stages.transitions import (
     bind_transition_snapshots,
+    project_comparator_chain,
     propose_transitions,
 )
 
@@ -96,6 +105,8 @@ class ContractExport:
     ledgers: tuple[EvidenceLedger, ...]
     snapshots: tuple[EvidenceSnapshot, ...]
     transitions: tuple[CheckpointTransition, ...]
+    delta_results: dict[str, DeltaResult]
+    citations_by_cp: dict[str, tuple[PermittedCitation, ...]]
     migrations: tuple[MigrationRecord, ...]
     issues: tuple[dict[str, Any], ...]
     source_coverage: dict[str, Any]
@@ -176,6 +187,10 @@ def _task_clock(clock: Any) -> tuple[str | None, str, str, str]:
 def _source_version(source: dict[str, Any]) -> str:
     actual = hashlib.sha256(source["text"].encode("utf-8")).hexdigest()
     return "r61-delivery-" + actual[:16]
+
+
+def _source_view_key(view: dict[str, Any]) -> str:
+    return view["source_id"] + "@" + view["source_version"]
 
 
 def _source_view(
@@ -292,6 +307,37 @@ def _evidence_version(
     ))
 
 
+def _permitted_citation(
+    version: EvidenceVersion,
+    delivery_view: dict[str, Any] | None = None,
+) -> PermittedCitation:
+    anchor = version.source_anchor
+    text = delivery_view["text"] if delivery_view else anchor.exact_quote
+    permitted_hash = delivery_view["sha256"] if delivery_view else anchor.source_sha256
+    source_version = delivery_view["source_version"] if delivery_view else anchor.source_version
+    version_ref = _ref(version.evidence_version_id, version.revision_id, version.content_sha256)
+    projection = canonical_sha256({
+        "evidence_version": version.evidence_version_id,
+        "permitted_text_sha256": permitted_hash,
+    })[:16]
+    return PermittedCitation(
+        citation_id="CIT-R61-" + version.evidence_version_id + "-" + projection,
+        evidence_version_ref=version_ref,
+        source_id=anchor.source_id,
+        source_version=source_version,
+        permitted_text_sha256=permitted_hash,
+        start=0,
+        end=len(text),
+        exact_quote=text,
+    )
+
+
+def _anchor_ref(version: EvidenceVersion) -> ArtifactRef:
+    anchor = version.source_anchor
+    return _ref(anchor.anchor_id, anchor.source_version,
+                canonical_sha256(anchor.model_dump(mode="json")))
+
+
 def _identity_registry(versions: Iterable[EvidenceVersion]) -> dict[str, Any]:
     rows = [{
         "patient_id": version.patient_id,
@@ -310,6 +356,20 @@ def _identity_registry(versions: Iterable[EvidenceVersion]) -> dict[str, Any]:
         "format": "pdac-v21-r61-proposed-identity-registry-1.0.0",
         "independent_review_status": "NOT_REVIEWED",
         "entries": [unique[key] for key in sorted(unique)],
+    }
+
+
+def _delivery_adjudication(packets: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    items = {}
+    for packet in packets:
+        candidates = [packet.get("global_adjudication"), *(packet.get("supporting_adjudications") or [])]
+        for item in candidates:
+            if isinstance(item, dict) and item.get("checkpoint_id"):
+                items[item["checkpoint_id"]] = item
+    return {
+        "format": "p2-checkpoint-adjudication-delivery-fallback-0.6.1",
+        "items": list(items.values()),
+        "coverage": "PARTIAL_DELIVERY_PACKETS_ONLY",
     }
 
 
@@ -358,11 +418,14 @@ def adapt_frozen_run(
         config_sha256=canonical_sha256(policy_versions),
     )
     external = {}
-    for source in exact_sources or ():
+    external_versions: dict[str, EvidenceVersion] = {}
+    for source in exact_sources if exact_sources is not None else run_manifest.get("exact_sources") or ():
         view = _source_view(source, case_id)
         if view["source_id"] in external:
             raise MigrationInputError("DUPLICATE_EXACT_SOURCE_ID:" + view["source_id"])
         external[view["source_id"]] = view
+        external_versions[view["source_id"]] = _evidence_version(
+            source, case_id=case_id, data_origin=origin, producer=producer, created_at=created_at)
     tasks: list[TaskContract] = []
     checkpoints: list[CheckpointRecord] = []
     ledgers: list[EvidenceLedger] = []
@@ -371,7 +434,14 @@ def adapt_frozen_run(
     issues: list[dict[str, Any]] = []
     graph: list[dict[str, Any]] = []
     raw_graph: list[dict[str, Any]] = []
-    all_versions: dict[str, EvidenceVersion] = {}
+    all_versions: dict[str, EvidenceVersion] = {
+        version.evidence_version_id: version for version in external_versions.values()}
+    all_source_views: dict[str, dict[str, Any]] = {
+        _source_view_key(view): view for view in external.values()}
+    delivery_views_by_cp: dict[str, dict[str, dict[str, Any]]] = {}
+    citations_by_cp: dict[str, tuple[PermittedCitation, ...]] = {}
+    versions_by_cp: dict[str, list[EvidenceVersion]] = {}
+    packet_by_id = {packet["checkpoint_id"]: packet for packet in packets}
     old_refs: dict[str, ArtifactRef] = {}
     cp_by_id: dict[str, CheckpointRecord] = {}
     task_by_hash: dict[str, TaskContract] = {}
@@ -383,14 +453,61 @@ def adapt_frozen_run(
     actual_ids = {item.get("checkpoint_id") for item in packets if isinstance(item, dict)}
     if expected_ids != actual_ids or len(actual_ids) != len(packets):
         raise MigrationInputError("DELIVERY_MANIFEST_PACKET_SET_MISMATCH:" + case_id)
-    for packet in sorted(packets, key=lambda item: item["checkpoint_id"]):
+    for packet in packets:
         checkpoint_id = packet["checkpoint_id"]
         if packet.get("format") != PACKET_FORMAT or packet.get("case_id") != case_id:
             raise MigrationInputError("UNSUPPORTED_OR_CROSS_CASE_PACKET:" + checkpoint_id)
         if packet.get("not_doctor_release") is not True:
             raise MigrationInputError("PACKET_DOCTOR_RELEASE_BOUNDARY_MISSING:" + checkpoint_id)
-        old_ref = _old_ref(packet, checkpoint_id, packet["format"])
-        old_refs[checkpoint_id] = old_ref
+        old_refs[checkpoint_id] = _old_ref(packet, checkpoint_id, packet["format"])
+    delivery_occurrences: dict[str, dict[str, tuple[dict[str, Any], dict[str, Any], bool]]] = {}
+    for packet in packets:
+        packet_supplement = documented_supplement and packet.get(
+            "direct_identifier_deidentification", {}
+        ).get("delivery_clinician_name_supplement") == "LENGTH_PRESERVING_LITERAL_REPLACEMENT"
+        for source in packet.get("included_sources") or []:
+            source_id = source.get("source_id")
+            if source_id in external:
+                continue
+            view = _source_view(
+                source, case_id, allow_documented_delivery_supplement=packet_supplement)
+            delivery_occurrences.setdefault(source_id, {})[view["sha256"]] = (
+                source, view, packet_supplement)
+    fallback_versions_by_source: dict[str, list[EvidenceVersion]] = {}
+    delivery_version_by_projection: dict[tuple[str, str], EvidenceVersion] = {}
+    for source_id, occurrences in sorted(delivery_occurrences.items()):
+        variants = []
+        for source, view, packet_supplement in occurrences.values():
+            version = _evidence_version(
+                source, case_id=case_id, data_origin=origin, producer=producer,
+                created_at=created_at, allow_documented_delivery_supplement=packet_supplement)
+            variants.append(version)
+            all_source_views[_source_view_key(view)] = view
+        variants.sort(key=lambda item: item.evidence_version_id)
+        primary = variants[0]
+        primary_ref = _ref(primary.evidence_version_id, primary.revision_id, primary.content_sha256)
+        related_variants = []
+        for version in variants:
+            if version.evidence_version_id != primary.evidence_version_id:
+                relation = VersionRelation(
+                    relation_type="SAME_OBSERVATION_COPY",
+                    target_version_ref=primary_ref,
+                    status=VerificationStatus.SOURCE_SUPPORTED,
+                    source_anchor_refs=(_anchor_ref(version), _anchor_ref(primary)),
+                    basis="Same source_id with distinct CP-specific delivery masks; deterministic processing-copy relation, not a clinical revision or independent original-source verification.",
+                )
+                version = seal(version.model_copy(update={
+                    "relations": (*version.relations, relation), "content_sha256": None}))
+            related_variants.append(version)
+            delivery_version_by_projection[(source_id, version.source_anchor.source_sha256)] = version
+            all_versions[version.evidence_version_id] = version
+        fallback_versions_by_source[source_id] = related_variants
+        issues.append(_issue(
+            "PDAC21-MIG-006", "SOURCE_BUNDLE_DELIVERY_ONLY", source_id,
+            "This source was not present under the same source_id in the verified original bundle; delivery text and processing-copy relations are preserved without claiming independent original-source coverage."))
+    for packet in sorted(packets, key=lambda item: item["checkpoint_id"]):
+        checkpoint_id = packet["checkpoint_id"]
+        old_ref = old_refs[checkpoint_id]
         old_binding = InputBinding(
             role="frozen_r61_candidate_checkpoint",
             artifact_id=old_ref.artifact_id,
@@ -447,7 +564,7 @@ def adapt_frozen_run(
             episode_id=packet["episode_id"],
             task_ref=task_ref,
             historical_event_status=VerificationStatus.PROPOSED,
-            cp_origin="RESEARCH_OPPORTUNITY",
+            cp_origin="DOCUMENTED_MANAGEMENT" if kind == "MANAGEMENT_REASSESSMENT" else "RESEARCH_OPPORTUNITY",
             opportunity_type=kind,
             mechanical_status="REVIEW_REQUIRED",
             independent_validity=VerificationStatus.NOT_REVIEWED,
@@ -494,6 +611,7 @@ def adapt_frozen_run(
             raise MigrationInputError("OLD_INCLUDED_SOURCES_REQUIRED:" + checkpoint_id)
         source_views = []
         versions = []
+        delivery_views = {}
         packet_supplement = documented_supplement and packet.get(
             "direct_identifier_deidentification", {}
         ).get("delivery_clinician_name_supplement") == "LENGTH_PRESERVING_LITERAL_REPLACEMENT"
@@ -504,20 +622,21 @@ def adapt_frozen_run(
                 allow_documented_delivery_supplement=packet_supplement,
             )
             supplied = external.get(view["source_id"])
-            if supplied is not None and supplied != view:
-                raise MigrationInputError("EXACT_SOURCE_DIFFERS_FROM_DELIVERY:" + view["source_id"])
-            source_views.append(supplied or view)
+            delivery_views[view["source_id"]] = view
+            selected_view = supplied or view
+            view_key = _source_view_key(selected_view)
+            previous_view = all_source_views.get(view_key)
+            if previous_view is not None and previous_view != selected_view:
+                raise MigrationInputError("PATIENT_SOURCE_VERSION_CONFLICT:" + view_key)
+            all_source_views[view_key] = selected_view
+            source_views.append(selected_view)
             source_usage[view["source_id"]] += 1
-            version = _evidence_version(
-                source,
-                case_id=case_id,
-                data_origin=origin,
-                producer=producer,
-                created_at=created_at,
-                allow_documented_delivery_supplement=packet_supplement,
-            )
+            version = external_versions.get(view["source_id"])
+            if version is None:
+                version = delivery_version_by_projection.get((view["source_id"], view["sha256"]))
+            if version is None:
+                raise MigrationInputError("DELIVERY_VERSION_PROJECTION_MISSING:" + view_key)
             versions.append(version)
-            all_versions[version.evidence_version_id] = version
             lineage = {
                 "patient_id": case_id,
                 "checkpoint_id": checkpoint_id,
@@ -533,55 +652,22 @@ def adapt_frozen_run(
             if view["delivery_transform"]:
                 supplemented_versions.add(version.evidence_version_id)
         source_views.sort(key=lambda item: item["source_id"])
+        versions = [variant for version in versions
+                    for variant in fallback_versions_by_source.get(
+                        version.source_anchor.source_id, [version])]
         versions.sort(key=lambda item: item.evidence_version_id)
-        registry = _identity_registry(versions)
-        registry_hash = canonical_sha256(registry)
-        registry_ref = _ref("IDENTITY-R61-" + registry_hash[:24], policy_versions["identity_registry_version"], registry_hash)
-        manifest_ref = _ref("MANIFEST-R61-" + case_id, DELIVERY_FORMAT, actual_manifest_hash)
-        ledger = build_evidence_ledger(
-            source_views,
-            versions,
-            registry_ref,
-            source_manifest_ref=manifest_ref,
-            producer=producer,
-        )
-        snapshot = build_evidence_snapshot(
-            checkpoint,
-            ledger,
-            task,
-            policy_versions["visibility_policy_version"],
-            citations={},
-            formal=False,
-            producer=producer,
-        )
-        ledgers.append(ledger)
-        snapshots.append(snapshot)
-        snapshot_by_cp[checkpoint_id] = snapshot
+        versions_by_cp[checkpoint_id] = versions
+        delivery_views_by_cp[checkpoint_id] = delivery_views
         for edge in packet.get("related_checkpoints", []):
             raw_graph.append({
                 "owner_checkpoint_id": checkpoint_id,
                 "owner_checkpoint_sha256": old_ref.sha256,
                 **edge,
             })
-            if edge.get("relation") != "evidence_arrival":
-                continue
-            other = edge.get("checkpoint_id")
-            direction = edge.get("direction")
-            if direction == "incoming":
-                source_id, target_id = other, checkpoint_id
-            elif direction == "outgoing":
-                source_id, target_id = checkpoint_id, other
-            else:
-                issues.append(_issue("PDAC21-MIG-003", "OLD_RELATION_DIRECTION_UNRESOLVED", checkpoint_id, str(direction)))
-                continue
-            graph.append({
-                "candidate_id": "CAND-R61-" + canonical_sha256(raw_graph[-1])[:24],
-                "from_checkpoint_id": source_id,
-                "to_checkpoint_id": target_id,
-                "relation_type": "EVIDENCE_DEPENDENCY",
-                "ordering_evidence": (),
-                "dependency_evidence": (),
-            })
+            if edge.get("direction") not in {"incoming", "outgoing"}:
+                issues.append(_issue(
+                    "PDAC21-MIG-003", "OLD_RELATION_DIRECTION_UNRESOLVED",
+                    checkpoint_id, str(edge.get("direction"))))
     episodes = []
     for old_episode in manifest.get("management_episodes", []):
         episode_id = old_episode.get("episode_id")
@@ -619,6 +705,113 @@ def adapt_frozen_run(
             old_new_counts=(1, 1),
             data_origin=origin,
         )))
+    registry = _identity_registry(all_versions.values())
+    registry_hash = canonical_sha256(registry)
+    registry_ref = _ref(
+        "IDENTITY-R61-" + registry_hash[:24],
+        policy_versions["identity_registry_version"], registry_hash)
+    manifest_ref = _ref("MANIFEST-R61-" + case_id, DELIVERY_FORMAT, actual_manifest_hash)
+    ordered_versions = sorted(all_versions.values(), key=lambda item: item.evidence_version_id)
+    ledger = build_evidence_ledger(
+        [all_source_views[key] for key in sorted(all_source_views)],
+        ordered_versions,
+        registry_ref,
+        source_manifest_ref=manifest_ref,
+        producer=producer,
+    )
+    ledgers.append(ledger)
+    version_by_source = {}
+    for version in ledger.versions:
+        version_by_source.setdefault(version.source_anchor.source_id, version)
+    ledger_version_by_id = {version.evidence_version_id: version for version in ledger.versions}
+    for checkpoint in checkpoints:
+        included_versions = [ledger_version_by_id[version.evidence_version_id]
+                             for version in versions_by_cp[checkpoint.checkpoint_id]]
+        delivery_views = delivery_views_by_cp[checkpoint.checkpoint_id]
+        citations = {
+            version.evidence_version_id: _permitted_citation(
+                version, delivery_views.get(version.source_anchor.source_id))
+            for version in included_versions
+        }
+        citations_by_cp[checkpoint.checkpoint_id] = tuple(
+            citations[key] for key in sorted(citations))
+        snapshot = build_evidence_snapshot(
+            checkpoint,
+            ledger,
+            task_by_hash[checkpoint.task_ref.sha256],
+            policy_versions["visibility_policy_version"],
+            citations=citations,
+            formal=False,
+            producer=producer,
+            included_version_ids={version.evidence_version_id for version in included_versions},
+            frozen_projection_basis="R61_PACKET_MEMBERSHIP_NOT_AVAILABLE_AT_VERIFICATION",
+        )
+        snapshots.append(snapshot)
+        snapshot_by_cp[checkpoint.checkpoint_id] = snapshot
+
+    def evidence_refs(citation: dict[str, Any]) -> tuple[ArtifactRef, ...]:
+        version = version_by_source.get(citation.get("source_id"))
+        return (_anchor_ref(version),) if version else ()
+
+    def ordering_refs(*checkpoint_ids: str) -> tuple[dict[str, Any], ...]:
+        refs = []
+        for checkpoint_id in checkpoint_ids:
+            for source in packet_by_id[checkpoint_id].get("researcher_target_originals") or []:
+                version = version_by_source.get(source.get("source_id"))
+                if version:
+                    refs.append(_anchor_ref(version).model_dump(mode="json"))
+        return refs
+
+    adjudication = run_manifest.get("checkpoint_adjudication") or _delivery_adjudication(packets)
+    projected_graph, projected_provenance = project_comparator_chain(
+        adjudication, cp_by_id, evidence_ref_resolver=evidence_refs)
+    projection_provenance = list(projected_provenance)
+    for candidate in projected_graph:
+        source_id = candidate["from_checkpoint_id"]
+        target_id = candidate["to_checkpoint_id"]
+        candidate["ordering_evidence"] = ordering_refs(source_id, target_id)
+        order = compare(packet_by_id[source_id]["evaluation"], packet_by_id[target_id]["evaluation"])
+        if order["relation"] != "before":
+            candidate["ordering_status"] = "REVIEW_REQUIRED"
+        graph.append(candidate)
+    projected_pairs = {(item["from_checkpoint_id"], item["to_checkpoint_id"]) for item in projected_graph}
+    for edge in raw_graph:
+        if edge.get("relation") != "evidence_arrival" or edge.get("direction") not in {"incoming", "outgoing"}:
+            continue
+        owner = edge["owner_checkpoint_id"]
+        other = edge.get("checkpoint_id")
+        source_id, target_id = ((other, owner) if edge["direction"] == "incoming" else (owner, other))
+        if source_id not in cp_by_id or target_id not in cp_by_id or (source_id, target_id) in projected_pairs:
+            continue
+        before_ids = {version.evidence_version_id for version in versions_by_cp[source_id]}
+        dependency_refs = [_anchor_ref(version).model_dump(mode="json")
+                           for version in versions_by_cp[target_id]
+                           if version.evidence_version_id not in before_ids]
+        order = compare(packet_by_id[source_id]["evaluation"], packet_by_id[target_id]["evaluation"])
+        candidate = {
+            "from_checkpoint_id": source_id,
+            "to_checkpoint_id": target_id,
+            "relation_type": "EVIDENCE_DEPENDENCY",
+            "relation_origin": "R61_DIAGNOSTIC_EVENT_PROJECTION",
+            "ordering_status": "SOURCE_SUPPORTED" if order["relation"] == "before" else "REVIEW_REQUIRED",
+            "ordering_evidence": ordering_refs(source_id, target_id),
+            "dependency_evidence": dependency_refs,
+            "intermediate_context_ids": [],
+            "projection_status": "PROJECTED",
+        }
+        candidate["candidate_id"] = "CAND-R61-" + canonical_sha256(candidate)[:24]
+        graph.append(candidate)
+        projected_pairs.add((source_id, target_id))
+        projection_provenance.append({
+            "checkpoint_id": target_id,
+            "candidate_id": candidate["candidate_id"],
+            "projection_status": "PROJECTED",
+            "relation_origin": candidate["relation_origin"],
+            "raw_comparator_checkpoint_id": source_id,
+            "projected_comparator_checkpoint_id": source_id,
+            "intermediate_context_ids": [],
+            "evidence_supports": [],
+        })
     unique_graph = {(
         item["from_checkpoint_id"], item["to_checkpoint_id"], item["relation_type"]
     ): item for item in graph}
@@ -631,7 +824,22 @@ def adapt_frozen_run(
         bind_transition_snapshots(item, snapshot_by_cp[item.from_checkpoint_ref.artifact_id], snapshot_by_cp[item.to_checkpoint_ref.artifact_id])
         for item in proposed
     )
-    registry = _identity_registry(all_versions.values())
+    identity_entries = {entry["evidence_id"]: entry for entry in registry["entries"]}
+    object_matches = {
+        evidence_id: _ref("MATCH-R61-" + evidence_id, policy_versions["identity_registry_version"],
+                          canonical_sha256(entry))
+        for evidence_id, entry in identity_entries.items()
+    }
+    delta_results = {}
+    for transition in transitions:
+        before = snapshot_by_cp[transition.from_checkpoint_ref.artifact_id]
+        after = snapshot_by_cp[transition.to_checkpoint_ref.artifact_id]
+        delta_results[transition.transition_id] = compile_evidence_delta(
+            transition, before, after, object_matches, ledger.versions, ledger.versions)
+    if run_manifest.get("comparator_source_coverage") != "RAW_CASE_RESULT_VERIFIED":
+        issues.append(_issue(
+            "PDAC21-MIG-005", "COMPARATOR_SOURCE_COVERAGE_PARTIAL", case_id,
+            "Raw case_result was not accessible; only adjudications embedded in delivery packets were available."))
     coverage = {
         "source_text_channel": "EXACT_SOURCE_BUNDLE_VERIFIED" if external else "R61_DELIVERY_EMBEDDED_TEXT_HASH_VERIFIED",
         "original_source_bundle_independently_re_read": bool(external),
@@ -641,10 +849,55 @@ def adapt_frozen_run(
         "available_time_verified_versions": 0,
         "unavailable_or_unverified_versions": len(all_versions),
         "documented_delivery_supplement_versions": len(supplemented_versions),
-        "note": "Embedded delivery text proves its own hash and coordinates, not independent re-reading of the original source bundle or formal time availability. Legacy source hashes and delivery-text hashes are separate coordinate domains.",
+        "comparator_source_coverage": run_manifest.get("comparator_source_coverage", "DELIVERY_PACKET_FALLBACK_PARTIAL"),
+        "delivery_only_source_ids": sorted(delivery_occurrences),
+        "processing_copy_versions": sum(len(values) - 1 for values in fallback_versions_by_source.values()),
+        "snapshot_boundary_basis": "R61_PACKET_MEMBERSHIP_NOT_AVAILABLE_AT_VERIFICATION",
+        "note": "Embedded delivery text proves its own hash and coordinates, not independent re-reading of the original source bundle or formal time availability. Legacy source hashes and delivery-text hashes are separate coordinate domains. Development snapshots preserve frozen packet membership; they do not certify actual available_at.",
     }
     raw_artifacts = {
         "identity_registry.json": registry,
+        "task_action_spaces.json": {
+            "format": "pdac-v21-r61-task-action-spaces-1.0.0",
+            "case_id": case_id,
+            "entries": {checkpoint_id: packet.get("action_space") for checkpoint_id, packet in packet_by_id.items()},
+        },
+        "checkpoint_adjudication.json": adjudication,
+        "development_snapshot_citations.json": {
+            "format": "pdac-episode-harness-development-citations-1.0.0",
+            "case_id": case_id,
+            "clinical_source_versions_changed_by_mask": False,
+            "entries": {checkpoint_id: [item.model_dump(mode="json") for item in values]
+                        for checkpoint_id, values in citations_by_cp.items()},
+        },
+        "transition_provenance.json": {
+            "format": "pdac-v21-comparator-transition-provenance-1.0.0",
+            "case_id": case_id,
+            "shared_evaluation_domains": ["curative_pathway_management"],
+            "engineering_choice": "A common episode-level curative-pathway domain permits candidate comparison across evolving CP subquestions; it does not assert clinical equivalence or formal comparability.",
+            "entries": projection_provenance,
+            "transitions": [{
+                "transition_id": transition.transition_id,
+                "from_checkpoint_id": transition.from_checkpoint_ref.artifact_id,
+                "to_checkpoint_id": transition.to_checkpoint_ref.artifact_id,
+                "relation_type": transition.relation_type,
+                "management_question_group_id": transition.management_question_id,
+                "mechanical_status": transition.mechanical_receipt.status,
+                "analysis_eligibility": transition.analysis_eligibility,
+            } for transition in transitions],
+        },
+        "evidence_delta_receipts.json": {
+            "format": "pdac-v21-candidate-evidence-delta-receipts-1.0.0",
+            "case_id": case_id,
+            "formal_analysis_eligibility_required_for_candidate_compute": False,
+            "entries": [{
+                "transition_id": transition_id,
+                "clinical": [item.model_dump(mode="json") for item in result.deltas],
+                "processing": [item.model_dump(mode="json") for item in result.processing],
+                "pending": [item.model_dump(mode="json") for item in result.pending],
+                "receipt": result.receipt.model_dump(mode="json"),
+            } for transition_id, result in sorted(delta_results.items())],
+        },
         "candidate_graph.json": {
             "format": "pdac-v21-r61-raw-candidate-graph-1.0.0",
             "case_id": case_id,
@@ -666,6 +919,8 @@ def adapt_frozen_run(
         tuple(ledgers),
         tuple(snapshots),
         transitions,
+        delta_results,
+        citations_by_cp,
         tuple(migrations),
         tuple(issues),
         coverage,
@@ -696,10 +951,47 @@ def load_delivery_case(
         and privacy_case.get("manifest_sha256") == manifest.get("manifest_sha256")
         and privacy_case.get("span_offsets_preserved_by_equal_length_replacement") is True
     )
+    provenance = manifest.get("input_provenance", {})
+    raw_case_path = Path(provenance["case_result"]) if provenance.get("case_result") else None
+    raw_adjudication = None
+    raw_case_receipt = None
+    if raw_case_path is not None and raw_case_path.is_file():
+        actual_raw_hash = _byte_sha256(raw_case_path)
+        declared_raw_hash = provenance.get("case_result_sha256")
+        if declared_raw_hash != actual_raw_hash:
+            raise MigrationInputError("RAW_CASE_RESULT_HASH_MISMATCH:" + str(manifest.get("case_id")))
+        raw_case = _load(raw_case_path)
+        if raw_case.get("case_id") != manifest.get("case_id"):
+            raise MigrationInputError("RAW_CASE_RESULT_CASE_MISMATCH:" + str(manifest.get("case_id")))
+        raw_adjudication = raw_case.get("checkpoint_adjudication")
+        if not isinstance(raw_adjudication, dict) or not isinstance(raw_adjudication.get("items"), list):
+            raise MigrationInputError("RAW_CASE_ADJUDICATION_REQUIRED:" + str(manifest.get("case_id")))
+        raw_case_receipt = {
+            "path": str(raw_case_path),
+            "byte_sha256": actual_raw_hash,
+            "status": "VERIFIED",
+        }
+    source_bundle_receipt = None
+    source_bundle_path = Path(provenance["source_bundle"]) if provenance.get("source_bundle") else None
+    if exact_sources is None and source_bundle_path is not None and source_bundle_path.is_file():
+        actual_bundle_hash = _byte_sha256(source_bundle_path)
+        if provenance.get("source_bundle_sha256") != actual_bundle_hash:
+            raise MigrationInputError("SOURCE_BUNDLE_HASH_MISMATCH:" + str(manifest.get("case_id")))
+        from scripts.cohort_construction.p2_auto_checkpoint.fhir_io import import_sources
+        exact_sources, _ = import_sources(_load(source_bundle_path))
+        source_bundle_receipt = {
+            "path": str(source_bundle_path),
+            "byte_sha256": actual_bundle_hash,
+            "status": "VERIFIED",
+            "source_count": len(exact_sources),
+        }
     run = {
         "case_id": manifest.get("case_id"),
         "material_manifest": manifest,
         "checkpoint_materials": packets,
+        "checkpoint_adjudication": raw_adjudication,
+        "exact_sources": exact_sources,
+        "comparator_source_coverage": "RAW_CASE_RESULT_VERIFIED" if raw_adjudication else "DELIVERY_PACKET_FALLBACK_PARTIAL",
         "created_at": created_at,
         "code_commit": code_commit,
         "data_origin": data_origin,
@@ -713,7 +1005,17 @@ def load_delivery_case(
             "byte_sha256": _byte_sha256(privacy_path) if privacy_path.is_file() else None,
             "delivery_supplement_verified": supplement_verified,
         },
-        "input_provenance": manifest.get("input_provenance", {}),
+        "input_provenance": provenance,
+        "raw_case_result": raw_case_receipt or {
+            "path": str(raw_case_path) if raw_case_path else None,
+            "byte_sha256": None,
+            "status": "NOT_ACCESSIBLE_PACKET_FALLBACK",
+        },
+        "source_bundle": source_bundle_receipt or {
+            "path": str(source_bundle_path) if source_bundle_path else None,
+            "byte_sha256": None,
+            "status": "EXTERNALLY_SUPPLIED" if exact_sources is not None else "NOT_ACCESSIBLE_PACKET_FALLBACK",
+        },
     }
     return run, inputs
 
@@ -751,7 +1053,8 @@ def export_to_new_directory(
                 code_commit=code_commit,
                 data_origin=data_origin,
             )
-            result = adapt_frozen_run(run, None, policy_versions)
+            result = adapt_frozen_run(run, run.get("exact_sources"), policy_versions)
+            case_audit = build_r61_case_audit(run, result)
             all_inputs[case_id] = inputs
             case_dir = temporary / case_id
             groups = {
@@ -761,6 +1064,11 @@ def export_to_new_directory(
                 "ledgers": result.ledgers,
                 "snapshots": result.snapshots,
                 "transitions": result.transitions,
+                "evidence_deltas": [
+                    delta
+                    for delta_result in result.delta_results.values()
+                    for delta in (*delta_result.deltas, *delta_result.processing, *delta_result.pending)
+                ],
                 "migrations": result.migrations,
             }
             for group, models in groups.items():
@@ -792,7 +1100,18 @@ def export_to_new_directory(
                 "source_coverage": result.source_coverage,
                 "doctor_release": False,
                 "clinical_reference_created": False,
+                "replayable_checkpoint_count": case_audit["development_replay"]["replayable_checkpoint_count"],
+                "mechanically_replayable_transition_count": case_audit["development_replay"]["mechanically_replayable_transition_count"],
+                "development_replay_status": case_audit["development_replay"]["status"],
+                "formal_research_status": case_audit["formal_research"]["status"],
+                "candidate_delta_counts": {
+                    key: case_audit["candidate_evidence_delta"][key]
+                    for key in ("clinical_count", "processing_count", "pending_count")
+                },
+                "r61_checkpoint_identity_conserved": case_audit["r61_diff"]["checkpoints"]["identity_conserved"],
+                "case_audit_file": "case_audit.json",
             }
+            _write_json(case_dir / "case_audit.json", case_audit)
             _write_json(case_dir / "migration_report.json", case_report)
             reports.append(case_report)
         assembly_path = delivery_root / "assembly-receipt.json"
@@ -819,6 +1138,11 @@ def export_to_new_directory(
                 "new_checkpoints": sum(item["new_checkpoint_count"] for item in reports),
                 "candidate_transitions": sum(item["candidate_transition_count"] for item in reports),
                 "eligible_transitions": sum(item["eligible_transition_count"] for item in reports),
+                "replayable_checkpoints": sum(item["replayable_checkpoint_count"] for item in reports),
+                "mechanically_replayable_transitions": sum(item["mechanically_replayable_transition_count"] for item in reports),
+                "candidate_clinical_delta_entries": sum(item["candidate_delta_counts"]["clinical_count"] for item in reports),
+                "candidate_processing_delta_entries": sum(item["candidate_delta_counts"]["processing_count"] for item in reports),
+                "candidate_pending_delta_entries": sum(item["candidate_delta_counts"]["pending_count"] for item in reports),
                 "doctor_release_count": 0,
                 "clinical_reference_count": 0,
             },

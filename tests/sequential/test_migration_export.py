@@ -15,6 +15,7 @@ from scripts.cohort_construction.p2_checkpoint_harness.export_research_contract 
     PACKET_FORMAT,
     MigrationInputError,
     adapt_frozen_run,
+    load_delivery_case,
     main,
 )
 from tests.sequential.synthetic import task
@@ -49,6 +50,7 @@ def synthetic_case(case_id="SYNTH-01"):
             "time_basis": "report_time_as_visibility_proxy",
         },
         "included_sources": [source],
+        "action_space": {"allowed_actions": ["SYNTHETIC_ASSESSMENT"]},
         "related_checkpoints": [],
         "not_doctor_release": True,
     }
@@ -90,13 +92,14 @@ def test_r61_proxy_date_migrates_as_unresolved_without_fabricated_time():
     assert checkpoint.packet_status == "REVIEW_REQUIRED"
     assert checkpoint.cp_origin == "RESEARCH_OPPORTUNITY"
     assert result.ledgers[0].validation_receipt.status == "PASS"
-    assert result.snapshots[0].entries[0].reason_code == "TASK_TIME_BOUNDARY_UNRESOLVED"
+    assert result.snapshots[0].entries[0].reason_code == "FROZEN_DEVELOPMENT_VISIBILITY_PROJECTION"
+    assert "R61_PACKET_MEMBERSHIP_NOT_AVAILABLE_AT_VERIFICATION" in result.snapshots[0].entries[0].availability_basis
     assert result.transitions == ()
     assert result.source_coverage["available_time_verified_versions"] == 0
     assert result.source_coverage["original_source_bundle_independently_re_read"] is False
 
 
-def test_identical_evidence_sets_share_one_deterministic_ledger_object():
+def test_identical_evidence_sets_share_one_patient_level_ledger():
     run = synthetic_case()
     second = copy.deepcopy(run["checkpoint_materials"][0])
     second["checkpoint_id"] = "CP-SYNTH-2"
@@ -108,10 +111,80 @@ def test_identical_evidence_sets_share_one_deterministic_ledger_object():
         k: v for k, v in run["material_manifest"].items() if k != "manifest_sha256"
     })
     result = adapt_frozen_run(run, None, POLICIES)
-    assert len(result.checkpoints) == len(result.ledgers) == 2
-    assert len({item.object_id for item in result.ledgers}) == 1
-    assert result.ledgers[0].content_sha256 == result.ledgers[1].content_sha256
+    assert len(result.checkpoints) == 2
+    assert len(result.ledgers) == 1
+    assert len(result.ledgers[0].versions) == 1
     assert len({item.content_sha256 for item in result.snapshots}) == 2
+
+
+def two_checkpoint_case():
+    run = synthetic_case()
+    first = run["checkpoint_materials"][0]
+    second = copy.deepcopy(first)
+    second.update(
+        checkpoint_id="CP-SYNTH-2",
+        kind="MANAGEMENT_REASSESSMENT",
+        management_question="虚构证据到达后是否进入手术流程？",
+    )
+    second["evaluation"]["clock"] = {"value": "2026-01-03", "precision": "date"}
+    new_text = "虚构复查胆红素"
+    second["included_sources"] = [*copy.deepcopy(first["included_sources"]), {
+        "source_id": "SOURCE-2",
+        "source_sha256": hashlib.sha256(new_text.encode()).hexdigest(),
+        "text": new_text,
+        "clocks": {"report_time": "2026-01-03"},
+    }]
+    second["global_adjudication"] = {
+        "checkpoint_id": "CP-SYNTH-2",
+        "disposition": "RETAIN_CP",
+        "evolution": "NEW_EVIDENCE_ROUND",
+        "comparator_checkpoint_id": "CP-SYNTH-1",
+        "evidence_supports": [{"source_id": "SOURCE-2", "quote": new_text}],
+    }
+    second["content_sha256"] = canonical_sha256({k: v for k, v in second.items() if k != "content_sha256"})
+    run["checkpoint_materials"].append(second)
+    run["material_manifest"]["packets"].append({"checkpoint_id": "CP-SYNTH-2"})
+    run["material_manifest"]["management_episodes"][0]["checkpoint_ids"].append("CP-SYNTH-2")
+    run["material_manifest"]["manifest_sha256"] = canonical_sha256({
+        k: v for k, v in run["material_manifest"].items() if k != "manifest_sha256"
+    })
+    return run
+
+
+def test_comparator_migration_produces_candidate_delta_across_evolving_subquestions():
+    result = adapt_frozen_run(two_checkpoint_case(), None, POLICIES)
+    assert len(result.ledgers) == 1
+    assert len(result.transitions) == 1
+    transition = result.transitions[0]
+    assert transition.mechanical_receipt.status == "PASS"
+    assert transition.management_question_id.startswith("MQ-PAIR-")
+    assert transition.dependency_evidence
+    assert transition.analysis_eligibility == "REVIEW_REQUIRED"
+    delta = result.delta_results[transition.transition_id]
+    assert [item.change_type for item in delta.deltas] == ["AVAILABILITY_CHANGED"]
+    assert result.checkpoints[1].cp_origin == "DOCUMENTED_MANAGEMENT"
+
+
+def test_cp_specific_masks_are_processing_copies_not_clinical_revisions():
+    run = two_checkpoint_case()
+    second = run["checkpoint_materials"][1]
+    second["included_sources"][0]["text"] = "虚构检查报告[已遮蔽]"
+    second["direct_identifier_deidentification"] = {
+        "delivery_clinician_name_supplement": "LENGTH_PRESERVING_LITERAL_REPLACEMENT"}
+    second["content_sha256"] = canonical_sha256({k: v for k, v in second.items() if k != "content_sha256"})
+    run["material_manifest"]["direct_identifier_deidentification"] = {
+        "delivery_clinician_name_supplement": "LENGTH_PRESERVING_LITERAL_REPLACEMENT"}
+    run["material_manifest"]["manifest_sha256"] = canonical_sha256({
+        k: v for k, v in run["material_manifest"].items() if k != "manifest_sha256"})
+    run["delivery_clinician_name_supplement_verified"] = True
+    result = adapt_frozen_run(run, None, POLICIES)
+    source_versions = [item for item in result.ledgers[0].versions if item.source_anchor.source_id == "SOURCE-1"]
+    assert len(source_versions) == 2
+    assert len({item.evidence_id for item in source_versions}) == 1
+    assert any(item.relations for item in source_versions)
+    deltas = [item for value in result.delta_results.values() for item in value.deltas]
+    assert [item.change_type for item in deltas] == ["AVAILABILITY_CHANGED"]
+    assert deltas[0].evidence_id != source_versions[0].evidence_id
 
 
 def test_unresolved_and_exact_task_boundaries_are_structurally_distinct():
@@ -178,6 +251,35 @@ def write_delivery(root: Path):
         "primary_evaluation_checkpoints": 1,
         "cases": [{"case_id": "SYNTH-01"}],
     }), encoding="utf-8")
+
+
+def test_load_delivery_case_verifies_and_preserves_raw_comparator(tmp_path):
+    run = synthetic_case()
+    raw = tmp_path / "raw-case-result.json"
+    adjudication = {"format": "p2-checkpoint-adjudication-0.4.0", "items": [{
+        "checkpoint_id": "CP-SYNTH-1", "disposition": "RETAIN_CP",
+        "evolution": "FIRST_VISIBLE", "evidence_supports": [],
+    }]}
+    raw.write_text(json.dumps({"case_id": "SYNTH-01", "checkpoint_adjudication": adjudication}))
+    run["material_manifest"]["input_provenance"] = {
+        "case_result": str(raw),
+        "case_result_sha256": hashlib.sha256(raw.read_bytes()).hexdigest(),
+    }
+    delivery = tmp_path / "delivery"
+    case = delivery / "SYNTH-01"
+    case.mkdir(parents=True)
+    manifest = run["material_manifest"]
+    manifest["manifest_sha256"] = canonical_sha256({k: v for k, v in manifest.items() if k != "manifest_sha256"})
+    (case / "manifest.json").write_text(json.dumps(manifest))
+    (case / "CP-SYNTH-1.json").write_text(json.dumps(run["checkpoint_materials"][0]))
+    loaded, inputs = load_delivery_case(
+        case, created_at="2026-11-29T00:00:00Z", code_commit="test", data_origin="SYNTHETIC")
+    assert loaded["checkpoint_adjudication"] == adjudication
+    assert loaded["comparator_source_coverage"] == "RAW_CASE_RESULT_VERIFIED"
+    assert inputs["raw_case_result"]["status"] == "VERIFIED"
+    raw.write_text(json.dumps({"case_id": "SYNTH-01", "checkpoint_adjudication": {"items": []}}))
+    with pytest.raises(MigrationInputError, match="RAW_CASE_RESULT_HASH_MISMATCH"):
+        load_delivery_case(case, created_at="2026-11-29T00:00:00Z", code_commit="test", data_origin="SYNTHETIC")
 
 
 def test_cli_writes_new_private_hash_manifest_and_never_overwrites(tmp_path):

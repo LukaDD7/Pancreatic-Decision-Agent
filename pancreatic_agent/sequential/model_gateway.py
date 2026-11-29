@@ -208,8 +208,16 @@ class UnifiedModelGateway:
 
 
 class OpenAISDKAdapter:
-    def __init__(self, *, api_key: str, base_url: str | None = None, client: Any = None):
-        self.client = client or openai.AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+    def __init__(self, *, api_key: str, base_url: str | None = None, client: Any = None,
+                 thinking: str | None = None, fresh_client_per_request: bool = False):
+        if fresh_client_per_request and client is not None:
+            raise ValueError("FRESH_CLIENT_PER_REQUEST_CANNOT_USE_INJECTED_CLIENT")
+        self.api_key = api_key
+        self.base_url = base_url
+        self.fresh_client_per_request = fresh_client_per_request
+        self.client = client or (None if fresh_client_per_request else openai.AsyncOpenAI(
+            api_key=api_key, base_url=base_url, max_retries=0))
+        self.thinking = thinking
 
     async def send_once(self, request: ModelRequest) -> ProviderObservation:
         kwargs: dict[str, Any] = {
@@ -221,6 +229,8 @@ class OpenAISDKAdapter:
         }
         if request.tools:
             kwargs["tools"] = list(request.tools)
+        if self.thinking:
+            kwargs["extra_body"] = {"thinking": {"type": self.thinking}}
         if request.response_mode == "JSON_SCHEMA":
             if request.wire_schema is None:
                 raise ValueError("JSON_SCHEMA response mode requires a wire schema")
@@ -228,7 +238,15 @@ class OpenAISDKAdapter:
                 "name": "pdac_v21_output", "schema": request.wire_schema, "strict": True}}
         else:
             kwargs["response_format"] = {"type": "json_object"}
-        response = await self.client.chat.completions.create(**kwargs)
+        client = openai.AsyncOpenAI(
+            api_key=self.api_key, base_url=self.base_url, max_retries=0
+        ) if self.fresh_client_per_request else self.client
+        assert client is not None
+        try:
+            response = await client.chat.completions.create(**kwargs)
+        finally:
+            if self.fresh_client_per_request:
+                await client.close()
         choice = response.choices[0] if response.choices else None
         message = choice.message if choice is not None else None
         content = message.content if message is not None else None

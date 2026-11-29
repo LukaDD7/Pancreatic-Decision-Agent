@@ -291,11 +291,18 @@ class CheckpointAdjudicationStore:
     def _remember_problem(self, code, checkpoint_id):
         self.attempt_problems.append(dict(code=code, checkpoint_id=checkpoint_id))
 
+    @staticmethod
+    def _same_explicit_episode(left, right):
+        left_episode = left.get("episode_id")
+        right_episode = right.get("episode_id")
+        return not left_episode or not right_episode or left_episode == right_episode
+
     def _latest_retained(self, checkpoint):
         earlier = []
         for checkpoint_id in self.retained_checkpoint_ids:
             candidate = self.checkpoints.by_id[checkpoint_id]
-            if compare(candidate, checkpoint)["relation"] == "before":
+            if self._same_explicit_episode(candidate, checkpoint) \
+                    and compare(candidate, checkpoint)["relation"] == "before":
                 earlier.append(candidate)
         latest = []
         for candidate in earlier:
@@ -310,6 +317,7 @@ class CheckpointAdjudicationStore:
                 for candidate in self.checkpoints.checkpoints
                 if candidate["checkpoint_id"] in self.retained_checkpoint_ids
                 and candidate["checkpoint_id"] != checkpoint["checkpoint_id"]
+                and self._same_explicit_episode(candidate, checkpoint)
                 and compare(candidate, checkpoint)["relation"] == "same_time_unresolved"}
 
     def _context_chain(self, checkpoint_id):
@@ -340,8 +348,23 @@ class CheckpointAdjudicationStore:
         return evidence
 
     def _consumed_state_evidence(self, *, latest, same_time):
-        return [deepcopy(citation) for item in self.items.values()
-                for citation in item.get("evidence_supports") or []]
+        consumed = []
+        pending = list(latest | same_time)
+        seen = set()
+        while pending:
+            checkpoint_id = pending.pop()
+            if checkpoint_id in seen:
+                continue
+            seen.add(checkpoint_id)
+            item = self.items.get(checkpoint_id)
+            if not item:
+                continue
+            consumed.extend(deepcopy(citation)
+                            for citation in item.get("evidence_supports") or [])
+            comparator_id = item.get("comparator_checkpoint_id")
+            if comparator_id:
+                pending.append(comparator_id)
+        return consumed
 
     def _same_time_candidates(self, checkpoint):
         return [dict(self.checkpoints._summary(candidate),

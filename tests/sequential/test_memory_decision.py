@@ -255,10 +255,40 @@ def test_memory_decision_and_transitions_form_a_replayable_synthetic_chain():
     assert decision_transition.current_mode == "ADVANCE"
 
 
-def test_unpermitted_quote_is_rejected():
+def test_development_replay_uses_candidate_transition_without_formal_eligibility():
+    cp1, _, packet, _, memory1, decision1 = initial_state()
+    cp2 = checkpoint("CP-2", boundary="2026-01-03T00:00:00Z")
+    release2, _ = release_at(cp2)
+    draft = seal(release2.model_copy(update={"packet_status": "DRAFT", "content_sha256": None}))
+    relation = transition(snapshot(cp=cp1), snapshot(snapshot_id="SNAP-2", cp=cp2),
+                          cp1, cp2, eligible="REVIEW_REQUIRED")
+    bundle = replay_at(draft, packet, previous_memory=memory1,
+                       previous_plan=decision1.plan, commitments=decision1.commitments,
+                       relation=relation)
+    assert bundle.replay.previous_memory_ref == object_ref(memory1)
+    formal = seal(release2.model_copy(update={"purpose": "MODEL_FORMAL", "content_sha256": None}))
+    with pytest.raises(ReplayPermissionError, match="TRANSITION_NOT_INDEPENDENTLY_ELIGIBLE"):
+        replay_at(formal, packet, previous_memory=memory1,
+                  previous_plan=decision1.plan, commitments=decision1.commitments,
+                  relation=relation)
+
+
+def test_verbatim_contiguous_excerpt_from_permitted_citation_is_accepted():
     _, _, _, replay, _, _ = initial_state()
     candidate = memory_candidate()
-    candidate["evidence"][0]["exact_quote"] = "越权引文"
+    candidate["evidence"][0]["exact_quote"] = VISIBLE[:2]
+    memory = update_memory(
+        replay, candidate, raw_output_ref=RAW, memory_policy_version="DRAFT-1",
+        system_version="SYS-1", episode_id="EP-1", producer=producer(ActorType.MODEL),
+        created_at="2026-11-29T00:00:00Z")
+    assert memory.evidence[0].exact_quote == VISIBLE[:2]
+
+
+@pytest.mark.parametrize("quote", ["越权引文", "可见越权", ""])
+def test_unpermitted_empty_or_noncontiguous_quote_is_rejected(quote):
+    _, _, _, replay, _, _ = initial_state()
+    candidate = memory_candidate()
+    candidate["evidence"][0]["exact_quote"] = quote
     with pytest.raises(MemoryUpdateError, match="QUOTE_DIFFERS"):
         update_memory(replay, candidate, raw_output_ref=RAW, memory_policy_version="DRAFT-1",
                       system_version="SYS-1", episode_id="EP-1", producer=producer(ActorType.MODEL),

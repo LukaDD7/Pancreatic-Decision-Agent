@@ -106,12 +106,49 @@ def test_tech012_sdk_adapter_preserves_refusal_usage_and_tool_request_semantics(
                 usage=SimpleNamespace(prompt_tokens=1, completion_tokens=0, total_tokens=1))
     completions = Completions()
     client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
-    adapter = OpenAISDKAdapter(api_key="not-used", client=client)
+    adapter = OpenAISDKAdapter(api_key="not-used", client=client, thinking="disabled")
     observation = asyncio.run(adapter.send_once(request()))
     assert observation.status == "REFUSED"
     assert observation.refusal == "synthetic refusal"
     assert observation.usage.total_tokens == 1
     assert completions.kwargs["response_format"] == {"type": "json_object"}
+    assert completions.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+    without_thinking = OpenAISDKAdapter(api_key="not-used", client=client)
+    asyncio.run(without_thinking.send_once(request()))
+    assert "thinking" not in completions.kwargs
+
+
+def test_sdk_adapter_can_isolate_and_close_each_provider_connection(monkeypatch):
+    clients = []
+
+    class Completions:
+        async def create(self, **kwargs):
+            message = SimpleNamespace(content='{"ok":true}', refusal=None)
+            return SimpleNamespace(
+                id="provider-req", choices=[SimpleNamespace(message=message, finish_reason="stop")],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2))
+
+    class Client:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=Completions())
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+    def factory(**kwargs):
+        client = Client()
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", factory)
+    adapter = OpenAISDKAdapter(
+        api_key="not-used", base_url="https://synthetic.invalid", thinking="disabled",
+        fresh_client_per_request=True)
+    asyncio.run(adapter.send_once(request("REQ-FRESH-1")))
+    asyncio.run(adapter.send_once(request("REQ-FRESH-2")))
+    assert len(clients) == 2
+    assert all(client.closed for client in clients)
 
 
 def test_tech012_legacy_and_sdk_adapters_share_gateway_output_contract():

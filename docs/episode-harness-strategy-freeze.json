@@ -1,0 +1,24 @@
+{
+  "format": "episode-harness-strategy-freeze-1.0",
+  "strategy_id": "EPISODE-HARNESS-COMPARATOR-PRESERVING-2026-11-29",
+  "status": "FROZEN_IMPLEMENTATION_STRATEGY",
+  "frozen_at": "2026-11-29",
+  "authorized_by": "用户明确要求严格实施最新策略并停止采用 Codex 原开发方案",
+  "strategy_path": "docs/episode-harness-implementation-strategy-20261129.md",
+  "strategy_sha256": "8d690d167182eb433d318f32949a03cd16377446e5ca4381f476bee4009a398b",
+  "supersedes": [
+    {
+      "path": "docs/pdac-v2.1-development-handoff-20261129/开发方案.md",
+      "adoption_status": "NOT_ADOPTED",
+      "retention": "HISTORICAL_AUDIT_ONLY"
+    },
+    {
+      "path": "docs/pdac-v2.1-development-handoff-20261129/任务清单.json",
+      "adoption_status": "NOT_ADOPTED",
+      "retention": "HISTORICAL_AUDIT_ONLY"
+    }
+  ],
+  "governing_tasks": ["T1", "T2", "T3", "T4", "T5", "T6", "T7"],
+  "clinical_or_statistical_freeze_created": false,
+  "formal_research_release_created": false
+}

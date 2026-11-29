@@ -79,7 +79,10 @@ def prepare_replay(
     verify_sealed(release)
     if replay.patient_id != release.patient_id:
         raise ReplayPermissionError("REPLAY_CROSS_PATIENT_INPUT")
-    if release.packet_status != "RELEASED" or release.purpose == "DOCTOR_REVIEW":
+    development_release = (release.purpose == "MODEL_DEVELOPMENT"
+                           and release.packet_status in {"DRAFT", "REVIEW_REQUIRED", "RELEASED"})
+    if release.purpose == "DOCTOR_REVIEW" or not (
+            development_release or release.packet_status == "RELEASED"):
         raise ReplayPermissionError("MODEL_RELEASE_NOT_PERMITTED")
     _require_binding(replay.release_ref, object_ref(release), "REPLAY_RELEASE_BINDING_MISMATCH")
     _require_binding(replay.checkpoint_ref, release.checkpoint_ref, "REPLAY_CHECKPOINT_BINDING_MISMATCH")
@@ -108,8 +111,11 @@ def prepare_replay(
     _require_binding(replay.previous_decision_ref, object_ref(previous_decision), "PREVIOUS_DECISION_BINDING_MISMATCH")
     _require_binding(transition.from_checkpoint_ref, previous_memory.checkpoint_ref, "TRANSITION_FROM_MEMORY_MISMATCH")
     _require_binding(transition.to_checkpoint_ref, release.checkpoint_ref, "TRANSITION_TO_RELEASE_MISMATCH")
-    if (transition.independent_validity != VerificationStatus.VALID
-            or transition.analysis_eligibility != "ELIGIBLE"):
+    if release.purpose == "MODEL_DEVELOPMENT":
+        if transition.mechanical_receipt.status != "PASS":
+            raise ReplayPermissionError("DEVELOPMENT_TRANSITION_NOT_MECHANICALLY_REPLAYABLE")
+    elif (transition.independent_validity != VerificationStatus.VALID
+          or transition.analysis_eligibility != "ELIGIBLE"):
         raise ReplayPermissionError("TRANSITION_NOT_INDEPENDENTLY_ELIGIBLE")
     if previous_decision.checkpoint_ref != previous_memory.checkpoint_ref:
         raise ReplayPermissionError("PREVIOUS_MEMORY_DECISION_CHECKPOINT_MISMATCH")
