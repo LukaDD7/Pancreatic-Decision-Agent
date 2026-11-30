@@ -105,6 +105,8 @@ def prepare_replay(
         verify_sealed(value)
     if previous_memory.patient_id != replay.patient_id or previous_decision.patient_id != replay.patient_id:
         raise ReplayPermissionError("REPLAY_CROSS_PATIENT_STATE")
+    if transition.patient_id != replay.patient_id or transition.episode_id != previous_memory.episode_id:
+        raise ReplayPermissionError("REPLAY_CROSS_PATIENT_OR_EPISODE_TRANSITION")
     if previous_memory.run_id != replay.run_id or previous_decision.run_id != replay.run_id:
         raise ReplayPermissionError("REPLAY_CROSS_RUN_STATE")
     _require_binding(replay.previous_memory_ref, object_ref(previous_memory), "PREVIOUS_MEMORY_BINDING_MISMATCH")

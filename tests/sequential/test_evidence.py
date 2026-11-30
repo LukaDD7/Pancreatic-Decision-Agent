@@ -138,11 +138,19 @@ def test_existing_ledger_object_becoming_visible_is_clinical_availability_delta(
     before = snapshot("SNAP-BEFORE", versions=[value],
                       dispositions={value.evidence_version_id: SnapshotDisposition.EXCLUDED})
     after = snapshot("SNAP-AFTER", cp=checkpoint("CP-2"), versions=[value])
+    from pancreatic_agent.sequential.contracts import seal
+
+    before = seal(before.model_copy(update={"entries": (before.entries[0].model_copy(update={
+        "reason_code": "FUTURE_INFORMATION"}),)}))
     trans = transition(before, after, eligible="REVIEW_REQUIRED")
-    result = compile_evidence_delta(trans, before, after, {"E-R": artifact("MATCH")}, [value], [value])
+    pending = compile_evidence_delta(trans, before, after, {"E-R": artifact("MATCH")}, [value], [value])
+    assert [item.verification_basis for item in pending.pending] == ["UNVERIFIED_TIME_CHANGE"]
+    result = compile_evidence_delta(trans, before, after, {"E-R": artifact("MATCH")}, [value], [value],
+        before_boundary="2026-01-01T00:00:00Z", after_boundary="2026-01-03T00:00:00Z")
     assert [item.change_type for item in result.deltas] == ["AVAILABILITY_CHANGED"]
-    assert result.deltas[0].availability_before.startswith("EXCLUDED:")
+    assert result.deltas[0].availability_before == "EXCLUDED:FUTURE_INFORMATION"
     assert result.deltas[0].availability_after.startswith("INCLUDED:")
+    assert result.deltas[0].verification_basis == "NEWLY_VISIBLE_EVIDENCE"
 
 
 def test_two_bilirubin_observations_remain_distinct_but_clinically_linked():

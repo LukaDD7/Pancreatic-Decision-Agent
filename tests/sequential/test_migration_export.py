@@ -161,7 +161,7 @@ def test_comparator_migration_produces_candidate_delta_across_evolving_subquesti
     assert transition.dependency_evidence
     assert transition.analysis_eligibility == "REVIEW_REQUIRED"
     delta = result.delta_results[transition.transition_id]
-    assert [item.change_type for item in delta.deltas] == ["AVAILABILITY_CHANGED"]
+    assert [item.change_type for item in delta.pending] == ["AVAILABILITY_CHANGED"]
     assert result.checkpoints[1].cp_origin == "DOCUMENTED_MANAGEMENT"
 
 
@@ -182,7 +182,7 @@ def test_cp_specific_masks_are_processing_copies_not_clinical_revisions():
     assert len(source_versions) == 2
     assert len({item.evidence_id for item in source_versions}) == 1
     assert any(item.relations for item in source_versions)
-    deltas = [item for value in result.delta_results.values() for item in value.deltas]
+    deltas = [item for value in result.delta_results.values() for item in value.pending]
     assert [item.change_type for item in deltas] == ["AVAILABILITY_CHANGED"]
     assert deltas[0].evidence_id != source_versions[0].evidence_id
 

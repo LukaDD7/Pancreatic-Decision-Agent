@@ -835,7 +835,9 @@ def adapt_frozen_run(
         before = snapshot_by_cp[transition.from_checkpoint_ref.artifact_id]
         after = snapshot_by_cp[transition.to_checkpoint_ref.artifact_id]
         delta_results[transition.transition_id] = compile_evidence_delta(
-            transition, before, after, object_matches, ledger.versions, ledger.versions)
+            transition, before, after, object_matches, ledger.versions, ledger.versions,
+            before_boundary=task_by_hash[before.task_ref.sha256].time_boundary,
+            after_boundary=task_by_hash[after.task_ref.sha256].time_boundary)
     if run_manifest.get("comparator_source_coverage") != "RAW_CASE_RESULT_VERIFIED":
         issues.append(_issue(
             "PDAC21-MIG-005", "COMPARATOR_SOURCE_COVERAGE_PARTIAL", case_id,

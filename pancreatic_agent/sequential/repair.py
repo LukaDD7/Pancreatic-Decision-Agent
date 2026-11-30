@@ -105,12 +105,16 @@ def unchanged_repair_hash(memory: PatientMemorySnapshot, paths: tuple[str, ...])
     return canonical_sha256(_unchanged_projection(memory, paths))
 
 
-def _validate_citations_and_references(memory: PatientMemorySnapshot, release: ReleasePackage) -> None:
+def _validate_citations_and_references(memory: PatientMemorySnapshot, release: ReleasePackage,
+                                       previous: PatientMemorySnapshot | None = None) -> None:
     citations = {item.citation_id: item.exact_quote for item in release.permitted_citations}
     evidence_ids = {item.model_evidence_id for item in memory.evidence}
     if len(evidence_ids) != len(memory.evidence):
         raise RepairError("REPAIRED_EVIDENCE_ID_NOT_UNIQUE")
+    historical = set(previous.evidence) if previous else set()
     for evidence in memory.evidence:
+        if evidence in historical:
+            continue
         source = citations.get(evidence.permitted_citation_id)
         if source is None or not evidence.exact_quote or evidence.exact_quote not in source:
             raise RepairError("REPAIRED_CITATION_NOT_EXACT_PERMITTED_QUOTE")
@@ -134,9 +138,12 @@ def apply_local_repair(
     require_blinded_verifier: bool,
     producer: Producer,
     created_at: str,
+    previous: PatientMemorySnapshot | None = None,
 ) -> RepairPatchResult:
     verify_sealed(original)
     verify_sealed(release)
+    if previous is not None and original.previous_memory_ref != object_ref(previous):
+        raise RepairError("REPAIR_PREVIOUS_MEMORY_BINDING_MISMATCH")
     if producer.actor_type != ActorType.PROGRAM:
         raise RepairError("DETERMINISTIC_REPAIR_PRODUCER_MUST_BE_PROGRAM")
     require_supported_verification(
@@ -194,7 +201,7 @@ def apply_local_repair(
         "content_sha256": None,
         "update_log": [*value["update_log"], *repair_logs],
     }, external=True))
-    _validate_citations_and_references(repaired, release)
+    _validate_citations_and_references(repaired, release, previous)
     original_unchanged = _unchanged_projection(original, paths)
     repaired_unchanged = _unchanged_projection(repaired, paths)
     if original_unchanged != repaired_unchanged:
@@ -212,6 +219,7 @@ def evaluate_local_repair(
     permitted_verifier_refs: tuple[ArtifactRef, ...],
     require_blinded_verifier: bool,
     evaluation: IndependentRepairEvaluation | None,
+    previous: PatientMemorySnapshot | None = None,
 ) -> RepairOutcome:
     verify_sealed(attempt)
     if attempt.original_output_ref != object_ref(original) or attempt.fixed_input_ref != object_ref(release):
@@ -225,7 +233,7 @@ def evaluate_local_repair(
         permitted_verifier_refs=permitted_verifier_refs,
         require_blinded_verifier=require_blinded_verifier,
         producer=attempt.producer,
-        created_at=attempt.created_at,
+        created_at=attempt.created_at, previous=previous,
     )
     if attempt.unchanged_content_sha256 != expected.unchanged_content_sha256:
         raise RepairError("REPAIR_UNCHANGED_CONTENT_HASH_MISMATCH")

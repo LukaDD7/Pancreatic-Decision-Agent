@@ -40,6 +40,30 @@ class EpisodeHarness:
             for citation in values
         }
 
+    def evidence_ledger(self, patient_id: str):
+        return self._ledgers[patient_id]
+
+    def citation_catalog(self, patient_id: str):
+        versions = {item.evidence_version_id for item in self.evidence_ledger(patient_id).versions}
+        return {value.citation_id: value for value in self._citations.values()
+                if value.evidence_version_ref.artifact_id in versions}
+
+    def citation_observations(self, patient_id: str):
+        ledger = self.evidence_ledger(patient_id)
+        by_version = {item.evidence_version_id: item for item in ledger.versions}
+        same = {item.evidence_version_id: item.evidence_id for item in ledger.versions}
+        for value in ledger.versions:
+            matches = {by_version[relation.target_version_ref.artifact_id].evidence_id
+                       for relation in value.relations if relation.relation_type == "SAME_OBSERVATION_COPY"
+                       and relation.status.value in {"VALID", "SOURCE_SUPPORTED"}
+                       and relation.target_version_ref.artifact_id in by_version
+                       and by_version[relation.target_version_ref.artifact_id].content_sha256 == relation.target_version_ref.sha256}
+            if len(matches) == 1:
+                same[value.evidence_version_id] = next(iter(matches))
+        return {citation.citation_id: same[citation.evidence_version_ref.artifact_id]
+                for citation in self._citations.values()
+                if citation.evidence_version_ref.artifact_id in same}
+
     def get_episodes(self, patient_id: str):
         return tuple(item for item in self._episodes.values() if item.patient_id == patient_id)
 

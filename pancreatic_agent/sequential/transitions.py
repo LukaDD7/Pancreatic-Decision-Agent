@@ -9,6 +9,7 @@ from pancreatic_agent.contracts.pdac_v21.environment import (
 )
 from pancreatic_agent.contracts.pdac_v21.memory_decision import (
     CognitiveTransition,
+    ConditionCommitment,
     DecisionPlan,
     DecisionTransition,
     PatientMemorySnapshot,
@@ -16,6 +17,7 @@ from pancreatic_agent.contracts.pdac_v21.memory_decision import (
 
 from .contracts import canonical_sha256, seal, verify_sealed
 from .replay import object_ref
+from .semantic_alignment import action_alignment, commitment_diff, memory_alignment
 
 
 class TransitionDerivationError(ValueError):
@@ -30,6 +32,7 @@ def derive_model_transition(
     producer: Producer,
     created_at: str,
     require_independent_review: bool = True,
+    citation_versions: dict[str, str] | None = None,
 ) -> CognitiveTransition:
     for value in (transition, previous_memory, current_memory):
         verify_sealed(value)
@@ -46,12 +49,14 @@ def derive_model_transition(
         raise TransitionDerivationError("COGNITIVE_TRANSITION_NOT_SAME_PATIENT_RUN_SYSTEM")
     if current_memory.previous_memory_ref != object_ref(previous_memory):
         raise TransitionDerivationError("COGNITIVE_TRANSITION_PARENT_MEMORY_MISMATCH")
-    evidence_changes = tuple(item.update_id for item in current_memory.update_log
-                             if item.component == "E" and item.update_type not in {"KEPT", "NOT_REASSESSED"})
-    belief_changes = tuple(item.update_id for item in current_memory.update_log
-                           if item.component == "B" and item.update_type != "KEPT")
-    uncertainty_changes = tuple(item.update_id for item in current_memory.update_log
-                                if item.component == "U" and item.update_type != "KEPT")
+    alignment = memory_alignment(previous_memory, current_memory, citation_versions)
+    updates = {(item.component, item.current_object_id): item.update_id for item in current_memory.update_log}
+    changes = {component: tuple(updates[(component, row.after_id)] for row in rows
+                                if row.status in {"MODIFIED", "ADDED"} and (component, row.after_id) in updates)
+               for component, rows in alignment.items()}
+    statuses = {row.status for rows in alignment.values() for row in rows}
+    match_status = ("AMBIGUOUS" if "AMBIGUOUS" in statuses else "PARTIAL" if "UNMATCHED" in statuses
+                    else "MATCHED")
     identity = canonical_sha256({
         "transition": transition.content_sha256,
         "before": previous_memory.content_sha256,
@@ -68,10 +73,10 @@ def derive_model_transition(
         transition_ref=object_ref(transition),
         previous_memory_ref=object_ref(previous_memory),
         current_memory_ref=object_ref(current_memory),
-        perceived_evidence_changes=evidence_changes,
-        belief_changes=belief_changes,
-        uncertainty_changes=uncertainty_changes,
-        match_status="MATCHED",
+        perceived_evidence_changes=changes["E"],
+        belief_changes=changes["B"],
+        uncertainty_changes=changes["U"],
+        match_status=match_status,
         data_origin=current_memory.data_origin,
     ))
 
@@ -84,6 +89,8 @@ def derive_decision_transition(
     rationale_change: str,
     producer: Producer,
     created_at: str,
+    previous_commitments: tuple[ConditionCommitment, ...] = (),
+    current_commitments: tuple[ConditionCommitment, ...] = (),
 ) -> DecisionTransition:
     verify_sealed(previous_plan)
     verify_sealed(current_plan)
@@ -92,24 +99,28 @@ def derive_decision_transition(
     if (previous_plan.patient_id != current_plan.patient_id
             or previous_plan.run_id != current_plan.run_id):
         raise TransitionDerivationError("DECISION_TRANSITION_NOT_SAME_PATIENT_RUN")
-    old_actions = {item.action_instance_id: item for item in previous_plan.actions}
-    new_actions = {item.action_instance_id: item for item in current_plan.actions}
-    action_changes = []
-    for action_id in sorted(set(old_actions) | set(new_actions)):
-        if old_actions.get(action_id) == new_actions.get(action_id):
-            continue
-        kind = "ADDED" if action_id not in old_actions else "REMOVED" if action_id not in new_actions else "MODIFIED"
-        action_changes.append("ACTION-" + kind + "-" + canonical_sha256({
-            "id": action_id,
-            "before": old_actions[action_id].model_dump(mode="json") if action_id in old_actions else None,
-            "after": new_actions[action_id].model_dump(mode="json") if action_id in new_actions else None,
-        })[:24])
+    action_changes = tuple("ACTION-" + row.status + "-" + canonical_sha256(
+        [row.before_id, row.after_id])[:24] for row in action_alignment(previous_plan.actions, current_plan.actions)
+        if row.status != "KEPT")
     old_conditions = set(previous_plan.commitment_ids)
     new_conditions = set(current_plan.commitment_ids)
-    condition_changes = tuple(
+    condition_changes = [
         "CONDITION-" + ("ADDED" if item in new_conditions - old_conditions else "REMOVED") + "-" + item
         for item in sorted(old_conditions ^ new_conditions)
-    )
+    ]
+    if previous_commitments or current_commitments:
+        old = {item.commitment_id: item for item in previous_commitments}
+        new = {item.commitment_id: item for item in current_commitments}
+        if set(old) != old_conditions or set(new) != new_conditions:
+            raise TransitionDerivationError("DECISION_TRANSITION_COMMITMENT_SET_MISMATCH")
+        for item in (*previous_commitments, *current_commitments):
+            verify_sealed(item)
+            if item.patient_id != current_plan.patient_id:
+                raise TransitionDerivationError("DECISION_TRANSITION_COMMITMENT_PATIENT_MISMATCH")
+        for item in sorted(old.keys() & new.keys()):
+            fields = commitment_diff(old[item], new[item])
+            if fields:
+                condition_changes.append("CONDITION-MODIFIED-" + item + ":" + ",".join(fields))
     identity = canonical_sha256({
         "transition": transition_ref.model_dump(mode="json"),
         "before": previous_plan.content_sha256,
@@ -129,7 +140,7 @@ def derive_decision_transition(
         previous_mode=previous_plan.mode,
         current_mode=current_plan.mode,
         action_change_ids=tuple(action_changes),
-        condition_change_ids=condition_changes,
+        condition_change_ids=tuple(condition_changes),
         rationale_change=rationale_change,
         data_origin=current_plan.data_origin,
     ))

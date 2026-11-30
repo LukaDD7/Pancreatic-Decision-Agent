@@ -37,6 +37,11 @@ from pancreatic_agent.sequential.model_gateway import (
     expected_cache_namespace,
 )
 from pancreatic_agent.sequential.replay import object_ref
+from pancreatic_agent.sequential.semantic_alignment import (
+    action_alignment,
+    commitment_diff,
+    memory_alignment,
+)
 
 CRITIC_POLICY = 'PDAC21_CRITIC_DEVELOPMENT_1'
 DEFECT_TYPES = (
@@ -157,8 +162,19 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
             if ref:
                 delta_by_version[ref.artifact_id] = item
     rows = []
+    aligned = memory_alignment(before.memory, after.memory, harness.citation_observations(transition.patient_id))
+    aligned['ACTION'] = action_alignment(before.plan.actions, after.plan.actions)
+    for group, matches in aligned.items():
+        for match in matches:
+            left = index[('BEFORE', group, match.before_id or match.after_id)]
+            right = index[('AFTER', group, match.after_id or match.before_id)]
+            rows.append({'domain': 'DELTA_A' if group == 'ACTION' else 'DELTA_M', 'group': group,
+                'before_content_id': left['content_id'], 'after_content_id': right['content_id'],
+                'change_type': match.status, 'basis': match.basis, 'delta_ref': None})
+    commitments_by_id = ({item.commitment_id: item for item in before.commitments},
+                         {item.commitment_id: item for item in after.commitments})
     for group, key in keys:
-        if group == 'TASK':
+        if group == 'TASK' or group in aligned:
             continue
         left, right = index[('BEFORE', group, key)], index[('AFTER', group, key)]
         old, new = left['content'], right['content']
@@ -166,13 +182,18 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
             'ADDED_TO_SNAPSHOT' if left['source_ref'] is None else
             'REMOVED_FROM_SNAPSHOT' if right['source_ref'] is None else 'MODIFIED')
         domain = 'DELTA_E_CANDIDATE' if group == 'SOURCE' else (
-            'DELTA_M' if group in {'E', 'B', 'U', 'LOCAL-E', 'LOCAL-U'} else 'DELTA_A')
+            'DELTA_M' if group in {'LOCAL-E', 'LOCAL-U'} else 'DELTA_A')
         item = delta_by_version.get(key) if group == 'SOURCE' else None
+        basis = 'EXACT_OUTPUT_SLOT_OR_SOURCE_VERSION'
+        if group == 'COMMITMENT' and all(key in values for values in commitments_by_id):
+            fields = commitment_diff(commitments_by_id[0][key], commitments_by_id[1][key])
+            change = 'MODIFIED' if fields else 'KEPT'
+            basis = 'LOCKED_COMMITMENT_FIELDS:' + ','.join(fields)
+        if item:
+            basis = item.verification_basis
         rows.append({'domain': domain, 'group': group, 'before_content_id': left['content_id'],
                      'after_content_id': right['content_id'], 'change_type': item.change_type if item else change,
-                     'basis': ('HARNESS_CANDIDATE_NOT_INDEPENDENTLY_REVIEWED' if item else
-                               'EXACT_OBJECT_ID_AND_CONTENT_DIFF_NOT_CLINICAL_EQUIVALENCE'),
-                     'delta_ref': object_ref(item).model_dump(mode='json') if item else None})
+                     'basis': basis, 'delta_ref': object_ref(item).model_dump(mode='json') if item else None})
     return CriticCase(transition.patient_id, transition.episode_id, object_ref(transition),
                       {'BEFORE': transition.from_checkpoint_ref, 'AFTER': transition.to_checkpoint_ref},
                       tuple(content), tuple(rows), transition.data_origin)

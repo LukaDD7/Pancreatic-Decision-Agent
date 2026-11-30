@@ -21,7 +21,7 @@ def test_six_downstream_interfaces_share_versioned_objects_and_candidate_delta()
     transitions = value.get_transitions(episode.episode_id)
     assert len(transitions) == 1
     delta = value.get_evidence_delta(transitions[0].transition_id)
-    assert [item.change_type for item in delta.deltas] == ["AVAILABILITY_CHANGED"]
+    assert [item.change_type for item in delta.pending] == ["AVAILABILITY_CHANGED"]
     assert transitions[0].analysis_eligibility == "REVIEW_REQUIRED"
 
 

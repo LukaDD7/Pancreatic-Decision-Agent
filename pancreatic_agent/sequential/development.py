@@ -116,7 +116,7 @@ def _sum_reported(reported: list[Any], field: str) -> int | None:
 
 class DevelopmentTransitionRunner:
     def __init__(self, harness: EpisodeHarness, settings: DevelopmentReplaySettings,
-                 repository: RunRepository, adapter: Any, *, clock=utc_now):
+                 repository: RunRepository, adapter: Any, *, clock=utc_now, purpose="D_evo"):
         self.harness = harness
         self.settings = settings
         self.repository = repository
@@ -126,7 +126,7 @@ class DevelopmentTransitionRunner:
         self._call_count = 0
         base: dict[str, Any] = {
             "patient_id": settings.patient_id,
-            "purpose": "D_evo",
+            "purpose": purpose,
             "condition": settings.condition,
             "repetition": settings.repetition,
             "run_id": settings.run_id,
@@ -300,9 +300,13 @@ class DevelopmentTransitionRunner:
         self._store(request, request.request_id)
         result = _invoke_sync(self.gateway, request, self.context)
         self._store(result, result.invocation_id, revision_id="model-result")
+        self._record_call(result)
         if result.status != "SUCCESS" or result.parsed_json is None:
             raise DevelopmentReplayError("MODEL_CALL_NOT_SUCCESSFUL:" + result.status)
         return result
+
+    def _record_call(self, call: ModelCallResult) -> None:
+        pass
 
     def _raw_output(self, call: ModelCallResult) -> ArtifactRef:
         if call.raw_content is None:
@@ -501,6 +505,9 @@ class DevelopmentTransitionRunner:
             "output_contract": "PDAC21_MEMORY_LOG_BINDING_REPAIR_V1",
         })
 
+    def _normalize_memory_candidate(self, candidate, bundle):
+        return self._align_deterministic_update_types(candidate, bundle.previous_memory)
+
     def _execute_memory(self, cp_id: str, bundle: Any, release: Any,
                         packet: dict[str, Any], delta: Any, *,
                         components: tuple[str, ...] | None = None):
@@ -511,8 +518,7 @@ class DevelopmentTransitionRunner:
         memory_requests = [memory_request]
         memory_calls = [memory_call]
         raw_candidate = memory_call.parsed_json or {}
-        candidate, update_type_repairs = self._align_deterministic_update_types(
-            raw_candidate, bundle.previous_memory)
+        candidate, update_type_repairs = self._normalize_memory_candidate(raw_candidate, bundle)
         memory_output_ref = self._raw_output(memory_call)
         if update_type_repairs:
             memory_output_ref = self._store(
@@ -552,7 +558,7 @@ class DevelopmentTransitionRunner:
                     raise
                 memory_requests.append(repair_request)
                 memory_calls.append(repair_call)
-                candidate, final_patches = self._align_deterministic_update_types(candidate, bundle.previous_memory)
+                candidate, final_patches = self._normalize_memory_candidate(candidate, bundle)
                 # Final labels are compared with the original model log, including after quote repair.
                 original_types = {item.get("update_id"): item.get("update_type")
                                   for item in raw_candidate.get("update_log", []) if isinstance(item, dict)}
@@ -676,7 +682,7 @@ class DevelopmentTransitionRunner:
                 or transition.episode_id != self.settings.episode_id):
             raise DevelopmentReplayError("DEVELOPMENT_TRANSITION_SETTINGS_MISMATCH")
         self.repository.ensure_run(
-            self.settings.run_id, self.settings.patient_id, "D_evo",
+            self.settings.run_id, self.settings.patient_id, self.context.purpose,
             max_model_requests=self.settings.max_model_requests)
         from_id = transition.from_checkpoint_ref.artifact_id
         to_id = transition.to_checkpoint_ref.artifact_id
@@ -692,12 +698,14 @@ class DevelopmentTransitionRunner:
         cognitive = derive_model_transition(
             transition, before.memory, after.memory,
             producer=self._producer(ActorType.PROGRAM, "development-transition-deriver"),
-            created_at=self.clock(), require_independent_review=False)
+            created_at=self.clock(), require_independent_review=False,
+            citation_versions=self.harness.citation_observations(self.settings.patient_id))
         decision_transition = derive_decision_transition(
             object_ref(transition), before.plan, after.plan,
             rationale_change="Development derivation from the two locked model plans; no clinical correctness claim.",
             producer=self._producer(ActorType.PROGRAM, "development-transition-deriver"),
-            created_at=self.clock())
+            created_at=self.clock(), previous_commitments=before.commitments,
+            current_commitments=after.commitments)
         self._store(cognitive, cognitive.object_id, cognitive.revision_id)
         self._store(decision_transition, decision_transition.object_id, decision_transition.revision_id)
         critic = self._critic_input(transition, before, after, delta_result)
