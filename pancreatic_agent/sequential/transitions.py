@@ -15,6 +15,7 @@ from pancreatic_agent.contracts.pdac_v21.memory_decision import (
     PatientMemorySnapshot,
 )
 
+from .cognitive_operations import model_objects
 from .contracts import canonical_sha256, seal, verify_sealed
 from .replay import object_ref
 from .semantic_alignment import action_alignment, commitment_diff, memory_alignment
@@ -33,6 +34,7 @@ def derive_model_transition(
     created_at: str,
     require_independent_review: bool = True,
     citation_versions: dict[str, str] | None = None,
+    operation_execution: dict | None = None,
 ) -> CognitiveTransition:
     for value in (transition, previous_memory, current_memory):
         verify_sealed(value)
@@ -49,14 +51,18 @@ def derive_model_transition(
         raise TransitionDerivationError("COGNITIVE_TRANSITION_NOT_SAME_PATIENT_RUN_SYSTEM")
     if current_memory.previous_memory_ref != object_ref(previous_memory):
         raise TransitionDerivationError("COGNITIVE_TRANSITION_PARENT_MEMORY_MISMATCH")
-    alignment = memory_alignment(previous_memory, current_memory, citation_versions)
-    updates = {(item.component, item.current_object_id): item.update_id for item in current_memory.update_log}
-    changes = {component: tuple(updates[(component, row.after_id)] for row in rows
-                                if row.status in {"MODIFIED", "ADDED"} and (component, row.after_id) in updates)
-               for component, rows in alignment.items()}
-    statuses = {row.status for rows in alignment.values() for row in rows}
-    match_status = ("AMBIGUOUS" if "AMBIGUOUS" in statuses else "PARTIAL" if "UNMATCHED" in statuses
-                    else "MATCHED")
+    if operation_execution is None:
+        alignment = memory_alignment(previous_memory, current_memory, citation_versions)
+        updates = {(item.component, item.current_object_id): item.update_id for item in current_memory.update_log}
+        changes = {component: tuple(updates[(component, row.after_id)] for row in rows
+                                    if row.status in {"MODIFIED", "ADDED"} and (component, row.after_id) in updates)
+                   for component, rows in alignment.items()}
+        statuses = {row.status for rows in alignment.values() for row in rows}
+        match_status = ("AMBIGUOUS" if "AMBIGUOUS" in statuses else "PARTIAL" if "UNMATCHED" in statuses
+                        else "MATCHED")
+    else:
+        changes, pending = operation_transition_changes(previous_memory, current_memory, operation_execution)
+        match_status = "PARTIAL" if pending else "MATCHED"
     identity = canonical_sha256({
         "transition": transition.content_sha256,
         "before": previous_memory.content_sha256,
@@ -79,6 +85,40 @@ def derive_model_transition(
         match_status=match_status,
         data_origin=current_memory.data_origin,
     ))
+
+
+def operation_transition_changes(before, after, execution):
+    if (execution['input_memory_ref'] != (object_ref(before).model_dump(mode='json') if before else None)
+            or execution['output_memory_ref'] != object_ref(after).model_dump(mode='json')):
+        raise TransitionDerivationError('OPERATION_TRANSITION_MEMORY_BINDING_MISMATCH')
+    prior, current = model_objects(before), model_objects(after)
+    changes = {'E': [], 'B': [], 'U': []}
+    rows = {row['update_id']: row for row in execution['changes'] if row['status'] == 'APPLIED'}
+    reviewed = set()
+    for update in after.update_log:
+        key = update.current_object_id
+        if key in reviewed or key not in current or current[key][0] != update.component:
+            raise TransitionDerivationError('OPERATION_TRANSITION_LOG_TARGET_INVALID')
+        reviewed.add(key)
+        if update.update_type == 'NOT_REASSESSED':
+            if current[key] != prior.get(key) or update.previous_object_id != key or update.update_id in rows:
+                raise TransitionDerivationError('OPERATION_TRANSITION_UNTOUCHED_OBJECT_CHANGED')
+            continue
+        row = rows.pop(update.update_id, None)
+        if row is None or row['after_ref']['artifact_id'] != key or row['component'] != update.component:
+            raise TransitionDerivationError('OPERATION_TRANSITION_UPDATE_WITHOUT_EXECUTION')
+        old_ref, new_ref = row['before_ref'], row['after_ref']
+        expected = 'ADDED' if old_ref is None else 'KEPT' if old_ref == new_ref else 'MODIFIED'
+        if (expected != update.update_type or (key in prior) != (old_ref is not None)
+                or (old_ref and (old_ref['artifact_id'] != key or update.previous_object_id != key))
+                or (expected == 'KEPT' and current[key] != prior[key])):
+            raise TransitionDerivationError('OPERATION_TRANSITION_EXECUTION_DIFFERS_FROM_LOG')
+        if expected != 'KEPT':
+            changes[update.component].append(update.update_id)
+    if rows or reviewed != current.keys() or prior.keys() - current.keys():
+        raise TransitionDerivationError('OPERATION_TRANSITION_INCOMPLETE_EXECUTION')
+    return ({key: tuple(ids) for key, ids in changes.items()},
+            any(row['status'] == 'REVIEW_REQUIRED' for row in execution['changes']))
 
 
 def derive_decision_transition(

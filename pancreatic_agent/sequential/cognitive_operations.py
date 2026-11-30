@@ -1,0 +1,580 @@
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pydantic import Field, ValidationError
+
+from pancreatic_agent.contracts.pdac_v21.common import (
+    ArtifactRef,
+    ContractModel,
+    NonEmptyStr,
+)
+from pancreatic_agent.contracts.pdac_v21.environment import PermittedCitation
+from pancreatic_agent.contracts.pdac_v21.memory_decision import (
+    BeliefDimension,
+    MemoryUpdate,
+)
+
+from .contracts import canonical_json, canonical_sha256, verify_sealed
+from .memory import _COMPONENTS, MemoryUpdateError
+from .replay import object_ref
+from .semantic_alignment import normalized_label
+
+OPERATION_POLICY = 'PDAC21-cognitive-operations-1'
+BELIEF_DICTIONARY = 'pdac-v21-clinical-dictionary-draft-1.0'
+STATE_ROLE = 'cognitive-object-revision-manifest'
+MASK = re.compile(r'\[(?:[^\[\]\n]*已遮蔽|REDACTED|MASKED)\]', re.IGNORECASE)
+TEMP = re.compile(r'^new_[a-zA-Z0-9_]{1,32}$')
+UAcquisition = Literal['AVAILABLE', 'PARTIALLY_AVAILABLE', 'MISSING', 'PLANNED', 'UNKNOWN']
+EChange = Literal['NEW_OBSERVATION', 'HISTORICAL_OBSERVATION', 'SOURCE_REVISION', 'REINTERPRETATION']
+
+
+class OperationError(MemoryUpdateError):
+    def __init__(self, code: str, index: int | None = None, detail: str | None = None):
+        self.code, self.index, self.detail = code, index, detail
+        super().__init__(code)
+
+
+class CognitiveOperation(ContractModel):
+    operation: Literal['ADD', 'REVISE', 'RETAIN', 'REASSESS', 'RESOLVE', 'REOPEN']
+    component: Literal['E', 'B', 'U']
+    target: NonEmptyStr
+    expected_revision: NonEmptyStr | None = None
+    changes: dict[str, Any] = Field(default_factory=dict)
+    basis_evidence_ids: tuple[NonEmptyStr, ...] = ()
+    reason: NonEmptyStr
+    evidence_change: EChange | None = None
+    possible_same_as: NonEmptyStr | None = None
+    refines: NonEmptyStr | None = None
+
+
+class CognitiveOperations(ContractModel):
+    operations: tuple[CognitiveOperation, ...]
+
+
+class SourceSpan(ContractModel):
+    citation_id: NonEmptyStr
+    source_id: NonEmptyStr
+    source_version: NonEmptyStr
+    permitted_text_sha256: NonEmptyStr
+    evidence_version_ref: ArtifactRef
+    start: int
+    end: int
+    exact_quote: NonEmptyStr
+
+
+class ObjectRevision(ContractModel):
+    object_id: NonEmptyStr
+    revision_id: NonEmptyStr
+    component: Literal['E', 'B', 'U']
+    parent_ref: ArtifactRef | None
+    value_sha256: NonEmptyStr
+    origin_checkpoint_ref: ArtifactRef
+    source: SourceSpan | None
+    basis: tuple[SourceSpan, ...]
+    evidence_revision_refs: tuple[ArtifactRef, ...]
+    undeclared_dependency: bool
+    acquisition: UAcquisition | None
+    refines: ArtifactRef | None
+
+    def ref(self) -> ArtifactRef:
+        return artifact_ref(self.object_id, self.revision_id, self.model_dump(mode='json'))
+
+
+def artifact_ref(identity, revision, body):
+    return ArtifactRef(artifact_id=identity, revision_id=revision, sha256=canonical_sha256(body),
+                       hash_domain='CANONICAL_JSON_SHA256', media_type='application/json')
+
+
+def read_revisions(memory, read):
+    if memory is None:
+        return {}
+    verify_sealed(memory)
+    refs = [item for item in memory.input_bindings if item.role == STATE_ROLE]
+    if len(refs) != 1:
+        raise OperationError('MEMORY_REVISION_MANIFEST_NOT_PINNED')
+    binding = refs[0]
+    ref = ArtifactRef(artifact_id=binding.artifact_id, revision_id=binding.revision_id, sha256=binding.sha256,
+                      hash_domain='CANONICAL_JSON_SHA256', media_type='application/json')
+    manifest = json.loads(read(ref))
+    if (manifest['checkpoint_ref'] != memory.checkpoint_ref.model_dump(mode='json')
+            or manifest['run_id'] != memory.run_id):
+        raise OperationError('MEMORY_REVISION_MANIFEST_SCOPE_MISMATCH')
+    revisions = {}
+    for wire_ref in manifest['objects']:
+        object_pointer = ArtifactRef.model_validate(wire_ref)
+        item = ObjectRevision.model_validate_json(read(object_pointer), strict=True)
+        if item.ref() != object_pointer or item.object_id in revisions:
+            raise OperationError('MEMORY_REVISION_IDENTITY_MISMATCH')
+        revisions[item.object_id] = item
+    objects = model_objects(memory)
+    if revisions.keys() != objects.keys():
+        raise OperationError('MEMORY_REVISION_MANIFEST_OBJECT_SET_MISMATCH')
+    for identity, (component, value) in objects.items():
+        item = revisions[identity]
+        if item.component != component or item.value_sha256 != canonical_sha256(value.model_dump(mode='json')):
+            raise OperationError('MEMORY_OBJECT_REVISION_MISMATCH')
+    return revisions
+
+
+def source_handle(source_id):
+    return 'S-' + canonical_sha256(source_id)[:12]
+
+
+def model_objects(memory):
+    return {getattr(value, id_field): (component, value) for component, (field, _, id_field) in _COMPONENTS.items()
+            for value in getattr(memory, field)} if memory else {}
+
+
+def source_segments(citations):
+    for citation in citations:
+        text = citation.exact_quote
+        start = 0
+        for mask in MASK.finditer(text):
+            if text[start:mask.start()].strip():
+                yield citation.model_copy(update={'start': citation.start + start, 'end': citation.start + mask.start(),
+                                                 'exact_quote': text[start:mask.start()]})
+            start = mask.end()
+        if text[start:].strip():
+            yield citation.model_copy(update={'start': citation.start + start, 'exact_quote': text[start:]})
+
+
+class SourcePermissions:
+    def __init__(self, release, snapshot, ledger):
+        if object_ref(snapshot) != release.snapshot_ref or ledger.patient_id != release.patient_id:
+            raise OperationError('SOURCE_PERMISSION_SCOPE_MISMATCH')
+        self.release = release
+        self.citations = {item.citation_id: item for item in release.permitted_citations}
+        self.by_source: dict[str, list[PermittedCitation]] = defaultdict(list)
+        for item in release.permitted_citations:
+            self.by_source[item.source_id].append(item)
+        self.policy = {item.evidence_version_ref: item for item in snapshot.entries}
+        self.versions = {object_ref(item): item for item in ledger.versions}
+
+    def span(self, source: PermittedCitation, quote: str, occurrence: int | None) -> SourceSpan:
+        original = self.citations.get(source.citation_id)
+        if (original is None or not original.start <= source.start <= source.end <= original.end
+                or source != original.model_copy(update={'start': source.start, 'end': source.end,
+                    'exact_quote': original.exact_quote[source.start - original.start:source.end - original.start]})):
+            raise OperationError('CITATION_OUTSIDE_CURRENT_H')
+        return self.extract_span(source, quote, occurrence)
+
+    @staticmethod
+    def extract_span(source, quote, occurrence):
+        if not isinstance(quote, str) or not quote.strip() or type(occurrence) not in (int, type(None)):
+            raise OperationError('INVALID_EXACT_QUOTE_SELECTOR')
+        matches = [x.start() for x in re.finditer('(?=' + re.escape(quote) + ')', source.exact_quote)]
+        if not matches:
+            raise OperationError('QUOTE_NOT_VERBATIM')
+        if occurrence is None and len(matches) != 1:
+            raise OperationError('QUOTE_OCCURRENCE_AMBIGUOUS', detail=f'{len(matches)} verbatim matches within the selected span.')
+        if occurrence is not None and not 1 <= occurrence <= len(matches):
+            raise OperationError('QUOTE_OCCURRENCE_OUT_OF_RANGE')
+        start = matches[(occurrence or 1) - 1]
+        end = start + len(quote)
+        if any(mask.start() < end and start < mask.end() for mask in MASK.finditer(source.exact_quote)):
+            raise OperationError('EXPERIMENT_MASK_IS_NOT_EVIDENCE')
+        return SourceSpan(citation_id=source.citation_id, source_id=source.source_id,
+                          source_version=source.source_version, permitted_text_sha256=source.permitted_text_sha256,
+                          evidence_version_ref=source.evidence_version_ref,
+                          start=source.start + start, end=source.start + end, exact_quote=quote)
+
+    def status(self, span: SourceSpan) -> str:
+        policy = self.policy.get(span.evidence_version_ref)
+        candidates = self.by_source.get(span.source_id, ())
+        if policy and policy.reason_code in {'FUTURE_INFORMATION', 'WITHHELD', 'EXPERIMENT_WITHHELD'}:
+            return 'EXPLICITLY_WITHHELD'
+        for citation in candidates:
+            if citation.evidence_version_ref != span.evidence_version_ref:
+                continue
+            if citation.permitted_text_sha256 == span.permitted_text_sha256:
+                if (citation.start <= span.start <= span.end <= citation.end
+                        and citation.exact_quote[span.start - citation.start:span.end - citation.start] == span.exact_quote):
+                    return 'CURRENTLY_PERMITTED'
+            elif citation.exact_quote.count(span.exact_quote) == 1:
+                start = citation.exact_quote.index(span.exact_quote)
+                end = start + len(span.exact_quote)
+                if all(end <= mask.start() or mask.end() <= start for mask in MASK.finditer(citation.exact_quote)):
+                    return 'CURRENTLY_PERMITTED'
+        if not candidates and policy and policy.reason_code in {'OUTSIDE_TASK_SCOPE', 'PERMITTED_HISTORICAL_SOURCE'}:
+            return 'PERMITTED_HISTORY'
+        return 'SPAN_OUTSIDE_CURRENT_PERMISSION' if candidates else 'HISTORICAL_PERMISSION_UNESTABLISHED'
+
+    def permits(self, span: SourceSpan) -> bool:
+        return self.status(span) in {'CURRENTLY_PERMITTED', 'PERMITTED_HISTORY'}
+
+    def same_anchored_span(self, prior: SourceSpan, proposed: SourceSpan) -> bool:
+        if ((prior.source_id, prior.evidence_version_ref, prior.exact_quote)
+                != (proposed.source_id, proposed.evidence_version_ref, proposed.exact_quote)):
+            return False
+        if prior.permitted_text_sha256 == proposed.permitted_text_sha256:
+            return (prior.start, prior.end) == (proposed.start, proposed.end)
+        # A CP-specific mask can move an unchanged literal within a projection.
+        # Require a unique location in the full current permitted source.
+        current = self.citations[proposed.citation_id]
+        return (self.permits(prior) and current.exact_quote.count(proposed.exact_quote) == 1
+                and current.start + current.exact_quote.index(proposed.exact_quote) == proposed.start)
+
+
+    def authorizes_revision(self, old: SourceSpan, new: SourceSpan) -> bool:
+        before = self.versions.get(old.evidence_version_ref)
+        after = self.versions.get(new.evidence_version_ref)
+        if (not before or not after or old.source_id != new.source_id or before.evidence_id != after.evidence_id
+                or old.evidence_version_ref == new.evidence_version_ref):
+            return False
+        left, right = before.source_anchor, after.source_anchor
+        same_scope = old.exact_quote == new.exact_quote or (
+            left.coordinate_unit == right.coordinate_unit == 'ORIGINAL_FIELD_PATH'
+            and left.field_path == right.field_path)
+        return same_scope and any(
+            item.relation_type == 'SUPERSEDES' and item.target_version_ref == old.evidence_version_ref
+            and item.status.value in {'VALID', 'SOURCE_SUPPORTED'} for item in after.relations)
+
+    def historical_version_status(self, old: SourceSpan) -> str | None:
+        visible = {item.evidence_version_ref for item in self.citations.values()}
+        for ref in visible:
+            version = self.versions.get(ref)
+            if version:
+                for relation in version.relations:
+                    if (relation.target_version_ref == old.evidence_version_ref
+                            and relation.status.value in {'VALID', 'SOURCE_SUPPORTED'}
+                            and relation.relation_type in {'SUPERSEDES', 'INVALIDATES'}):
+                        return 'SUPERSEDED' if relation.relation_type == 'SUPERSEDES' else 'INVALIDATED'
+        return None
+
+
+@dataclass(frozen=True)
+class WorkingMemory:
+    body: dict[str, list[dict[str, Any]]]
+    ids: frozenset[str]
+    redactions: dict[str, str]
+    refreshable_beliefs: dict[str, str]
+
+
+def working_memory(memory, revisions, scope, *, reassessments=None) -> WorkingMemory:
+    groups = {field: [] for field, _, _ in _COMPONENTS.values()}
+    visible, redactions, refreshable = set(), {}, {}
+    for identity, (component, value) in model_objects(memory).items():
+        revision = revisions.get(identity)
+        if revision is None or revision.value_sha256 != canonical_sha256(value.model_dump(mode='json')):
+            raise OperationError('MEMORY_OBJECT_REVISION_MISMATCH')
+        if revision.undeclared_dependency and revision.origin_checkpoint_ref != scope.release.checkpoint_ref:
+            redactions[identity] = 'UNDECLARED_HISTORICAL_DEPENDENCY'
+        for span in revision.basis:
+            if not scope.permits(span):
+                redactions[identity] = scope.status(span)
+                break
+        if set(getattr(value, 'support_evidence_ids', ()) + getattr(value, 'conflict_evidence_ids', ())) - visible:
+            redactions.setdefault(identity, 'REFERENCED_EVIDENCE_WITHHELD')
+        if identity in redactions:
+            if component == 'B':
+                refreshable[identity] = revision.revision_id
+            continue
+        body = value.model_dump(mode='json')
+        body['revision'] = revision.revision_id
+        if reassessments is not None:
+            body['last_checkpoint_status'] = reassessments.get(identity)
+        if revision.source:
+            body.pop('permitted_citation_id')
+            body['source'] = {
+                'identity': source_handle(revision.source.source_id), 'version': revision.source.source_version,
+                'citation_id': revision.source.citation_id, 'start': revision.source.start, 'end': revision.source.end,
+                'permission': scope.status(revision.source),
+                'historical_version_status': scope.historical_version_status(revision.source),
+            }
+        if component in {'B', 'U'}:
+            stale = [ref.artifact_id for ref in revision.evidence_revision_refs
+                     if ref.artifact_id in revisions and ref != revisions[ref.artifact_id].ref()]
+            if stale:
+                body['basis_evidence_has_new_revision'] = sorted(set(stale))
+        if component == 'U':
+            body['evidence_availability'] = revision.acquisition
+        groups[_COMPONENTS[component][0]].append(body)
+        visible.add(identity)
+    return WorkingMemory(groups, frozenset(visible), redactions, refreshable)
+
+
+@dataclass(frozen=True)
+class AppliedOperations:
+    components: dict[str, tuple[Any, ...]]
+    revisions: dict[str, ObjectRevision]
+    changes: tuple[dict[str, Any], ...]
+    update_log: tuple[MemoryUpdate, ...]
+
+
+def _payload(operation, old, *, aliases, scope):
+    component = operation.component
+    changes = dict(operation.changes)
+    value = old.model_dump(mode='json') if old else {}
+    source = None
+    acquisition = changes.pop('evidence_availability', None) if component == 'U' else None
+    if component == 'U' and acquisition not in (None, 'AVAILABLE', 'PARTIALLY_AVAILABLE', 'MISSING', 'PLANNED', 'UNKNOWN'):
+        raise OperationError('INVALID_EVIDENCE_AVAILABILITY')
+    if component == 'E' and (not old or {'citation_id', 'exact_quote', 'occurrence'} & changes.keys()):
+        alias = changes.pop('citation_id', None)
+        if not isinstance(alias, str) or alias not in aliases:
+            raise OperationError('CITATION_OUTSIDE_CURRENT_H')
+        source = scope.span(aliases[alias], changes.pop('exact_quote', None), changes.pop('occurrence', None))
+        changes.update(permitted_citation_id=source.citation_id, exact_quote=source.exact_quote)
+    id_field = _COMPONENTS[component][2]
+    if id_field in changes or (component == 'B' and 'dictionary_version' in changes):
+        raise OperationError('PROGRAM_OWNED_IDENTITY_OR_DICTIONARY')
+    identity_field = {'E': 'reported_clinical_object', 'B': 'dimension', 'U': 'question'}[component]
+    if old and identity_field in changes and changes.pop(identity_field) != value[identity_field]:
+        raise OperationError('IMMUTABLE_CLINICAL_OBJECT_FIELD')
+    if component == 'E' and 'permitted_citation_id' in changes and source is None:
+        raise OperationError('PROGRAM_OWNED_SOURCE_BINDING')
+    if component == 'U' and old:
+        if operation.operation in {'RESOLVE', 'REOPEN'}:
+            destination = 'RESOLVED' if operation.operation == 'RESOLVE' else 'UNRESOLVED'
+            if ('status' in changes and changes['status'] != destination) or (
+                    (old.status.value == 'RESOLVED') != (operation.operation == 'REOPEN')):
+                raise OperationError('INVALID_RESOLVE_OR_REOPEN_TRANSITION')
+            changes['status'] = destination
+        elif changes.get('status', old.status.value) != old.status.value and (
+                'RESOLVED' in (changes['status'], old.status.value)):
+            raise OperationError('USE_RESOLVE_OR_REOPEN')
+    return {**value, **changes}, source, acquisition
+
+
+def _parse(model, payload, code):
+    try:
+        return model.model_validate_json(canonical_json(payload), strict=True)
+    except ValidationError as exc:
+        fields = ','.join('.'.join(map(str, error['loc'])) + '=' + error['type']
+                          for error in exc.errors(include_input=False)[:8])
+        raise OperationError(code, detail=fields) from exc
+
+
+def apply_operations(previous, previous_revisions, candidate, *, scope, aliases, run_id) -> AppliedOperations:
+    """Validate the complete batch before the caller persists any accepted revisions."""
+    operations = _parse(CognitiveOperations, candidate, 'INVALID_OPERATION_CONTRACT').operations
+    old = model_objects(previous)
+    if previous is not None and (previous.run_id != run_id or previous.patient_id != scope.release.patient_id):
+        raise OperationError('OPERATION_MEMORY_RUN_OR_PATIENT_MISMATCH')
+    if old.keys() != previous_revisions.keys():
+        raise OperationError('MISSING_PREVIOUS_OBJECT_REVISION')
+    view = working_memory(previous, previous_revisions, scope)
+    if len({item.target for item in operations}) != len(operations):
+        raise OperationError('MULTIPLE_OPERATIONS_ON_ONE_TARGET')
+    values, revisions = dict(old), dict(previous_revisions)
+    created: dict[str, str] = {}
+    exact_references: dict[str, str] = {}
+    logs, rows = {}, {}
+
+    def evidence_ids(ids):
+        if not isinstance(ids, (tuple, list)) or any(not isinstance(item, str) for item in ids):
+            raise OperationError('INVALID_OPERATION_EVIDENCE_REFERENCE')
+        resolved = tuple(created.get(item, exact_references.get(item, item)) for item in ids)
+        if any((identity not in view.ids and identity not in created.values())
+               or identity not in revisions or revisions[identity].component != 'E'
+               or not all(scope.permits(span) for span in revisions[identity].basis) for identity in resolved):
+            raise OperationError('UNKNOWN_OR_WITHHELD_EVIDENCE_REFERENCE', detail='Use a visible E or an applied E ADD.')
+        return tuple(dict.fromkeys(resolved))
+
+    def record(index, op, before, after, status, basis=(), code=None):
+        row = {'index': index, 'operation': op.operation, 'component': op.component, 'target': op.target,
+               'status': status, 'before_ref': before.ref().model_dump(mode='json') if before else None,
+               'after_ref': after.ref().model_dump(mode='json') if after else None,
+               'basis_citation_ids': list(basis), 'issue': code, 'evidence_change': op.evidence_change,
+               'update_id': None}
+        if status == 'APPLIED':
+            update_id = 'OP-' + canonical_sha256([scope.release.checkpoint_ref.sha256, after.object_id, index])[:24]
+            kind = 'ADDED' if before is None else 'KEPT' if before == after else 'MODIFIED'
+            logs[after.object_id] = MemoryUpdate(update_id=update_id, component=op.component,
+                previous_object_id=before.object_id if before else None, current_object_id=after.object_id,
+                update_type=kind, basis_citation_ids=basis, reason=op.reason)
+            row['update_id'] = update_id
+        rows[index] = row
+
+    for index, op in sorted(enumerate(operations), key=lambda pair: pair[1].component != 'E'):
+        try:
+            component, target, operation = op.component, op.target, op.operation
+            _, model, id_field = _COMPONENTS[component]
+            add = operation == 'ADD'
+            if not op.reason.strip() or (component != 'U' and operation in {'RESOLVE', 'REOPEN'}):
+                raise OperationError('INVALID_OPERATION_REASON_OR_COMPONENT')
+            if component != 'E' and op.evidence_change is not None:
+                raise OperationError('EVIDENCE_CHANGE_REQUIRES_E')
+            if operation == 'RETAIN' and op.changes:
+                raise OperationError('RETAIN_CANNOT_EDIT_OBJECT')
+            if op.refines and (not add or component not in {'E', 'U'}):
+                raise OperationError('REFINEMENT_REQUIRES_NEW_E_OR_U')
+            if op.possible_same_as and not add:
+                raise OperationError('MATCH_PROPOSAL_REQUIRES_ADD')
+            for link in (op.refines, op.possible_same_as):
+                if link and (link not in view.ids or previous_revisions[link].component != component):
+                    raise OperationError('MATCH_OR_REFINEMENT_TARGET_NOT_VISIBLE')
+            if add:
+                if component == 'B' and previous is not None:
+                    raise OperationError('LATER_B_MUST_USE_EXISTING_DIMENSION_SLOT')
+                if not TEMP.fullmatch(target) or op.expected_revision is not None:
+                    raise OperationError('ADD_REQUIRES_TEMPORARY_REFERENCE')
+                identity = component + '-' + canonical_sha256([run_id, scope.release.checkpoint_ref.sha256, target])[:10]
+                if identity in revisions:
+                    raise OperationError('OBJECT_ID_COLLISION')
+                before, previous_value = None, None
+                if op.possible_same_as:
+                    record(index, op, previous_revisions[op.possible_same_as], None, 'REVIEW_REQUIRED',
+                           code='MODEL_PROPOSED_UNCERTAIN_IDENTITY_MATCH')
+                    continue
+            else:
+                before = previous_revisions.get(target)
+                if not before or before.component != component:
+                    raise OperationError('OPERATION_TARGET_UNKNOWN')
+                if before.revision_id != op.expected_revision:
+                    raise OperationError('STALE_OBJECT_REVISION')
+                identity, previous_value = target, old[target][1]
+                if target not in view.ids and (
+                        target not in view.refreshable_beliefs or operation not in {'REVISE', 'REASSESS'}
+                        or not {'state_value', 'status', 'support_evidence_ids', 'conflict_evidence_ids', 'reason'} <= op.changes.keys()):
+                    raise OperationError('OPERATION_TARGET_OUTSIDE_WORKING_MEMORY')
+            payload, source, acquisition = _payload(op, previous_value, aliases=aliases, scope=scope)
+            payload[id_field] = identity
+            if component == 'B':
+                payload['dictionary_version'] = BELIEF_DICTIONARY
+            basis_ids = evidence_ids(op.basis_evidence_ids)
+            for field in ('support_evidence_ids', 'conflict_evidence_ids'):
+                if field in payload and (add or field in op.changes or operation not in {'RETAIN', 'REASSESS'}):
+                    payload[field] = evidence_ids(payload[field])
+            value = _parse(model, payload, 'INVALID_' + component + '_CHANGES')
+            refs = tuple(dict.fromkeys((*basis_ids, *getattr(value, 'support_evidence_ids', ()),
+                                        *getattr(value, 'conflict_evidence_ids', ()))))
+            if any(key not in revisions or revisions[key].component != 'E' for key in refs):
+                raise OperationError('UNKNOWN_OR_WITHHELD_EVIDENCE_REFERENCE')
+            if component == 'E':
+                if add and (source is None or op.evidence_change not in {'NEW_OBSERVATION', 'HISTORICAL_OBSERVATION', 'SOURCE_REVISION'}):
+                    raise OperationError('ADD_E_REQUIRES_SOURCE_AND_OBSERVATION_KIND')
+                if add and op.evidence_change == 'SOURCE_REVISION' and not op.refines:
+                    raise OperationError('SOURCE_REVISION_REQUIRES_PRIOR_OBSERVATION')
+                if before and source and source != before.source and (
+                        op.evidence_change != 'SOURCE_REVISION' or not scope.authorizes_revision(before.source, source)):
+                    record(index, op, before, None, 'REVIEW_REQUIRED', code='SOURCE_REVISION_IDENTITY_UNCONFIRMED')
+                    continue
+                if before and source is None and op.evidence_change in {'NEW_OBSERVATION', 'HISTORICAL_OBSERVATION', 'SOURCE_REVISION'}:
+                    raise OperationError('NEW_OBSERVATION_OR_SOURCE_VERSION_REQUIRES_SOURCE')
+            source = source or (before.source if before else None)
+            match = None
+            if add and component == 'U':
+                match = next((key for key, (group, item) in values.items() if group == 'U'
+                              and normalized_label(item.question) == normalized_label(value.question)), None)
+            if add and component == 'E':
+                match = next((key for key, (group, item) in values.items() if group == 'E'
+                              and revisions[key].source.evidence_version_ref == source.evidence_version_ref
+                              and item.exact_quote == value.exact_quote
+                              and normalized_label(item.reported_clinical_object) == normalized_label(value.reported_clinical_object)), None)
+                if match and (match in view.ids or match in created.values()):
+                    existing = revisions[match]
+                    old_source = existing.source
+                    prior_value = values[match][1]
+                    if (scope.same_anchored_span(old_source, source)
+                            and prior_value.model_dump(exclude={'model_evidence_id', 'permitted_citation_id'})
+                            == value.model_dump(exclude={'model_evidence_id', 'permitted_citation_id'})):
+                        exact_references[target] = match
+                        record(index, op, existing, existing, 'EXACT_EXISTING_REFERENCE',
+                               code='SAME_SOURCE_VERSION_SPAN_AND_TYPED_CONTENT')
+                        continue
+            if match:
+                record(index, op, revisions[match], None, 'REVIEW_REQUIRED', code='EXACT_PRIOR_OBJECT_CANDIDATE')
+                continue
+            if operation in {'RETAIN', 'REASSESS'} and not op.changes:
+                if source is None and not refs:
+                    raise OperationError('REASSESSMENT_REQUIRES_DECLARED_BASIS')
+                record(index, op, before, before, 'APPLIED',
+                       tuple(dict.fromkeys(span.citation_id for span in _basis(revisions, refs, source)
+                                           if span.citation_id in scope.citations)))
+                continue
+            full_belief = component == 'B' and {'state_value', 'status', 'support_evidence_ids',
+                                                'conflict_evidence_ids', 'reason'} <= op.changes.keys()
+            carry_basis = before and not full_belief and not (component == 'E' and source != before.source)
+            if before and target not in view.ids and not refs:
+                raise OperationError('WITHHELD_BELIEF_REFRESH_REQUIRES_EVIDENCE')
+            basis = _basis(revisions, refs, source)
+            undeclared = (not basis or any(revisions[key].undeclared_dependency for key in refs)
+                          or bool(carry_basis and before.undeclared_dependency))
+            if carry_basis:
+                basis = tuple(dict.fromkeys((*before.basis, *basis)))
+            refines = previous_revisions[op.refines].ref() if op.refines else (before.refines if before else None)
+            acquisition = (acquisition or (before.acquisition if before else 'UNKNOWN')) if component == 'U' else None
+            used_revisions = tuple(dict.fromkeys((*((before.evidence_revision_refs) if carry_basis else ()),
+                                                  *(revisions[key].ref() for key in refs))))
+            version_fields = {
+                'object_id': identity, 'component': component, 'parent_ref': before.ref() if before else None,
+                'value_sha256': canonical_sha256(value.model_dump(mode='json')), 'origin_checkpoint_ref': scope.release.checkpoint_ref,
+                'source': source, 'basis': basis, 'evidence_revision_refs': used_revisions, 'undeclared_dependency': undeclared,
+                'acquisition': acquisition, 'refines': refines,
+            }
+            same = before and all(getattr(before, key) == item for key, item in version_fields.items()
+                                  if key not in {'origin_checkpoint_ref', 'parent_ref'})
+            if same and operation == 'REVISE':
+                raise OperationError('REVISE_REQUIRES_CHANGED_CONTENT_OR_BASIS')
+            version = before if same else ObjectRevision(revision_id='REV-' + canonical_sha256({
+                key: item.model_dump(mode='json') if isinstance(item, ArtifactRef) else
+                [entry.model_dump(mode='json') for entry in item] if isinstance(item, tuple) else
+                item.model_dump(mode='json') if isinstance(item, SourceSpan) else item
+                for key, item in version_fields.items()})[:16], **version_fields)
+            values[identity] = (component, value)
+            revisions[identity] = version
+            if add:
+                created[target] = identity
+            record(index, op, before, version, 'APPLIED', tuple(dict.fromkeys(
+                span.citation_id for span in basis if span.citation_id in scope.citations)))
+        except OperationError as exc:
+            raise OperationError(exc.code, index, exc.detail) from exc
+
+    beliefs = [value.dimension for component, value in values.values() if component == 'B']
+    if len(beliefs) != len(BeliefDimension) or set(beliefs) != set(BeliefDimension):
+        raise OperationError('ONE_BELIEF_PER_FROZEN_DIMENSION_REQUIRED')
+    for identity, (component, _) in old.items():
+        if identity not in logs:
+            logs[identity] = MemoryUpdate(
+                update_id='NOT-REASSESSED-' + canonical_sha256([scope.release.checkpoint_ref.sha256, identity])[:24],
+                component=component, previous_object_id=identity, current_object_id=identity,
+                update_type='NOT_REASSESSED', reason='No accepted operation reassessed this object.')
+    return AppliedOperations(
+        {component: tuple(value for group, value in values.values() if group == component) for component in _COMPONENTS},
+        revisions, tuple(rows[index] for index in range(len(operations))), tuple(logs.values()))
+
+
+def _basis(revisions, refs, source):
+    return tuple(dict.fromkeys((*(span for key in refs for span in revisions[key].basis),
+                                *((source,) if source else ()))))
+
+
+def ambiguous_quote_choices(candidate, aliases):
+    """Catalog duplicates for a bounded locator-only retry using permitted text."""
+    choices = []
+    for index, operation in enumerate(_parse(CognitiveOperations, candidate, 'INVALID_OPERATION_CONTRACT').operations):
+        if operation.component != 'E' or operation.changes.get('occurrence') is not None:
+            continue
+        alias, quote = operation.changes.get('citation_id'), operation.changes.get('exact_quote')
+        if not isinstance(alias, str) or alias not in aliases or not isinstance(quote, str) or not quote.strip():
+            continue
+        text = aliases[alias].exact_quote
+        starts = [match.start() for match in re.finditer('(?=' + re.escape(quote) + ')', text)]
+        if len(starts) > 1:
+            choices.append({'operation_index': index, 'citation_id': alias, 'exact_quote': quote,
+                'clinical_object': operation.changes.get('reported_clinical_object'),
+                'options': [{'occurrence': number, 'preceding': text[max(0, start - 80):start],
+                             'following': text[start + len(quote): start + len(quote) + 80]}
+                            for number, start in enumerate(starts, 1)]})
+    return choices
+
+
+def bind_quote_occurrences(candidate, response, choices):
+    expected = {row['operation_index']: len(row['options']) for row in choices}
+    if (not isinstance(response, dict) or set(response) != {'locators'} or not isinstance(response['locators'], list)
+            or len(response['locators']) != len(expected)):
+        raise OperationError('QUOTE_LOCATOR_RESPONSE_OUTSIDE_SCOPE')
+    corrected = json.loads(canonical_json(candidate))
+    for item in response['locators']:
+        if (not isinstance(item, dict) or set(item) != {'operation_index', 'occurrence'}
+                or type(item['operation_index']) is not int or type(item['occurrence']) is not int
+                or not 1 <= item['occurrence'] <= expected.pop(item['operation_index'], 0)):
+            raise OperationError('QUOTE_LOCATOR_RESPONSE_OUTSIDE_SCOPE')
+        corrected['operations'][item['operation_index']]['changes']['occurrence'] = item['occurrence']
+    return corrected

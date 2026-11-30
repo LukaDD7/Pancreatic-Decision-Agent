@@ -223,3 +223,57 @@ def run_repair_arm(runner, case, arm):
         result['repair_status'] = outcome.status
     result['resource_use'] = model_usage(runner._all_calls)
     return result
+
+
+def execute_operation_local_repair(runner, frame, previous_frame, edge, claim, verification, *,
+                                   allowed_field_paths, patch, permitted_verifier_refs):
+    """Apply a verified leaf patch as a new revision in a separate same-CP branch."""
+    from .cognitive_operations import OPERATION_POLICY, apply_operations, model_objects
+    from .repair import RepairError, _pointer_tokens
+
+    original = frame.memory
+    if original.memory_policy_version != OPERATION_POLICY or frame.operation_execution is None:
+        raise RepairError('LOCAL_OPERATION_REPAIR_REQUIRES_LOCKED_OPERATION_OUTPUT')
+    cp_id = frame.replay.checkpoint_ref.artifact_id
+    release, packet, bundle = runner._replay(cp_id, previous_frame, edge)
+    if (release != frame.release or packet != frame.packet or frame.plan.memory_ref != object_ref(original)
+            or frame.replay.exact_input_sha256 != bundle.replay.exact_input_sha256
+            or claim.episode_id != original.episode_id
+            or claim.subject_ref not in {frame.replay.checkpoint_ref, object_ref(edge) if edge else None}):
+        raise RepairError('LOCAL_OPERATION_REPAIR_FIXED_INPUT_MISMATCH')
+    producer = runner._producer(ActorType.PROGRAM, 'verified-operation-local-repair')
+    repair_time = runner.clock()
+    trial = apply_local_repair(original, release, claim, verification, allowed_field_paths=allowed_field_paths,
+        patch=patch, permitted_verifier_refs=permitted_verifier_refs, require_blinded_verifier=True,
+        producer=producer, created_at=repair_time, previous=bundle.previous_memory)
+    positions = {_pointer_tokens(path)[:2] for path, _ in patch}
+    if len(positions) != 1:
+        raise RepairError('LOCAL_OPERATION_REPAIR_REQUIRES_ONE_OBJECT')
+    field, index = next(iter(positions))
+    original_item = getattr(original, field)[int(index)]
+    trial_item = getattr(trial.repaired, field)[int(index)]
+    identity, (component, _) = next((key, value) for key, value in model_objects(original).items() if value[1] is original_item)
+    if claim.subject_object_id != identity:
+        raise RepairError('LOCAL_OPERATION_REPAIR_SUBJECT_MISMATCH')
+    revisions = runner._object_revisions(original)
+    changes = {leaf: trial_item.model_dump(mode='json')[leaf] for _, _, leaf in map(_pointer_tokens, (path for path, _ in patch))}
+    operation = 'REVISE'
+    if component == 'U' and original_item.status != trial_item.status:
+        if trial_item.status.value == 'RESOLVED':
+            operation = 'RESOLVE'
+        elif original_item.status.value == 'RESOLVED':
+            operation = 'REOPEN'
+    proposal = {'operations': [{'operation': operation, 'component': component, 'target': identity,
+        'expected_revision': revisions[identity].revision_id, 'changes': changes,
+        'reason': 'Local patch independently verified by ' + verification.object_id}]}
+    applied = apply_operations(original, revisions, proposal, scope=runner._scope(release),
+                               aliases=runner._citation_aliases(release), run_id=original.run_id)
+    if applied.components[component][int(index)] != trial_item or any(
+            applied.revisions[key] != ref for key, ref in revisions.items() if key != identity):
+        raise RepairError('LOCAL_OPERATION_REPAIR_EXECUTION_EXCEEDS_VERIFIED_PATCH')
+    raw = runner._store({'proposal': proposal, 'verification_ref': object_ref(verification).model_dump(mode='json'),
+                         'claim_ref': object_ref(claim).model_dump(mode='json')}, 'VERIFIED-OPERATION-PATCH-' + claim.claim_id)
+    repaired, execution = runner._persist_applied_memory(cp_id, bundle, applied, raw, proposal, repair_parent=original)
+    if unchanged_repair_hash(repaired, tuple(path for path, _ in patch)) != trial.unchanged_content_sha256:
+        raise RepairError('LOCAL_OPERATION_REPAIR_NON_TARGET_CHANGE')
+    return repaired, execution

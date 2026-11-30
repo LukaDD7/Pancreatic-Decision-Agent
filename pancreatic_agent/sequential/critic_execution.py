@@ -42,8 +42,10 @@ from pancreatic_agent.sequential.semantic_alignment import (
     commitment_diff,
     memory_alignment,
 )
+from pancreatic_agent.sequential.transitions import operation_transition_changes
 
 CRITIC_POLICY = 'PDAC21_CRITIC_DEVELOPMENT_1'
+OPERATION_CRITIC_TYPES = ('STRUCTURAL_OPERATION_FAILURE', 'EVIDENCE_OMISSION', 'COGNITIVE_UPDATE_UNSUPPORTED')
 DEFECT_TYPES = (
     'QUOTE_NOT_VERBATIM', 'UNKNOWN_CITATION_ID', 'UNSUPPORTED_ASSERTION',
     'QUESTION_PREMATURELY_CLOSED', 'STATE_EVIDENCE_MISMATCH',
@@ -64,6 +66,7 @@ class CriticCase:
     content: tuple[dict[str, Any], ...]
     alignment_rows: tuple[dict[str, Any], ...]
     data_origin: Any
+    uses_operations: bool = False
 
     def entries(self):
         return tuple(FeedbackContentEntry(
@@ -77,6 +80,7 @@ class CriticCase:
             for item in self.content
             if (not current_only or (item['side'] == 'AFTER' and item['source_ref'] is not None))
             and (not sources_only or item['group'] in {'TASK', 'SOURCE'})
+            and (not (current_only and self.uses_operations) or item['group'] in {'TASK', 'SOURCE', 'PLAN', 'ACTION'})
         ]
 
 
@@ -108,6 +112,9 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
         index[identity] = item
         content.append(item)
 
+    uses_operations = getattr(after, 'operation_execution', None) is not None
+    if uses_operations:
+        operation_transition_changes(before.memory, after.memory, after.operation_execution)
     for side, checkpoint in (('BEFORE', before), ('AFTER', after)):
         cp = checkpoint.release.checkpoint_ref.artifact_id
         task = harness.get_task(cp)['task']
@@ -121,6 +128,20 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
             add(side, 'SOURCE', citation.evidence_version_ref.artifact_id, body, ref,
                 content_type='SOURCE_SEGMENT')
         memory = checkpoint.memory
+        execution = getattr(checkpoint, 'operation_execution', None)
+        if execution is not None:
+            ref = ArtifactRef.model_validate(execution['execution_ref'])
+            body = {key: value for key, value in execution.items() if key != 'execution_ref'}
+            if canonical_sha256(body) != ref.sha256:
+                raise CriticExecutionError('CRITIC_OPERATION_EXECUTION_HASH_MISMATCH')
+            add(side, 'OPERATION_EXECUTION', 'BATCH', body, ref)
+        for assessment in getattr(checkpoint, 'condition_assessments', ()):
+            body = {key: value for key, value in assessment.items() if key != 'assessment_ref'}
+            ref = ArtifactRef.model_validate(assessment['assessment_ref'])
+            if canonical_sha256(body) != ref.sha256:
+                raise CriticExecutionError('CRITIC_CONDITION_ASSESSMENT_HASH_MISMATCH')
+            add(side, 'CONDITION_ASSESSMENT', body['assessment']['commitment_ref']['artifact_id'],
+                body, ref, content_type='CONDITION_RECORD')
         for group, field, id_field in (('E', 'evidence', 'model_evidence_id'),
                                       ('B', 'beliefs', 'belief_id'), ('U', 'uncertainties', 'uncertainty_id')):
             for number, item in enumerate(getattr(memory, field)):
@@ -149,15 +170,19 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
                                'predicate_combination', 'on_satisfied', 'on_not_satisfied', 'on_undetermined'}}
             add(side, 'COMMITMENT', commitment.commitment_id, body, object_ref(commitment),
                 content_type='CONDITION_RECORD')
+    delta = None if transition.relation_type == 'NAVIGATION_ONLY' else harness.get_evidence_delta(transition.transition_id)
+    if uses_operations and delta is not None:
+        for item in (*delta.deltas, *delta.processing, *delta.pending):
+            add('AFTER', 'ENVIRONMENT_DELTA', item.delta_id, item.model_dump(mode='json'), object_ref(item),
+                content_type='FACT_ATTRIBUTE')
     # Absence means absent from this permitted/model snapshot; never absent in the patient.
     keys = sorted({(group, key) for _, group, key in index})
     for group, key in keys:
         for side in ('BEFORE', 'AFTER'):
             if (side, group, key) not in index:
                 add(side, group, key, {'presence': 'ABSENT_FROM_THIS_SNAPSHOT'}, None)
-    delta = harness.get_evidence_delta(transition.transition_id)
     delta_by_version = {}
-    for item in (*delta.deltas, *delta.processing, *delta.pending):
+    for item in (*delta.deltas, *delta.processing, *delta.pending) if delta is not None else ():
         for ref in (item.before_version_ref, item.after_version_ref):
             if ref:
                 delta_by_version[ref.artifact_id] = item
@@ -174,7 +199,7 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
     commitments_by_id = ({item.commitment_id: item for item in before.commitments},
                          {item.commitment_id: item for item in after.commitments})
     for group, key in keys:
-        if group == 'TASK' or group in aligned:
+        if group in {'TASK', 'OPERATION_EXECUTION', 'CONDITION_ASSESSMENT', 'ENVIRONMENT_DELTA'} or group in aligned:
             continue
         left, right = index[('BEFORE', group, key)], index[('AFTER', group, key)]
         old, new = left['content'], right['content']
@@ -196,7 +221,7 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
                      'basis': basis, 'delta_ref': object_ref(item).model_dump(mode='json') if item else None})
     return CriticCase(transition.patient_id, transition.episode_id, object_ref(transition),
                       {'BEFORE': transition.from_checkpoint_ref, 'AFTER': transition.to_checkpoint_ref},
-                      tuple(content), tuple(rows), transition.data_origin)
+                      tuple(content), tuple(rows), transition.data_origin, uses_operations)
 
 
 def _pointer(body, path):
@@ -262,6 +287,9 @@ class DevelopmentCriticRunner:
             raise CriticExecutionError('CRITIC_MODEL_CALL_NOT_SUCCESSFUL:' + call.status)
         return request, call
 
+    def _defect_types(self):
+        return DEFECT_TYPES + (OPERATION_CRITIC_TYPES if self.case.uses_operations else ())
+
     def _claims(self, wire, visible, request):
         if set(wire) != {'claims', 'overall_assessment'} or not isinstance(wire['claims'], list):
             raise CriticExecutionError('CRITIC_RESPONSE_CONTRACT_INVALID')
@@ -277,14 +305,14 @@ class DevelopmentCriticRunner:
                 raise CriticExecutionError('CRITIC_CLAIM_FIELDS_OR_ID_INVALID')
             seen.add(body['claim_id'])
             target = known.get(body['target_content_id'])
-            if target is None or target['source_ref'] is None or target['group'] in {'SOURCE', 'TASK'}:
+            if target is None or target['source_ref'] is None or target['group'] in {'SOURCE', 'TASK', 'ENVIRONMENT_DELTA'}:
                 raise CriticExecutionError('CRITIC_TARGET_NOT_A_VISIBLE_MODEL_OUTPUT')
             _pointer(target['content'], body['field_path'])
             evidence = body['evidence_content_ids']
             if not isinstance(evidence, list) or not evidence or any(
                     item not in known or known[item]['source_ref'] is None for item in evidence):
                 raise CriticExecutionError('CRITIC_CLAIM_EVIDENCE_NOT_IN_VISIBLE_CONTENT')
-            if not isinstance(body['defect_type'], str) or body['defect_type'] not in DEFECT_TYPES:
+            if not isinstance(body['defect_type'], str) or body['defect_type'] not in self._defect_types():
                 raise CriticExecutionError('CRITIC_DEFECT_TYPE_NOT_IN_DRAFT_DICTIONARY')
             if not isinstance(body['feedback_kind'], str) or body['feedback_kind'] not in {kind.value for kind in FeedbackKind}:
                 raise CriticExecutionError('CRITIC_FEEDBACK_KIND_INVALID')
@@ -324,7 +352,7 @@ class DevelopmentCriticRunner:
                             'field_path': body['field_path']})
         repair_input = {'validation_error': str(error), 'locked_claim_metadata': catalog}
         contract = {'required_fields': ['metadata'], 'item_fields': {
-            'claim_id': 'exact locked claim_id', 'defect_type': {'type': 'string', 'enum': list(DEFECT_TYPES)},
+            'claim_id': 'exact locked claim_id', 'defect_type': {'type': 'string', 'enum': list(self._defect_types())},
             'feedback_kind': {'type': 'string', 'enum': [kind.value for kind in FeedbackKind]},
             'field_path': 'valid JSON pointer inside the fixed target, e.g. /exact_quote; empty string for whole target'},
             'rules': ['Return one metadata item per locked claim_id, in the same order. Each item has exactly the four item_fields.',
@@ -402,10 +430,10 @@ class DevelopmentCriticRunner:
                             'claim_id': {'type': 'string', 'minLength': 1},
                             'target_content_id': {'type': 'string', 'enum': [
                                 row['content_id'] for row in visible['content']
-                                if row['source_ref'] is not None and row['group'] not in {'SOURCE', 'TASK'}]},
+                                if row['source_ref'] is not None and row['group'] not in {'SOURCE', 'TASK', 'ENVIRONMENT_DELTA'}]},
                             'field_path': {'type': 'string', 'pattern': r'^(|/.*)$', 'description':
                                 'JSON pointer inside target content; empty string addresses whole content. PLAN content is an object with its named field.'},
-                            'defect_type': {'type': 'string', 'enum': list(DEFECT_TYPES)},
+                            'defect_type': {'type': 'string', 'enum': list(self._defect_types())},
                             'feedback_kind': {'type': 'string', 'enum': [kind.value for kind in FeedbackKind]},
                             'claim': {'type': 'string', 'minLength': 1},
                             'evidence_content_ids': {'type': 'array', 'minItems': 1,
@@ -423,6 +451,12 @@ class DevelopmentCriticRunner:
                       'Cite only supplied content IDs; never cite an absent snapshot sentinel as source evidence.',
                       'Snapshot absence is not clinical absence. Actual available_at is unverified; do not assert exact availability from report dates.',
                       'Source-bound change rows are engineering candidates; exact IDs and content diffs do not establish clinical equivalence.']}
+        if self.case.uses_operations:
+            contract['rules'].append(
+                'Treat rejected operations recorded by the executor as structural defects, separate from clinical '
+                'interpretation, evidence omissions and unsupported updates. Use operation version references '
+                'for actual state changes. When a locator repair succeeded, its effective_proposal contains the resolved '
+                'source coordinates. Independently proposed semantic alignments are evaluation context only.')
         request, final = self._call(visible, contract, 'PDAC21_CRITIC_FEEDBACK_V1')
         metadata_repaired = False
         try:

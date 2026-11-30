@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from pancreatic_agent.contracts.pdac_v21.common import (
     ArtifactRef,
+    InputBinding,
     Producer,
     ValidationIssue,
     ValidationReceipt,
@@ -102,6 +104,9 @@ def build_decision(
     raw_output_ref: ArtifactRef,
     producer: Producer,
     created_at: str,
+    visible_memory_ids: frozenset[str] | None = None,
+    visible_commitment_ids: frozenset[str] | None = None,
+    bind_commitment: Callable[[ConditionCommitment], tuple[InputBinding, ...]] | None = None,
 ) -> DecisionResult:
     previous = replay.previous_decision
     allowed_candidate_fields = {
@@ -118,6 +123,9 @@ def build_decision(
     memory_ref = object_ref(memory)
     evidence_ids = {item.model_evidence_id for item in memory.evidence}
     uncertainty_ids = {item.uncertainty_id for item in memory.uncertainties}
+    if visible_memory_ids is not None:
+        evidence_ids.intersection_update(visible_memory_ids)
+        uncertainty_ids.intersection_update(visible_memory_ids)
     if not isinstance(candidate.get("actions"), list):
         raise DecisionValidationError("DECISION_ACTIONS_MUST_BE_ARRAY")
     actions = tuple(validate_object(ActionInstance, value, external=True) for value in candidate["actions"])
@@ -144,6 +152,8 @@ def build_decision(
             raise DecisionValidationError("CONDITION_CANDIDATE_CONTAINS_RESERVED_OR_UNKNOWN_FIELD")
         commitment_id = body["commitment_id"]
         old = old_by_id.get(commitment_id)
+        if old is not None and visible_commitment_ids is not None and commitment_id not in visible_commitment_ids:
+            raise DecisionValidationError("COMMITMENT_REVISION_TARGET_NOT_VISIBLE")
         plan_hash_placeholder = "0" * 64
         body = dict(body)
         if isinstance(body.get("supersedes_commitment_ref"), ArtifactRef):
@@ -177,9 +187,12 @@ def build_decision(
         elif parsed.supersedes_commitment_ref is not None:
             superseded = next((item for item in replay.commitments
                                if object_ref(item) == parsed.supersedes_commitment_ref), None)
-            if superseded is None or not parsed.revision_reason:
+            if (superseded is None or not parsed.revision_reason
+                    or (visible_commitment_ids is not None and superseded.commitment_id not in visible_commitment_ids)):
                 raise DecisionValidationError("UNKNOWN_OR_UNJUSTIFIED_CONDITION_SUPERSESSION")
             active.pop(superseded.commitment_id, None)
+        if bind_commitment is not None:
+            parsed = parsed.model_copy(update={"input_bindings": bind_commitment(parsed)})
         active[commitment_id] = parsed
     commitment_ids = tuple(dict.fromkeys((*old_by_id, *active)))
     commitment_ids = tuple(item for item in commitment_ids if item in active)
@@ -230,11 +243,16 @@ def build_decision(
         raise DecisionValidationError("PLAN_EVIDENCE_REFERENCE_UNKNOWN")
     for commitment in final_commitments:
         verify_sealed(commitment)
+        if bind_commitment is not None and object_ref(commitment) in inherited_commitment_refs:
+            continue  # The operation path resolves inherited commitments against their pinned origin.
         if not set(commitment.depends_on_evidence_ids).issubset(evidence_ids):
             raise DecisionValidationError("COMMITMENT_EVIDENCE_REFERENCE_UNKNOWN")
         if not set(commitment.depends_on_uncertainty_ids).issubset(uncertainty_ids):
             raise DecisionValidationError("COMMITMENT_UNCERTAINTY_REFERENCE_UNKNOWN")
     if set(plan.commitment_ids) != {value.commitment_id for value in final_commitments}:
         raise DecisionValidationError("PLAN_COMMITMENT_SET_MISMATCH")
-    receipt = plan_completeness_receipt(plan, final_commitments)
+    usable_commitments = tuple(item for item in final_commitments if visible_commitment_ids is None
+                               or item.commitment_id in visible_commitment_ids
+                               or object_ref(item) not in inherited_commitment_refs)
+    receipt = plan_completeness_receipt(plan, usable_commitments)
     return DecisionResult(plan, final_commitments, receipt)

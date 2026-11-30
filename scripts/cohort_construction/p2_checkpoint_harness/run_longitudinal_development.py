@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 
+from pancreatic_agent.sequential.cognitive_episode import CognitiveEpisodeRunner
+from pancreatic_agent.sequential.cognitive_operations import OPERATION_POLICY
 from pancreatic_agent.sequential.contracts import canonical_json
 from pancreatic_agent.sequential.development import DevelopmentReplaySettings
 from pancreatic_agent.sequential.episode_harness import EpisodeHarness
@@ -71,7 +74,16 @@ def main(argv=None):
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--resume', type=Path, help='Patient directory of an interrupted episode replay')
+    parser.add_argument('--memory-method', choices=('operations', 'snapshot', 'legacy-snapshot'))
+    parser.add_argument('--decision-access', choices=('mediated', 'augmented'), default='mediated')
+    parser.add_argument('--checkpoint-limit', type=int, help='Replay this many checkpoints from the original first CP')
+    parser.add_argument('--decision-counterfactual', type=int, help='Repeat Decision at this 1-based CP with the other source-access condition')
     args = parser.parse_args(argv)
+    method = args.memory_method or ('legacy-snapshot' if args.resume else 'operations')
+    if args.resume and method == 'snapshot':
+        parser.error('--resume supports operations and historical legacy-snapshot checkpoints')
+    if args.decision_counterfactual is not None and method == 'legacy-snapshot':
+        parser.error('--decision-counterfactual requires operations or snapshot')
     report = _load(args.migration)
     if args.mode == 'audit':
         from .availability_audit import audit_frozen_availability
@@ -107,18 +119,42 @@ def main(argv=None):
                 continue
             repo = RunRepository(root / 'runs.sqlite3', ArtifactRepository(root / 'artifacts'))
             resume = {}
-            if args.resume:
+            if args.resume and method == 'operations':
+                from .resume_cognitive_episode import restore_prefix
+
+                resume = restore_prefix(harness, args.resume, run_id, schedule, repo.artifacts,
+                                        decision_access=args.decision_access.upper())
+            elif args.resume:
                 from .run_ebu_repair import load_frame
                 for cp_id, _, _ in schedule:
                     name = 'EPISODE-STEP-' + run_id + '-' + cp_id
                     if not (args.resume / 'artifacts' / name).exists():
                         break
                     resume[cp_id] = load_frame(harness, args.resume, run_id, cp_id)
+            access = args.decision_access.upper()
             settings = live_settings(provider, run_id, case_id, episode_id, args, provenance)
-            runner = EpisodeRunner(harness, settings, repo, new_adapter(provider),
-                progress=lambda value: print(canonical_json({'case': case_id, **value}), flush=True))
-            result = runner.execute_episode(resume=resume, resume_from=str(args.resume) if args.resume else None)
+
+            def progress(value, label=case_id):
+                print(canonical_json({'case': label, **value}), flush=True)
+
+            if method == 'legacy-snapshot':
+                runner = EpisodeRunner(harness, settings, repo, new_adapter(provider), progress=progress)
+            else:
+                settings = replace(settings, condition=method.upper() + '-' + access,
+                    memory_policy_version=OPERATION_POLICY if method == 'operations' else settings.memory_policy_version)
+                runner = CognitiveEpisodeRunner(harness, settings, repo, new_adapter(provider),
+                    memory_method=method.upper(), decision_access=access, progress=progress)
+            if args.decision_counterfactual is not None and not 1 <= args.decision_counterfactual <= (
+                    args.checkpoint_limit or len(schedule)):
+                raise ValueError('COUNTERFACTUAL_INDEX_OUTSIDE_REPLAY_PREFIX')
+            result = runner.execute_episode(resume=resume, resume_from=str(args.resume) if args.resume else None,
+                                            checkpoint_limit=args.checkpoint_limit)
             _write_private(root / 'episode_receipt.json', result.receipt)
+            if args.decision_counterfactual is not None:
+                cp, parent, edge = result.schedule[args.decision_counterfactual - 1]
+                compared = runner.decision_counterfactual(result.checkpoints.get(parent), result.checkpoints[cp], edge)
+                _write_private(root / 'decision_comparison.json', compared)
+
             print(canonical_json({'case': case_id, 'event': 'EPISODE_COMPLETED',
                                   'resource_use': result.receipt['resource_use']}), flush=True)
         except Exception as exc:  # Boundary retains provider/contract errors privately, including incomplete replay.

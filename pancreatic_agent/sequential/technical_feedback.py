@@ -17,6 +17,7 @@ from .contracts import canonical_sha256, seal, verify_sealed
 from .feedback import feedback_dedup_key
 from .replay import object_ref
 from .semantic_alignment import normalized_label
+from .transitions import TransitionDerivationError, operation_transition_changes
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,15 @@ class Finding:
     basis: str
     longitudinal: bool = False
     dependent_paths: tuple[str, ...] = ()
+
+    @property
+    def defect_class(self):
+        return 'STRUCTURAL' if self.code in STRUCTURAL_CODES else 'COGNITIVE_REVIEW'
+
+
+STRUCTURAL_CODES = frozenset({'QUOTE_NOT_VERBATIM', 'CITATION_OUTSIDE_PACKET', 'VERIFIED_FUTURE_CITATION',
+                              'UNKNOWN_EVIDENCE_REFERENCE', 'INCONSISTENT_UPDATE_BINDING',
+                              'COMMITMENT_DEPENDENCY_MISMATCH', 'OPERATION_RECEIPT_INCONSISTENT'})
 
 
 SCOPE = {
@@ -40,6 +50,7 @@ SCOPE = {
     'LATEST_OBSERVATION_MISMATCH': 'For the same verified observation series, check the latest visible timestamp and value.',
     'OBJECTIVE_TREND_MISMATCH': 'Check objective directions using the same observation identity and unit, ordered by verified time.',
     'ARRIVED_EVIDENCE_STILL_PENDING': 'Recheck an explicit acquisition request when its matching source has arrived in the current packet.',
+    'OPERATION_RECEIPT_INCONSISTENT': 'Verify the actual operation, immutable object version and update-log links.',
     'COMMITMENT_DEPENDENCY_MISMATCH': 'If a structured existence predicate names an evidence object, check the declared evidence dependency.',
 }
 
@@ -49,7 +60,7 @@ def _finding(code, subject, path, *, longitudinal=False, dependent_paths=()):
 
 
 def _technical_rows(memory, release, previous=None, *, observations=None, ledger=None, task=None,
-                    commitments=(), previous_release=None, citation_catalog=None):
+                    commitments=(), previous_release=None, citation_catalog=None, operation_execution=None):
     permitted = {item.citation_id: item for item in release.permitted_citations}
     evidence_ids = {item.model_evidence_id for item in memory.evidence}
     observation_ids = observations or {}
@@ -111,7 +122,13 @@ def _technical_rows(memory, release, previous=None, *, observations=None, ledger
                 yield _finding('COMMITMENT_DEPENDENCY_MISMATCH', commitment.commitment_id,
                                f'/commitments/{index}/depends_on_evidence_ids')
                 break
-    if previous:
+    if operation_execution is not None:
+        try:
+            operation_transition_changes(previous, memory, operation_execution)
+        except TransitionDerivationError:
+            yield _finding('OPERATION_RECEIPT_INCONSISTENT', memory.object_id, '/update_log',
+                           longitudinal=previous is not None)
+    elif previous:
         for index, item in enumerate(memory.update_log):
             if item.update_id.startswith('REPAIR-LOG-'):
                 continue

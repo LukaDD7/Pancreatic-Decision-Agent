@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import json
+from collections import Counter
+
+from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef
+
+from .cognitive_commitments import inspect_commitment, project_commitment
+from .cognitive_operations import (
+    SourcePermissions,
+    ambiguous_quote_choices,
+    apply_operations,
+    bind_quote_occurrences,
+    model_objects,
+    read_revisions,
+    source_handle,
+    source_segments,
+    working_memory,
+)
+from .contracts import canonical_sha256, verify_sealed
+from .replay import object_ref
+from .transitions import operation_transition_changes
+
+
+class CognitiveAuditError(ValueError):
+    pass
+
+
+def _require(condition, code):
+    if not condition:
+        raise CognitiveAuditError(code)
+
+
+def verify_operation_checkpoint(harness, before, after, artifacts, decision_access):
+    """Rebuild the operation transaction and check what actually went over the wire."""
+    for value in (after.release, after.replay, after.memory, after.plan, *after.commitments):
+        verify_sealed(value)
+    previous = before.memory if before else None
+    cp = after.memory.checkpoint_ref.artifact_id
+    release, packet = harness.development_release(cp)
+    _require(after.release == release and after.packet == packet and after.plan.memory_ref == object_ref(after.memory),
+             'AUDIT_FIXED_RELEASE_OR_MEMORY_CHANGED')
+    scope = SourcePermissions(release, harness.get_snapshot(cp)['snapshot'], harness.evidence_ledger(after.memory.patient_id))
+    old_revisions, revisions = (read_revisions(memory, artifacts.read) for memory in (previous, after.memory))
+    projected = working_memory(after.memory, revisions, scope,
+        reassessments={item.current_object_id: item.update_type for item in after.memory.update_log})
+    prior = working_memory(previous, old_revisions, scope,
+        reassessments={item.current_object_id: item.update_type for item in previous.update_log} if previous else {})
+    previous_body = prior.body if previous else None
+    if prior.refreshable_beliefs:
+        objects = model_objects(previous)
+        previous_body['beliefs'].extend({'belief_id': key, 'revision': old_revisions[key].revision_id,
+            'dimension': objects[key][1].dimension.value, 'visibility': 'WITHHELD'} for key in prior.refreshable_beliefs)
+    aliases = {f'SRC-{index:04d}': item for index, item in enumerate(source_segments(release.permitted_citations), 1)}
+    sources = [{'citation_id': key, 'source_identity': source_handle(item.source_id), 'source_version': item.source_version,
+                'start': item.start, 'end': item.end, 'exact_quote': item.exact_quote} for key, item in aliases.items()]
+    expected_history = []
+    for item in before.commitments if before else ():
+        deps = inspect_commitment(item, after.memory, revisions, projected.ids, artifacts.read)
+        row = project_commitment(item, deps)
+        if row:
+            expected_history.append(row)
+    execution = after.operation_execution
+    execution_ref = ArtifactRef.model_validate(execution['execution_ref'])
+    _require(json.loads(artifacts.read(execution_ref)) == {key: val for key, val in execution.items() if key != 'execution_ref'},
+             'AUDIT_OPERATION_EXECUTION_ARTIFACT_MISMATCH')
+    proposal_ref = ArtifactRef.model_validate(execution['proposal_ref'])
+    _require(json.loads(artifacts.read(proposal_ref)) == execution['proposal'] and after.memory.raw_output_ref == proposal_ref,
+             'AUDIT_RAW_OPERATIONS_BINDING_MISMATCH')
+    locator = execution.get('locator_repair')
+    effective = locator['effective_proposal'] if locator else execution['proposal']
+    rebuild = apply_operations(previous, old_revisions, effective, scope=scope, aliases=aliases,
+                               run_id=after.memory.run_id)
+    _require(rebuild.revisions == revisions and rebuild.update_log == after.memory.update_log
+             and list(rebuild.changes) == execution['changes']
+             and (after.memory.evidence, after.memory.beliefs, after.memory.uncertainties) == tuple(rebuild.components.values()),
+             'AUDIT_EXECUTION_DIFFERS_FROM_SEALED_MEMORY')
+    operation_transition_changes(previous, after.memory, execution)
+    task_keys = {'management_goal', 'assessment_purpose', 'time_boundary', 'time_boundary_raw',
+                 'time_boundary_status', 'time_boundary_precision', 'task_scope', 'task_next_key_step'}
+    task = {key: packet['task'][key] for key in task_keys}
+    memory_requests, decision_requests, locator_calls = [], [], {}
+    _require(len(after.calls) == len(after.requests), 'AUDIT_PROVIDER_REQUEST_RECEIPTS_MISSING')
+    for request, call in zip(after.requests, after.calls, strict=True):
+        _require(call.request_id == request.request_id and call.request_sha256 == canonical_sha256(request.model_dump(mode='json'))
+                 and not request.tools and not call.cache_hit and call.provider_invocation_occurred,
+                 'AUDIT_ACTUAL_WIRE_OR_PROVIDER_BINDING_MISMATCH')
+        visible = json.loads(request.messages[1].content)
+        if request.output_contract == 'PDAC21_OPERATION_LOCATOR_REPAIR_V1':
+            choices = ambiguous_quote_choices(memory_requests[-1].parsed_json, aliases)
+            _require(choices and visible == {'ambiguous_quotes': choices}, 'AUDIT_LOCATOR_SCOPE_CHANGED')
+            locator_calls[request.request_id] = call
+            continue
+        _require(visible.get('task') == task, 'AUDIT_UNEXPECTED_TASK_INPUT')
+        if request.output_contract == 'PDAC21_COGNITIVE_OPERATIONS_V1':
+            _require(visible == {'task': task, 'permitted_citations': sources, 'previous_memory': previous_body},
+                     'AUDIT_MEMORY_REQUEST_HAS_UNAUTHORIZED_CONTENT')
+            memory_requests.append(call)
+        elif request.output_contract == 'PDAC21_DECISION_CANDIDATE_V1':
+            expected = {'task': task, 'action_space': packet['action_space'], 'current_memory': projected.body,
+                        'condition_commitments': expected_history,
+                        'occupied_commitment_ids': [item.commitment_id for item in before.commitments] if before else []}
+            if decision_access == 'AUGMENTED':
+                expected['permitted_citations'] = sources
+            _require(visible == expected, 'AUDIT_DECISION_REQUEST_HAS_UNAUTHORIZED_CONTENT')
+            decision_requests.append(call)
+        else:
+            raise CognitiveAuditError('AUDIT_UNEXPECTED_MODEL_STAGE')
+    _require(memory_requests and decision_requests and memory_requests[-1].parsed_json == execution['proposal']
+             and memory_requests[-1].raw_content_sha256 == proposal_ref.sha256
+             and decision_requests[-1].raw_content_sha256 == after.plan.raw_output_ref.sha256,
+             'AUDIT_LOCKED_OUTPUT_DOES_NOT_MATCH_PROVIDER_RESPONSE')
+    if locator:
+        locator_call = locator_calls[locator['request_id']]
+        locator_ref = ArtifactRef.model_validate(locator['raw_locator_ref'])
+        _require(locator_call.raw_content_sha256 == locator_ref.sha256
+                 and json.loads(artifacts.read(locator_ref)) == locator_call.parsed_json
+                 and bind_quote_occurrences(execution['proposal'], locator_call.parsed_json,
+                     ambiguous_quote_choices(execution['proposal'], aliases)) == effective,
+                 'AUDIT_LOCATOR_CHANGED_CLINICAL_OPERATION')
+    for failure in execution['operation_attempts']:
+        ref = ArtifactRef.model_validate(failure['ref'])
+        _require(json.loads(artifacts.read(ref)) == {key: val for key, val in failure.items() if key != 'ref'}
+                 and any(call.request_id == failure['request_id'] for call in (*memory_requests, *locator_calls.values())),
+                 'AUDIT_OPERATION_REJECTION_MISSING')
+    _require(len(after.condition_assessments) == len(after.commitments), 'AUDIT_COMMITMENT_ASSESSMENT_INCOMPLETE')
+    commitments = {object_ref(item).sha256: item for item in after.commitments}
+    for row in after.condition_assessments:
+        assessment = row['assessment']
+        item = commitments[assessment['commitment_ref']['sha256']]
+        _require(row['dependencies'] == inspect_commitment(item, after.memory, revisions, projected.ids, artifacts.read)
+                 and assessment['status'] == 'UNDETERMINED', 'AUDIT_COMMITMENT_ASSESSMENT_CHANGED')
+    return {'checkpoint_id': cp, 'status': 'PASS', 'memory_requests': len(memory_requests),
+            'decision_requests': len(decision_requests), 'locator_repair_requests': len(locator_calls), 'permission_withholding': dict(Counter(prior.redactions.values())),
+            'operation_counts': dict(Counter(row['operation'] for row in execution['changes'] if row['status'] == 'APPLIED')),
+            'pending_count': sum(row['status'] == 'REVIEW_REQUIRED' for row in execution['changes']),
+            'exact_reference_count': sum(row['status'] == 'EXACT_EXISTING_REFERENCE' for row in execution['changes']),
+            'not_reassessed_count': len(execution['not_reassessed']), 'commitment_count': len(after.commitments)}

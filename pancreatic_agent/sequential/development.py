@@ -80,6 +80,8 @@ class DevelopmentCheckpointResult:
     calls: tuple[ModelCallResult, ...]
     update_type_repairs: tuple[dict[str, Any], ...] = ()
     decision_context_memory: PatientMemorySnapshot | None = None
+    operation_execution: dict[str, Any] | None = None
+    condition_assessments: tuple[dict[str, Any], ...] = ()
 
     @property
     def plan(self) -> DecisionPlan:

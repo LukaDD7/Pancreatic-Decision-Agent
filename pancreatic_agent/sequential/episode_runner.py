@@ -363,6 +363,10 @@ class EpisodeRunner(DevelopmentTransitionRunner):
                     call.invocation_id + '-commitment-binding')
         return filtered, self._store(filtered, call.invocation_id + '-decision-candidate')
 
+    def _build_episode_decision(self, bundle, memory, candidate, raw_ref):
+        return build_decision(bundle, memory, candidate, raw_output_ref=raw_ref,
+            producer=self._producer(ActorType.MODEL, 'episode-decision'), created_at=self.clock())
+
     def run_decision(self, cp_id, bundle, packet, memory, *, request=None):
         request = request or self._request('DECISION', cp_id, bundle, packet, memory, None)
         requests, calls = [], []
@@ -373,19 +377,18 @@ class EpisodeRunner(DevelopmentTransitionRunner):
                 call = self._call(request)
                 calls.append(call)
                 candidate, raw_ref = self._decode_decision(call, bundle)
-                decision = build_decision(bundle, memory, candidate, raw_output_ref=raw_ref,
-                    producer=self._producer(ActorType.MODEL, 'episode-decision'), created_at=self.clock())
+                decision = self._build_episode_decision(bundle, memory, candidate, raw_ref)
                 if decision.completeness_receipt.status != 'PASS':
                     raise DevelopmentReplayError('DECISION_INCOMPLETE:' + ','.join(
                         issue.code for issue in decision.completeness_receipt.issues))
                 return decision, tuple(requests), tuple(calls)
             except (DecisionValidationError, ContractValidationError, DevelopmentReplayError) as exc:
-                if attempt == 2:
-                    raise
                 message = str(exc).split(':', 1)[0]
                 self._store({'request_id': request.request_id, 'failure': str(exc),
                              'invocation_id': call.invocation_id if call else None},
                             request.request_id + '-validation-failure')
+                if attempt == 2:
+                    raise
                 prompt = request.messages[0].content + '\nYour prior response failed this structural requirement: ' + message
                 if message == 'CONDITION_REVISION_MUST_EXPLICITLY_SUPERSEDE_LOCKED_HASH':
                     prompt += ('\nOmit unchanged inherited commitments. For a genuine revision use the exact supplied '
@@ -405,9 +408,19 @@ class EpisodeRunner(DevelopmentTransitionRunner):
         self._persist_checkpoint_inputs(result)
         return result
 
-    def execute_episode(self, *, resume=None, resume_from=None) -> EpisodeRun:
+    def _run_metadata(self):
+        return {}
+
+    def _resume_model_matches(self, checkpoint):
+        return checkpoint.memory.producer.model == self.settings.model
+
+    def execute_episode(self, *, resume=None, resume_from=None, checkpoint_limit=None) -> EpisodeRun:
         settings = self.settings
         schedule = episode_schedule(self.harness, settings.patient_id, settings.episode_id)
+        if checkpoint_limit is not None:
+            if not 1 <= checkpoint_limit <= len(schedule):
+                raise DevelopmentReplayError('INVALID_EPISODE_PREFIX_LENGTH')
+            schedule = schedule[:checkpoint_limit]
         self.repository.ensure_run(settings.run_id, settings.patient_id, self.context.purpose,
                                    max_model_requests=settings.max_model_requests)
         results = {}
@@ -434,7 +447,7 @@ class EpisodeRunner(DevelopmentTransitionRunner):
                     if (result.release != release or result.packet != packet
                             or result.replay.exact_input_sha256 != bundle.replay.exact_input_sha256
                             or result.memory.system_version != settings.system_version
-                            or result.memory.producer.model != settings.model
+                            or not self._resume_model_matches(result)
                             or result.memory.memory_policy_version != settings.memory_policy_version):
                         raise DevelopmentReplayError('EPISODE_RESUME_FIXED_BINDING_MISMATCH')
                     self._persist_checkpoint_inputs(result)
@@ -454,12 +467,16 @@ class EpisodeRunner(DevelopmentTransitionRunner):
                    'decision_completeness': result.decision.completeness_receipt.status,
                    'edge_ref': _dump_ref(object_ref(edge)) if edge else None,
                    'edge_relation': edge.relation_type if edge else None}
+            if result.operation_execution is not None:
+                row['operation_execution_ref'] = result.operation_execution['execution_ref']
+            if result.condition_assessments:
+                row['condition_assessment_refs'] = [item['assessment_ref'] for item in result.condition_assessments]
             if edge and prior:
                 self._store(edge, edge.object_id, edge.revision_id)
                 producer = self._producer(ActorType.PROGRAM, 'episode-state-comparison')
                 cognitive = derive_model_transition(edge, prior.memory, result.memory, producer=producer,
                     created_at=self.clock(), require_independent_review=False,
-                    citation_versions=self._citation_observations)
+                    citation_versions=self._citation_observations, operation_execution=result.operation_execution)
                 decision = derive_decision_transition(object_ref(edge), prior.plan, result.plan,
                     rationale_change='Observed change in model output across two checkpoint requests.',
                     producer=producer, created_at=self.clock(), previous_commitments=prior.commitments,
@@ -479,7 +496,8 @@ class EpisodeRunner(DevelopmentTransitionRunner):
         receipt = {'status': 'COMPLETED', 'patient_id': settings.patient_id, 'episode_id': settings.episode_id,
                    'run_id': settings.run_id, 'checkpoints': rows, 'evidence_time_status': 'DEVELOPMENT_PACKET',
                    'strategy_sha256': canonical_sha256(self.memory_strategy), 'formal_research_status': 'NOT_REVIEWED',
-                   'resource_use': model_usage(self._all_calls), 'resumed_checkpoint_count': len(resumed),
-                   'resume_from': resume_from}
+                   'resource_use': model_usage((*[call for frame in resumed.values() for call in frame.calls], *self._all_calls)),
+                   'new_resource_use': model_usage(self._all_calls), 'resumed_checkpoint_count': len(resumed),
+                   'resume_from': resume_from, **self._run_metadata()}
         self._store(receipt, 'EPISODE-RECEIPT-' + settings.run_id)
         return EpisodeRun(results, schedule, receipt)
