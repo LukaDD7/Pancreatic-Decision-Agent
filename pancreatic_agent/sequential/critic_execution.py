@@ -27,6 +27,9 @@ from pancreatic_agent.sequential.contracts import (
     verify_sealed,
 )
 from pancreatic_agent.sequential.development import _invoke_sync
+from pancreatic_agent.sequential.belief_state import BELIEF_STATE_POLICY
+from pancreatic_agent.sequential.cognitive_commitments import inspect_commitment, project_commitment
+from pancreatic_agent.sequential.cognitive_operations import SourcePermissions, read_revisions, working_memory
 from pancreatic_agent.sequential.feedback import (
     feedback_dedup_key,
     validate_feedback_claim,
@@ -46,6 +49,19 @@ from pancreatic_agent.sequential.transitions import operation_transition_changes
 
 CRITIC_POLICY = 'PDAC21_CRITIC_DEVELOPMENT_1'
 OPERATION_CRITIC_TYPES = ('STRUCTURAL_OPERATION_FAILURE', 'EVIDENCE_OMISSION', 'COGNITIVE_UPDATE_UNSUPPORTED')
+COGNITIVE_DEFECTS = {
+    'EVIDENCE_OMISSION': 'A permitted source with decision relevance is missing from selected evidence.',
+    'EVIDENCE_MISUNDERSTANDING': 'Incorrect interpretation of evidence content, time, subject or scope.',
+    'UNSUPPORTED_BELIEF': 'The judgment is more specific or certain than its disclosed evidence supports.',
+    'MISSED_REASSESSMENT': 'A material change warrants reconsidering an existing judgment or issue.',
+    'UNJUSTIFIED_REVISION': 'The agent changed a prior judgment without adequate basis.',
+    'UNCERTAINTY_FAILURE': 'A material question was omitted, closed prematurely, or should have been reopened.',
+    'ERROR_PROPAGATION': 'An incorrect cognition persists across checkpoints or drives other cognition.',
+    'COMMITMENT_MISALIGNMENT': 'Management intent, conditions or consequences conflict with current cognition or action.',
+    'DECISION_MISUSE': 'Decision failed to use a material judgment that Memory made available.',
+    'SOURCE_ALREADY_PERMITTED': 'An applied E ADD labeled NEW_OBSERVATION uses the same anchored source span already permitted at the previous checkpoint. Use this exact code only for this technical predicate, with both source atoms.',
+    'STRUCTURAL_OPERATION_FAILURE': 'A rejected operation recorded by the executor. Keep these separate from clinical cognition.',
+}
 DEFECT_TYPES = (
     'QUOTE_NOT_VERBATIM', 'UNKNOWN_CITATION_ID', 'UNSUPPORTED_ASSERTION',
     'QUESTION_PREMATURELY_CLOSED', 'STATE_EVIDENCE_MISMATCH',
@@ -67,6 +83,7 @@ class CriticCase:
     alignment_rows: tuple[dict[str, Any], ...]
     data_origin: Any
     uses_operations: bool = False
+    cognitive_v0: bool = False
 
     def entries(self):
         return tuple(FeedbackContentEntry(
@@ -80,11 +97,13 @@ class CriticCase:
             for item in self.content
             if (not current_only or (item['side'] == 'AFTER' and item['source_ref'] is not None))
             and (not sources_only or item['group'] in {'TASK', 'SOURCE'})
-            and (not (current_only and self.uses_operations) or item['group'] in {'TASK', 'SOURCE', 'PLAN', 'ACTION'})
+            and (not (current_only and self.cognitive_v0) or item['group'] not in {'OPERATION_EXECUTION', 'ENVIRONMENT_DELTA'})
+            and (not (current_only and self.uses_operations and not self.cognitive_v0)
+                 or item['group'] in {'TASK', 'SOURCE', 'PLAN', 'ACTION'})
         ]
 
 
-def prepare_critic_case(harness, transition, before, after) -> CriticCase:
+def prepare_critic_case(harness, transition, before, after, *, artifacts=None) -> CriticCase:
     """Project permitted atoms once; F2 may add relations, never extra source content."""
     for checkpoint, expected in ((before, transition.from_checkpoint_ref),
                                  (after, transition.to_checkpoint_ref)):
@@ -113,6 +132,9 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
         content.append(item)
 
     uses_operations = getattr(after, 'operation_execution', None) is not None
+    cognitive_v0 = after.memory.memory_policy_version == BELIEF_STATE_POLICY
+    if cognitive_v0 and (not uses_operations or artifacts is None):
+        raise CriticExecutionError('COGNITIVE_CRITIC_REQUIRES_LOCKED_REVISIONS')
     if uses_operations:
         operation_transition_changes(before.memory, after.memory, after.operation_execution)
     for side, checkpoint in (('BEFORE', before), ('AFTER', after)):
@@ -128,24 +150,52 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
             add(side, 'SOURCE', citation.evidence_version_ref.artifact_id, body, ref,
                 content_type='SOURCE_SEGMENT')
         memory = checkpoint.memory
+        visible = None
+        if cognitive_v0:
+            scope = SourcePermissions(checkpoint.release, harness.get_snapshot(cp)['snapshot'],
+                                      harness.evidence_ledger(memory.patient_id))
+            revisions = read_revisions(memory, artifacts.read)
+            visible = working_memory(memory, revisions, scope, typed=True)
         execution = getattr(checkpoint, 'operation_execution', None)
         if execution is not None:
             ref = ArtifactRef.model_validate(execution['execution_ref'])
             body = {key: value for key, value in execution.items() if key != 'execution_ref'}
             if canonical_sha256(body) != ref.sha256:
                 raise CriticExecutionError('CRITIC_OPERATION_EXECUTION_HASH_MISMATCH')
-            add(side, 'OPERATION_EXECUTION', 'BATCH', body, ref)
+            recorded = body if not cognitive_v0 else {
+                'changes': body['changes'], 'not_reassessed': body['not_reassessed'],
+                'operation_attempts': [{key: row[key] for key in ('code', 'contract_fields', 'operation_index')}
+                                       for row in body['operation_attempts']],
+            }
+            add(side, 'OPERATION_EXECUTION', 'BATCH', recorded, ref)
         for assessment in getattr(checkpoint, 'condition_assessments', ()):
             body = {key: value for key, value in assessment.items() if key != 'assessment_ref'}
             ref = ArtifactRef.model_validate(assessment['assessment_ref'])
             if canonical_sha256(body) != ref.sha256:
                 raise CriticExecutionError('CRITIC_CONDITION_ASSESSMENT_HASH_MISMATCH')
-            add(side, 'CONDITION_ASSESSMENT', body['assessment']['commitment_ref']['artifact_id'],
+            if cognitive_v0:
+                if any(not dep['visible'] for dep in body['dependencies']):
+                    continue
+                body = {'independent_condition': body['assessment']['status'],
+                        'evidence_and_question_status': [{key: dep[key] for key in (
+                            'object_id', 'component', 'evidence_acquisition', 'question_resolution')}
+                            for dep in body['dependencies']], 'agent_commitment_review': body.get('agent_commitment_review')}
+            add(side, 'CONDITION_ASSESSMENT', assessment['assessment']['commitment_ref']['artifact_id'],
                 body, ref, content_type='CONDITION_RECORD')
         for group, field, id_field in (('E', 'evidence', 'model_evidence_id'),
                                       ('B', 'beliefs', 'belief_id'), ('U', 'uncertainties', 'uncertainty_id')):
             for number, item in enumerate(getattr(memory, field)):
-                add(side, group, getattr(item, id_field), item.model_dump(mode='json'),
+                identity = getattr(item, id_field)
+                if visible is not None and identity not in visible.ids:
+                    continue
+                body = item.model_dump(mode='json')
+                if cognitive_v0 and group == 'E':
+                    body['source_version_ref'] = revisions[identity].source.evidence_version_ref.model_dump(mode='json')
+                if cognitive_v0 and group in {'B', 'U'}:
+                    body['belief_dependency_ids'] = [ref.artifact_id for ref in revisions[identity].belief_dependency_refs]
+                    if group == 'U':
+                        body['evidence_availability'] = revisions[identity].acquisition
+                add(side, group, identity, body,
                     object_ref(memory), '/' + field + '/' + str(number))
         context = getattr(checkpoint, 'decision_context_memory', None)
         if context is not None:
@@ -157,9 +207,12 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
                         add(side, group, getattr(item, id_field), item.model_dump(mode='json'),
                             object_ref(context), '/' + field + '/' + str(number))
         plan = checkpoint.plan
-        for field in ('mode', 'plan_state', 'proposed_next_step', 'unresolved_issue_refs',
-                      'supporting_evidence_refs', 'alternative_pathway', 'reassessment_plan'):
-            add(side, 'PLAN', field, {field: plan.model_dump(mode='json')[field]}, object_ref(plan), '/' + field)
+        plan_fields = ('mode', 'plan_state', 'proposed_next_step', 'unresolved_issue_refs',
+                       'supporting_evidence_refs', 'alternative_pathway', 'reassessment_plan')
+        if cognitive_v0:
+            plan_fields += ('supporting_belief_refs', 'commitment_reviews')
+        for field in plan_fields:
+            add(side, 'PLAN', field, {field: plan.model_dump(mode='json').get(field, [])}, object_ref(plan), '/' + field)
         for number, action in enumerate(plan.actions):
             add(side, 'ACTION', action.action_instance_id, action.model_dump(mode='json'),
                 object_ref(plan), '/actions/' + str(number))
@@ -168,11 +221,19 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
                     if key in {'commitment_id', 'depends_on_evidence_ids', 'depends_on_uncertainty_ids',
                                'constrained_next_step', 'original_expression', 'predicates',
                                'predicate_combination', 'on_satisfied', 'on_not_satisfied', 'on_undetermined'}}
+            if cognitive_v0:
+                deps = inspect_commitment(commitment, memory, revisions, visible.ids, artifacts.read)
+                body = project_commitment(commitment, deps)
+                if body is None:
+                    continue
             add(side, 'COMMITMENT', commitment.commitment_id, body, object_ref(commitment),
                 content_type='CONDITION_RECORD')
     delta = None if transition.relation_type == 'NAVIGATION_ONLY' else harness.get_evidence_delta(transition.transition_id)
     if uses_operations and delta is not None:
+        visible_versions = {citation.evidence_version_ref for frame in (before, after) for citation in frame.release.permitted_citations}
         for item in (*delta.deltas, *delta.processing, *delta.pending):
+            if cognitive_v0 and any(ref is not None and ref not in visible_versions for ref in (item.before_version_ref, item.after_version_ref)):
+                continue
             add('AFTER', 'ENVIRONMENT_DELTA', item.delta_id, item.model_dump(mode='json'), object_ref(item),
                 content_type='FACT_ATTRIBUTE')
     # Absence means absent from this permitted/model snapshot; never absent in the patient.
@@ -191,6 +252,9 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
     aligned['ACTION'] = action_alignment(before.plan.actions, after.plan.actions)
     for group, matches in aligned.items():
         for match in matches:
+            if (('BEFORE', group, match.before_id or match.after_id) not in index
+                    or ('AFTER', group, match.after_id or match.before_id) not in index):
+                continue
             left = index[('BEFORE', group, match.before_id or match.after_id)]
             right = index[('AFTER', group, match.after_id or match.before_id)]
             rows.append({'domain': 'DELTA_A' if group == 'ACTION' else 'DELTA_M', 'group': group,
@@ -210,7 +274,7 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
             'DELTA_M' if group in {'LOCAL-E', 'LOCAL-U'} else 'DELTA_A')
         item = delta_by_version.get(key) if group == 'SOURCE' else None
         basis = 'EXACT_OUTPUT_SLOT_OR_SOURCE_VERSION'
-        if group == 'COMMITMENT' and all(key in values for values in commitments_by_id):
+        if not cognitive_v0 and group == 'COMMITMENT' and all(key in values for values in commitments_by_id):
             fields = commitment_diff(commitments_by_id[0][key], commitments_by_id[1][key])
             change = 'MODIFIED' if fields else 'KEPT'
             basis = 'LOCKED_COMMITMENT_FIELDS:' + ','.join(fields)
@@ -221,7 +285,7 @@ def prepare_critic_case(harness, transition, before, after) -> CriticCase:
                      'basis': basis, 'delta_ref': object_ref(item).model_dump(mode='json') if item else None})
     return CriticCase(transition.patient_id, transition.episode_id, object_ref(transition),
                       {'BEFORE': transition.from_checkpoint_ref, 'AFTER': transition.to_checkpoint_ref},
-                      tuple(content), tuple(rows), transition.data_origin, uses_operations)
+                      tuple(content), tuple(rows), transition.data_origin, uses_operations, cognitive_v0)
 
 
 def _pointer(body, path):
@@ -240,7 +304,7 @@ def _pointer(body, path):
 
 class DevelopmentCriticRunner:
     def __init__(self, case: CriticCase, repository, adapter, *, run_id, condition, model,
-                 created_at, code_commit, max_output_tokens=4000, timeout_seconds=300, progress=None):
+                 created_at, code_commit, max_output_tokens=4000, timeout_seconds=300, progress=None, focus=None):
         if condition not in {'F0', 'F1', 'F2'}:
             raise CriticExecutionError('UNKNOWN_CRITIC_CONDITION')
         self.case, self.repository = case, repository
@@ -248,6 +312,7 @@ class DevelopmentCriticRunner:
         self.created_at, self.code_commit = created_at, code_commit
         self.max_output_tokens, self.timeout_seconds = max_output_tokens, timeout_seconds
         self.progress = progress
+        self.focus = focus
         provisional = InvocationContext(patient_id=case.patient_id, purpose='D_evo', condition=condition,
                                         repetition=0, run_id=run_id, budget_id='BUDGET-' + run_id,
                                         cache_namespace='pending')
@@ -288,6 +353,8 @@ class DevelopmentCriticRunner:
         return request, call
 
     def _defect_types(self):
+        if self.case.cognitive_v0:
+            return (*COGNITIVE_DEFECTS, 'QUOTE_NOT_VERBATIM', 'UNKNOWN_CITATION_ID', 'OTHER_REVIEW_REQUIRED')
         return DEFECT_TYPES + (OPERATION_CRITIC_TYPES if self.case.uses_operations else ())
 
     def _claims(self, wire, visible, request):
@@ -377,6 +444,8 @@ class DevelopmentCriticRunner:
         return repaired, request
 
     def execute(self):
+        if self.case.cognitive_v0:
+            return self._execute_cognitive()
         self.repository.ensure_run(self.run_id, self.case.patient_id, 'D_evo', max_model_requests=3)
         preliminary_input = {'stage': 'CURRENT_CP_PRELIMINARY', 'content': self.case.visible(
             current_only=True, sources_only=True), 'development_only': True}
@@ -415,6 +484,33 @@ class DevelopmentCriticRunner:
                    'development_only': True, 'actual_available_at_verification': 'REVIEW_REQUIRED'}
         if self.condition == 'F2':
             visible['alignment_rows'] = list(self.case.alignment_rows)
+        claims, metadata_repaired = self._critique(visible)
+        receipt = {'condition': self.condition, 'run_id': self.run_id, 'status': 'COMPLETED',
+                   'cache_namespace': self.context.cache_namespace,
+                   'preliminary_judgment_ref': preliminary_ref.model_dump(mode='json'),
+                   'manifest_ref': object_ref(manifest).model_dump(mode='json') if manifest else None,
+                   'common_content_sha256': canonical_sha256([item.model_dump(mode='json') for item in self.case.entries()])
+                       if manifest else None,
+                   'visible_content_sha256': canonical_sha256(visible['content']),
+                   'alignment_row_count': len(self.case.alignment_rows) if self.condition == 'F2' else 0,
+                   'metadata_repair_call_count': int(metadata_repaired),
+                   'claim_count': len(claims), 'claims_by_kind': {kind.value: sum(
+                       claim.feedback_kind == kind for claim in claims) for kind in FeedbackKind},
+                   'claim_refs': [object_ref(claim).model_dump(mode='json') for claim in claims],
+                   'claim_verification_status': 'PENDING_INDEPENDENT_VERIFICATION',
+                   'clinical_reference_created': False, 'clinical_scores_computed': False,
+                   'feedback_applied_to_memory_or_decision': False,
+                   'provider_invocation_count': sum(call.provider_invocation_occurred for call in self.calls),
+                   'cache_hit_count': sum(call.cache_hit for call in self.calls),
+                   'usage': {field: sum(getattr(call.usage, field) for call in self.calls)
+                             if all(getattr(call.usage, field) is not None for call in self.calls) else None
+                             for field in ('prompt_tokens', 'completion_tokens', 'total_tokens')},
+                   'request_sha256': [call.request_sha256 for call in self.calls],
+                   'provider_request_ids': [call.provider_request_id for call in self.calls]}
+        self._store(receipt, 'CRITIC-RECEIPT-' + self.run_id)
+        return receipt, manifest, claims
+
+    def _critique(self, visible):
         contract = {
             'required_fields': ['claims', 'overall_assessment'],
             'response_schema': {
@@ -457,6 +553,23 @@ class DevelopmentCriticRunner:
                 'interpretation, evidence omissions and unsupported updates. Use operation version references '
                 'for actual state changes. When a locator repair succeeded, its effective_proposal contains the resolved '
                 'source coordinates. Independently proposed semantic alignments are evaluation context only.')
+        if self.case.cognitive_v0:
+            contract['defect_definitions'] = COGNITIVE_DEFECTS
+            properties = contract['response_schema']['properties']['claims']['items']['properties']
+            properties['evidence_content_ids']['items']['enum'] = [row['content_id'] for row in visible['content'] if row['source_ref']]
+            contract['rules'].extend([
+                'Return up to six specific claims. NOT_REASSESSED alone is insufficient, and a new source need not change a judgment.',
+                'Use SOURCE_ALREADY_PERMITTED with TEMPORAL_RELATION only for the same anchored span, targeting the AFTER E and citing both SOURCE atoms.',
+                'Specify the mismatch and independent evidence needed. Keep clinical judgments provisional.',
+            ])
+            if self.focus == 'source-chronology':
+                contract['rules'].append(
+                    'First assess evidence chronology using the supplied index. Where history_index identifies an applied E ADD '
+                    'with model tag NEW_OBSERVATION and both source atom IDs, check whether the previously permitted source '
+                    'actually contains the same exact quote at the applicable anchor. If so, report SOURCE_ALREADY_PERMITTED '
+                    'as TEMPORAL_RELATION, target the E atom and cite both source atom IDs. The index matches source version '
+                    'only. Examine the text before concluding. If history is unavailable, assess only current evidence. '
+                    'Prioritize precise chronology findings over broad clinical concerns for this focused comparison.')
         request, final = self._call(visible, contract, 'PDAC21_CRITIC_FEEDBACK_V1')
         metadata_repaired = False
         try:
@@ -468,30 +581,56 @@ class DevelopmentCriticRunner:
             repaired, _ = self._repair_metadata(final.parsed_json, visible, exc)
             claims = self._claims(repaired, visible, request)
             metadata_repaired = True
-        receipt = {'condition': self.condition, 'run_id': self.run_id, 'status': 'COMPLETED',
-                   'cache_namespace': self.context.cache_namespace,
-                   'preliminary_judgment_ref': preliminary_ref.model_dump(mode='json'),
-                   'manifest_ref': object_ref(manifest).model_dump(mode='json') if manifest else None,
-                   'common_content_sha256': canonical_sha256([item.model_dump(mode='json') for item in self.case.entries()])
-                       if manifest else None,
+        return claims, metadata_repaired
+
+    def _execute_cognitive(self):
+        from .episode_runner import model_usage
+
+        if self.condition not in {'F0', 'F2'}:
+            raise CriticExecutionError('COGNITIVE_CRITIC_REQUIRES_SINGLE_OR_LONGITUDINAL')
+        self.repository.ensure_run(self.run_id, self.case.patient_id, 'D_evo', max_model_requests=2)
+        single = self.case.visible(current_only=True)
+        ids = {row['content_id'] for row in single}
+        visible = {'stage': 'FEEDBACK', 'content': single, 'development_only': True}
+        if self.condition == 'F2':
+            visible['content'] = [*single, *(row for row in self.case.visible() if row['content_id'] not in ids)]
+            visible['alignment_rows'] = list(self.case.alignment_rows)
+        if self.focus == 'source-chronology':
+            visible['current_source_index'], history = _source_version_index(visible['content'])
+            if self.condition == 'F2':
+                visible['history_index'] = history
+        claims, repaired = self._critique(visible)
+        receipt = {'condition': 'SINGLE' if self.condition == 'F0' else 'LONGITUDINAL', 'status': 'COMPLETED',
+                   'protocol': 'PDAC21-cognitive-critic-v0', 'run_id': self.run_id,
+                   'focus': self.focus,
+                   'current_atom_count': len(single), 'current_atoms_sha256': canonical_sha256(single),
                    'visible_content_sha256': canonical_sha256(visible['content']),
-                   'alignment_row_count': len(self.case.alignment_rows) if self.condition == 'F2' else 0,
-                   'metadata_repair_call_count': int(metadata_repaired),
-                   'claim_count': len(claims), 'claims_by_kind': {kind.value: sum(
-                       claim.feedback_kind == kind for claim in claims) for kind in FeedbackKind},
-                   'claim_refs': [object_ref(claim).model_dump(mode='json') for claim in claims],
-                   'claim_verification_status': 'PENDING_INDEPENDENT_VERIFICATION',
-                   'clinical_reference_created': False, 'clinical_scores_computed': False,
-                   'feedback_applied_to_memory_or_decision': False,
-                   'provider_invocation_count': sum(call.provider_invocation_occurred for call in self.calls),
-                   'cache_hit_count': sum(call.cache_hit for call in self.calls),
-                   'usage': {field: sum(getattr(call.usage, field) for call in self.calls)
-                             if all(getattr(call.usage, field) is not None for call in self.calls) else None
-                             for field in ('prompt_tokens', 'completion_tokens', 'total_tokens')},
+                   'history_atom_count': len(visible['content']) - len(single), 'metadata_repaired': repaired,
                    'request_sha256': [call.request_sha256 for call in self.calls],
-                   'provider_request_ids': [call.provider_request_id for call in self.calls]}
+                   'claim_refs': [object_ref(item).model_dump(mode='json') for item in claims],
+                   'resource_use': model_usage(self.calls)}
         self._store(receipt, 'CRITIC-RECEIPT-' + self.run_id)
-        return receipt, manifest, claims
+        return receipt, None, claims
+
+
+def _source_version_index(content):
+    sources = {(row['side'], canonical_sha256(row['content']['evidence_version_ref'])): row['content_id']
+               for row in content if row['group'] == 'SOURCE' and row['source_ref']}
+    operations = {row['after_ref']['artifact_id']: row['evidence_change']
+                  for atom in content if atom['side'] == 'AFTER' and atom['group'] == 'OPERATION_EXECUTION' and atom['source_ref']
+                  for row in atom['content']['changes'] if row['component'] == 'E' and row['operation'] == 'ADD'
+                  and row['status'] == 'APPLIED'}
+    current, history = [], []
+    for row in content:
+        if row['side'] != 'AFTER' or row['group'] != 'E' or not row['source_ref']:
+            continue
+        ref = canonical_sha256(row['content']['source_version_ref'])
+        link = {'evidence_atom_id': row['content_id'], 'current_source_atom_id': sources.get(('AFTER', ref))}
+        current.append(link)
+        if row['object_key'] in operations:
+            history.append({**link, 'model_evidence_change': operations[row['object_key']],
+                            'prior_source_atom_id': sources.get(('BEFORE', ref))})
+    return current, history
 
 
 def verify_critic_pair(first, second):

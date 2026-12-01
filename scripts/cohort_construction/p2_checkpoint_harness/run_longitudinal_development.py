@@ -4,6 +4,7 @@ import argparse
 from dataclasses import replace
 from pathlib import Path
 
+from pancreatic_agent.sequential.belief_state import BELIEF_STATE_POLICY
 from pancreatic_agent.sequential.cognitive_episode import CognitiveEpisodeRunner
 from pancreatic_agent.sequential.cognitive_operations import OPERATION_POLICY
 from pancreatic_agent.sequential.contracts import canonical_json
@@ -74,16 +75,11 @@ def main(argv=None):
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--resume', type=Path, help='Patient directory of an interrupted episode replay')
-    parser.add_argument('--memory-method', choices=('operations', 'snapshot', 'legacy-snapshot'))
+    parser.add_argument('--memory-method', choices=('operations', 'operations-v1', 'snapshot', 'legacy-snapshot'))
     parser.add_argument('--decision-access', choices=('mediated', 'augmented'), default='mediated')
     parser.add_argument('--checkpoint-limit', type=int, help='Replay this many checkpoints from the original first CP')
     parser.add_argument('--decision-counterfactual', type=int, help='Repeat Decision at this 1-based CP with the other source-access condition')
     args = parser.parse_args(argv)
-    method = args.memory_method or ('legacy-snapshot' if args.resume else 'operations')
-    if args.resume and method == 'snapshot':
-        parser.error('--resume supports operations and historical legacy-snapshot checkpoints')
-    if args.decision_counterfactual is not None and method == 'legacy-snapshot':
-        parser.error('--decision-counterfactual requires operations or snapshot')
     report = _load(args.migration)
     if args.mode == 'audit':
         from .availability_audit import audit_frozen_availability
@@ -108,9 +104,17 @@ def main(argv=None):
             if args.resume:
                 manifest = args.resume / 'episode_receipt.json'
                 source_manifest = _load(manifest if manifest.exists() else args.resume / 'preflight.json')
+            saved_policy = source_manifest.get('cognitive_memory_policy')
+            method = args.memory_method or ({BELIEF_STATE_POLICY: 'operations', OPERATION_POLICY: 'operations-v1'}
+                                            .get(saved_policy, 'legacy-snapshot' if args.resume else 'operations'))
+            if args.resume and method == 'snapshot':
+                raise ValueError('RESUME_REQUIRES_OPERATIONS_OR_LEGACY_SNAPSHOT')
+            if args.decision_counterfactual is not None and method == 'legacy-snapshot':
+                raise ValueError('COUNTERFACTUAL_REQUIRES_OPERATIONS_OR_SNAPSHOT')
+            policy = {'operations': BELIEF_STATE_POLICY, 'operations-v1': OPERATION_POLICY}.get(method)
             run_id = source_manifest.get('run_id') or (
                 (args.resume.parent.name if args.resume else args.output.name) + '-' + case_id)
-            preflight = {'case_id': case_id, 'episode_id': episode_id, 'run_id': run_id, 'schedule': [
+            preflight = {'case_id': case_id, 'episode_id': episode_id, 'run_id': run_id, 'cognitive_memory_policy': policy, 'schedule': [
                 {'cp': cp, 'parent': prior, 'edge': edge.relation_type if edge else None}
                 for cp, prior, edge in schedule], 'execution_provenance': provenance}
             _write_private(root / 'preflight.json', preflight)
@@ -118,19 +122,6 @@ def main(argv=None):
             if args.preflight:
                 continue
             repo = RunRepository(root / 'runs.sqlite3', ArtifactRepository(root / 'artifacts'))
-            resume = {}
-            if args.resume and method == 'operations':
-                from .resume_cognitive_episode import restore_prefix
-
-                resume = restore_prefix(harness, args.resume, run_id, schedule, repo.artifacts,
-                                        decision_access=args.decision_access.upper())
-            elif args.resume:
-                from .run_ebu_repair import load_frame
-                for cp_id, _, _ in schedule:
-                    name = 'EPISODE-STEP-' + run_id + '-' + cp_id
-                    if not (args.resume / 'artifacts' / name).exists():
-                        break
-                    resume[cp_id] = load_frame(harness, args.resume, run_id, cp_id)
             access = args.decision_access.upper()
             settings = live_settings(provider, run_id, case_id, episode_id, args, provenance)
 
@@ -140,10 +131,25 @@ def main(argv=None):
             if method == 'legacy-snapshot':
                 runner = EpisodeRunner(harness, settings, repo, new_adapter(provider), progress=progress)
             else:
-                settings = replace(settings, condition=method.upper() + '-' + access,
-                    memory_policy_version=OPERATION_POLICY if method == 'operations' else settings.memory_policy_version)
+                memory_method = 'OPERATIONS' if policy else 'SNAPSHOT'
+                settings = replace(settings, condition=memory_method + '-' + access,
+                                   memory_policy_version=policy or settings.memory_policy_version,
+                                   system_version='PDAC21-belief-state-S0' if method == 'operations' else settings.system_version)
                 runner = CognitiveEpisodeRunner(harness, settings, repo, new_adapter(provider),
-                    memory_method=method.upper(), decision_access=access, progress=progress)
+                    memory_method=memory_method, decision_access=access, progress=progress)
+            resume = {}
+            if args.resume and policy:
+                from .resume_cognitive_episode import restore_prefix
+
+                resume = restore_prefix(harness, args.resume, run_id, schedule, repo.artifacts, decision_access=access,
+                                        expected_contract=runner.resume_contract() if runner.typed else None)
+            elif args.resume:
+                from .run_ebu_repair import load_frame
+                for cp_id, _, _ in schedule:
+                    name = 'EPISODE-STEP-' + run_id + '-' + cp_id
+                    if not (args.resume / 'artifacts' / name).exists():
+                        break
+                    resume[cp_id] = load_frame(harness, args.resume, run_id, cp_id)
             if args.decision_counterfactual is not None and not 1 <= args.decision_counterfactual <= (
                     args.checkpoint_limit or len(schedule)):
                 raise ValueError('COUNTERFACTUAL_INDEX_OUTSIDE_REPLAY_PREFIX')

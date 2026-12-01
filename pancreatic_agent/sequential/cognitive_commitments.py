@@ -20,6 +20,7 @@ from .replay import object_ref
 
 ORIGIN = 'commitment-origin-memory'
 DEPENDENCY = 'commitment-cognitive-object'
+MEDIATED_INTENT = 'commitment-origin-mediated-intent'
 ASSESSOR = {'method': 'PDAC21-bound-condition-assessment-1', 'clinical_condition': 'INDEPENDENT_JUDGMENT_REQUIRED'}
 ASSESSOR_REF = artifact_ref('CONDITION-ASSESSOR-V1', '1', ASSESSOR)
 
@@ -33,18 +34,25 @@ def binding_ref(item):
                        hash_domain='CANONICAL_JSON_SHA256', media_type='application/json')
 
 
-def bind_commitment(commitment, memory_ref, revisions, visible_ids):
+def bind_commitment(commitment, memory_ref, revisions, visible_ids, *, typed=False, mediated=False):
     if not re.fullmatch(r'CM-[1-9][0-9]{0,4}', commitment.commitment_id):
         raise DecisionValidationError('INVALID_COMMITMENT_ID')
-    ids = (*commitment.depends_on_evidence_ids, *commitment.depends_on_uncertainty_ids)
+    if typed and commitment.meaning is None:
+        raise DecisionValidationError('COMMITMENT_MANAGEMENT_MEANING_REQUIRED')
+    ids = (*commitment.depends_on_evidence_ids, *commitment.depends_on_uncertainty_ids, *commitment.depends_on_belief_ids)
     if not ids or len(set(ids)) != len(ids) or not set(ids) <= visible_ids:
         raise DecisionValidationError('COMMITMENT_REQUIRES_VISIBLE_DISTINCT_E_OR_U_DEPENDENCIES')
     for predicate in commitment.predicates:
         subject = predicate.subject
-        if ((predicate.operator in {'EXISTS', 'NOT_EXISTS'} or re.fullmatch(r'[EBU]-?[a-zA-Z0-9]{1,24}', subject))
+        if ((typed or predicate.operator in {'EXISTS', 'NOT_EXISTS'} or re.fullmatch(r'[EBU]-?[a-zA-Z0-9]{1,24}', subject))
                 and subject not in ids):
-            raise DecisionValidationError('CONDITION_SUBJECT_REQUIRES_EXPLICIT_E_OR_U_DEPENDENCY')
-    return (binding(ORIGIN, memory_ref), *(binding(DEPENDENCY, revisions[key].ref()) for key in ids if key in revisions))
+            raise DecisionValidationError('CONDITION_SUBJECT_REQUIRES_EXPLICIT_COGNITIVE_DEPENDENCY')
+    if typed and any(revisions[key].component != group for group, keys in (
+            ('E', commitment.depends_on_evidence_ids), ('B', commitment.depends_on_belief_ids),
+            ('U', commitment.depends_on_uncertainty_ids)) for key in keys):
+        raise DecisionValidationError('COMMITMENT_DEPENDENCY_COMPONENT_MISMATCH')
+    return (binding(ORIGIN, memory_ref), *((binding(MEDIATED_INTENT, memory_ref),) if typed and mediated else ()),
+            *(binding(DEPENDENCY, revisions[key].ref()) for key in ids if key in revisions))
 
 
 def _on_lineage(latest, pinned, read):
@@ -72,6 +80,7 @@ def inspect_commitment(commitment, memory, revisions, visible_ids, read):
     pinned = {row.artifact_id: binding_ref(row) for row in commitment.input_bindings if row.role == DEPENDENCY}
     old, new = model_objects(origin), model_objects(memory)
     required = {**dict.fromkeys(commitment.depends_on_evidence_ids, 'E'),
+                **dict.fromkeys(commitment.depends_on_belief_ids, 'B'),
                 **dict.fromkeys(commitment.depends_on_uncertainty_ids, 'U')}
     if revisions:
         origin_revisions = read_revisions(origin, read)
@@ -124,10 +133,19 @@ def project_commitment(commitment, assessed):
         return None
     # Historical prose and predicate arguments may have been generated from an augmented request.
     # Only current Memory references and enumerated statuses are transitive inputs.
-    return {'commitment_id': commitment.commitment_id, 'commitment_ref': object_ref(commitment).model_dump(mode='json'),
+    row = {'commitment_id': commitment.commitment_id, 'commitment_ref': object_ref(commitment).model_dump(mode='json'),
             'current_dependencies': [{key: row[key] for key in (
                 'object_id', 'component', 'evidence_acquisition', 'question_resolution')} for row in assessed],
             'clinical_condition': 'UNDETERMINED'}
+    origin = [binding_ref(ref) for ref in commitment.input_bindings if ref.role == ORIGIN]
+    mediated = [binding_ref(ref) for ref in commitment.input_bindings if ref.role == MEDIATED_INTENT]
+    if commitment.meaning and len(origin) == 1 and mediated == origin:
+        row['management_logic'] = {
+            **commitment.meaning.model_dump(mode='json'), 'combination': commitment.predicate_combination,
+            'conditions': [{'operator': predicate.operator, 'current_object_id': predicate.subject}
+                           for predicate in commitment.predicates],
+        }
+    return row
 
 
 def make_assessment(commitment, memory, plan, assessed, producer, created_at):
@@ -140,5 +158,9 @@ def make_assessment(commitment, memory, plan, assessed, producer, created_at):
         status='UNDETERMINED', evidence_refs=(), assessor_ref=ASSESSOR_REF,
         basis='Current evidence availability and issue state are model observations. No independently decidable clinical condition was established.',
         data_origin=memory.data_origin))
-    return evaluation, {'assessment': evaluation.model_dump(mode='json'), 'dependencies': assessed,
-                        'acquisition_and_resolution_authority': 'MODEL_MEMORY'}
+    detail = {'assessment': evaluation.model_dump(mode='json'), 'dependencies': assessed,
+              'acquisition_and_resolution_authority': 'MODEL_MEMORY'}
+    for review in plan.commitment_reviews:
+        if review.commitment_id == commitment.commitment_id:
+            detail['agent_commitment_review'] = review.model_dump(mode='json')
+    return evaluation, detail

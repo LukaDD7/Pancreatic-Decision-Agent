@@ -5,20 +5,24 @@ from collections import Counter
 
 from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef
 
-from .cognitive_commitments import inspect_commitment, project_commitment
+from .belief_state import BELIEF_STATE_POLICY
+from .cognitive_commitments import bind_commitment, inspect_commitment, project_commitment
+from .cognitive_episode import DECISION_WIRE_V2, OPERATION_WIRE_V1, OPERATION_WIRE_V2
 from .cognitive_operations import (
     SourcePermissions,
+    artifact_ref,
     ambiguous_quote_choices,
     apply_operations,
     bind_quote_occurrences,
-    model_objects,
+    prior_memory_body,
     read_revisions,
     source_handle,
     source_segments,
     working_memory,
 )
 from .contracts import canonical_sha256, verify_sealed
-from .replay import object_ref
+from .decision import build_decision
+from .replay import object_ref, prepare_replay
 from .transitions import operation_transition_changes
 
 
@@ -31,7 +35,7 @@ def _require(condition, code):
         raise CognitiveAuditError(code)
 
 
-def verify_operation_checkpoint(harness, before, after, artifacts, decision_access):
+def verify_operation_checkpoint(harness, before, after, artifacts, decision_access, *, transition=None):
     """Rebuild the operation transaction and check what actually went over the wire."""
     for value in (after.release, after.replay, after.memory, after.plan, *after.commitments):
         verify_sealed(value)
@@ -41,16 +45,14 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
     _require(after.release == release and after.packet == packet and after.plan.memory_ref == object_ref(after.memory),
              'AUDIT_FIXED_RELEASE_OR_MEMORY_CHANGED')
     scope = SourcePermissions(release, harness.get_snapshot(cp)['snapshot'], harness.evidence_ledger(after.memory.patient_id))
+    policy = after.memory.memory_policy_version
+    typed = policy == BELIEF_STATE_POLICY
     old_revisions, revisions = (read_revisions(memory, artifacts.read) for memory in (previous, after.memory))
     projected = working_memory(after.memory, revisions, scope,
-        reassessments={item.current_object_id: item.update_type for item in after.memory.update_log})
+        reassessments={item.current_object_id: item.update_type for item in after.memory.update_log}, typed=typed)
     prior = working_memory(previous, old_revisions, scope,
-        reassessments={item.current_object_id: item.update_type for item in previous.update_log} if previous else {})
-    previous_body = prior.body if previous else None
-    if prior.refreshable_beliefs:
-        objects = model_objects(previous)
-        previous_body['beliefs'].extend({'belief_id': key, 'revision': old_revisions[key].revision_id,
-            'dimension': objects[key][1].dimension.value, 'visibility': 'WITHHELD'} for key in prior.refreshable_beliefs)
+        reassessments={item.current_object_id: item.update_type for item in previous.update_log} if previous else {}, typed=typed)
+    previous_body = prior_memory_body(previous, old_revisions, prior, typed=typed)
     aliases = {f'SRC-{index:04d}': item for index, item in enumerate(source_segments(release.permitted_citations), 1)}
     sources = [{'citation_id': key, 'source_identity': source_handle(item.source_id), 'source_version': item.source_version,
                 'start': item.start, 'end': item.end, 'exact_quote': item.exact_quote} for key, item in aliases.items()]
@@ -70,7 +72,7 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
     locator = execution.get('locator_repair')
     effective = locator['effective_proposal'] if locator else execution['proposal']
     rebuild = apply_operations(previous, old_revisions, effective, scope=scope, aliases=aliases,
-                               run_id=after.memory.run_id)
+                               run_id=after.memory.run_id, policy=policy)
     _require(rebuild.revisions == revisions and rebuild.update_log == after.memory.update_log
              and list(rebuild.changes) == execution['changes']
              and (after.memory.evidence, after.memory.beliefs, after.memory.uncertainties) == tuple(rebuild.components.values()),
@@ -87,19 +89,21 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
                  'AUDIT_ACTUAL_WIRE_OR_PROVIDER_BINDING_MISMATCH')
         visible = json.loads(request.messages[1].content)
         if request.output_contract == 'PDAC21_OPERATION_LOCATOR_REPAIR_V1':
-            choices = ambiguous_quote_choices(memory_requests[-1].parsed_json, aliases)
+            choices = ambiguous_quote_choices(memory_requests[-1].parsed_json, aliases, typed=typed)
             _require(choices and visible == {'ambiguous_quotes': choices}, 'AUDIT_LOCATOR_SCOPE_CHANGED')
             locator_calls[request.request_id] = call
             continue
         _require(visible.get('task') == task, 'AUDIT_UNEXPECTED_TASK_INPUT')
-        if request.output_contract == 'PDAC21_COGNITIVE_OPERATIONS_V1':
+        if request.output_contract == (OPERATION_WIRE_V2 if typed else OPERATION_WIRE_V1):
             _require(visible == {'task': task, 'permitted_citations': sources, 'previous_memory': previous_body},
                      'AUDIT_MEMORY_REQUEST_HAS_UNAUTHORIZED_CONTENT')
             memory_requests.append(call)
-        elif request.output_contract == 'PDAC21_DECISION_CANDIDATE_V1':
+        elif request.output_contract == (DECISION_WIRE_V2 if typed else 'PDAC21_DECISION_CANDIDATE_V1'):
             expected = {'task': task, 'action_space': packet['action_space'], 'current_memory': projected.body,
                         'condition_commitments': expected_history,
                         'occupied_commitment_ids': [item.commitment_id for item in before.commitments] if before else []}
+            if typed and before:
+                expected['occupied_commitment_ids'].extend(before.plan.retired_commitment_ids)
             if decision_access == 'AUGMENTED':
                 expected['permitted_citations'] = sources
             _require(visible == expected, 'AUDIT_DECISION_REQUEST_HAS_UNAUTHORIZED_CONTENT')
@@ -110,13 +114,26 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
              and memory_requests[-1].raw_content_sha256 == proposal_ref.sha256
              and decision_requests[-1].raw_content_sha256 == after.plan.raw_output_ref.sha256,
              'AUDIT_LOCKED_OUTPUT_DOES_NOT_MATCH_PROVIDER_RESPONSE')
+    if typed and (before is None or transition is not None):
+        replay = prepare_replay(after.replay, release, packet_sha256=packet['packet_sha256'], previous_memory=previous,
+                                previous_decision=before.plan if before else None,
+                                commitments=before.commitments if before else (), transition=transition)
+        memory_artifact = artifact_ref(after.memory.object_id, after.memory.revision_id, after.memory.model_dump(mode='json'))
+        _require(json.loads(artifacts.read(memory_artifact)) == after.memory.model_dump(mode='json'), 'AUDIT_MEMORY_ARTIFACT_MISMATCH')
+        rebuilt = build_decision(replay, after.memory, decision_requests[-1].parsed_json, raw_output_ref=after.plan.raw_output_ref,
+            producer=after.plan.producer, created_at=after.plan.created_at, visible_memory_ids=projected.ids,
+            visible_commitment_ids=frozenset(row['commitment_id'] for row in expected_history),
+            belief_revisions={key: revisions[key].ref() for key in projected.ids if revisions[key].component == 'B'},
+            bind_commitment=lambda item: bind_commitment(item, memory_artifact, revisions, projected.ids,
+                                                          typed=True, mediated=decision_access == 'MEDIATED'))
+        _require(rebuilt.plan == after.plan and rebuilt.commitments == after.commitments, 'AUDIT_DECISION_EXECUTION_DIFFERS')
     if locator:
         locator_call = locator_calls[locator['request_id']]
         locator_ref = ArtifactRef.model_validate(locator['raw_locator_ref'])
         _require(locator_call.raw_content_sha256 == locator_ref.sha256
                  and json.loads(artifacts.read(locator_ref)) == locator_call.parsed_json
                  and bind_quote_occurrences(execution['proposal'], locator_call.parsed_json,
-                     ambiguous_quote_choices(execution['proposal'], aliases)) == effective,
+                     ambiguous_quote_choices(execution['proposal'], aliases, typed=typed)) == effective,
                  'AUDIT_LOCATOR_CHANGED_CLINICAL_OPERATION')
     for failure in execution['operation_attempts']:
         ref = ArtifactRef.model_validate(failure['ref'])

@@ -34,6 +34,17 @@ class ModelBelief(ContractModel):
     reason: NonEmptyStr | None = Field(description="无法判断或资料不足原因；明确判断可为null。")
 
 
+class CognitiveBelief(ModelBelief):
+    """A judgment about one clinical question, scoped only where necessary."""
+
+    belief_type: NonEmptyStr
+    clinical_scope: NonEmptyStr | None = None
+    assessment_time: NonEmptyStr | None = None
+    treatment_context: NonEmptyStr | None = None
+    status: Literal['DETERMINED', 'INDETERMINATE', 'INSUFFICIENT_INFORMATION', 'NOT_ASSESSED', 'NOT_APPLICABLE']
+    reason: NonEmptyStr | None = Field(description='模型对该认知判断及其限度的依据。')
+
+
 class UncertaintyStatus(str, Enum):
     UNRESOLVED = "UNRESOLVED"
     PARTIALLY_RESOLVED = "PARTIALLY_RESOLVED"
@@ -73,7 +84,7 @@ class PatientMemorySnapshot(VersionedObject):
     previous_memory_ref: ArtifactRef | None = Field(description="前一锁定模型记忆；首CP为null。")
     memory_policy_version: NonEmptyStr = Field(description="E/B/U更新和对象匹配政策版本。")
     evidence: tuple[ModelEvidence, ...] = Field(description="E：模型观察，不进入独立事实台账。")
-    beliefs: tuple[ModelBelief, ...] = Field(description="B：模型患者状态表征。")
+    beliefs: tuple[CognitiveBelief | ModelBelief, ...] = Field(description="B：模型患者状态表征。")
     uncertainties: tuple[ModelUncertainty, ...] = Field(description="U：模型问题表征。")
     update_log: tuple[MemoryUpdate, ...] = Field(description="保留、修改、新增及未再评估日志。")
     raw_output_ref: ArtifactRef = Field(description="原始模型输出封存件。")
@@ -87,6 +98,24 @@ class ConditionPredicate(ContractModel):
     value: NonEmptyStr | None = Field(description="比较值或临床判断描述；存在性谓词为null。")
     unit: NonEmptyStr | None = Field(description="阈值单位；无为null。")
     value_type: Literal["STRING", "NUMBER", "BOOLEAN", "CLINICAL_CATEGORY"] | None = Field(description="值类型；无值为null。")
+
+
+class CommitmentMeaning(ContractModel):
+    """Portable management logic with no patient values or historical free text."""
+
+    intent: Literal['CLARIFY_DIAGNOSIS', 'CLARIFY_DISEASE_EXTENT', 'EVALUATE_RESECTABILITY',
+                    'REASSESS_TREATMENT_RESPONSE', 'OPTIMIZE_PATIENT_CONDITION', 'REASSESS_MANAGEMENT']
+    if_satisfied: Literal['ADVANCE_PLAN', 'CONTINUE_CURRENT_PLAN', 'DEFER_AND_REASSESS', 'REDIRECT_PLAN']
+    if_not_satisfied: Literal['ADVANCE_PLAN', 'CONTINUE_CURRENT_PLAN', 'DEFER_AND_REASSESS', 'REDIRECT_PLAN']
+    if_undetermined: Literal['ADVANCE_PLAN', 'CONTINUE_CURRENT_PLAN', 'DEFER_AND_REASSESS', 'REDIRECT_PLAN']
+
+
+class CommitmentReview(ContractModel):
+    commitment_id: NonEmptyStr
+    commitment_ref: ArtifactRef
+    operation: Literal['RETAIN_COMMITMENT', 'REASSESS_COMMITMENT', 'REVISE_COMMITMENT', 'RETIRE_COMMITMENT']
+    agent_condition_status: Literal['SATISFIED', 'NOT_SATISFIED', 'UNDETERMINED']
+    reason: NonEmptyStr
 
 
 class ConditionCommitment(VersionedObject):
@@ -105,6 +134,8 @@ class ConditionCommitment(VersionedObject):
     on_undetermined: NonEmptyStr = Field(description="无法判断时的后果。")
     supersedes_commitment_ref: ArtifactRef | None = Field(description="有依据修订的旧承诺；首版为null。")
     revision_reason: NonEmptyStr | None = Field(description="修订理由；未修订为null。")
+    depends_on_belief_ids: tuple[NonEmptyStr, ...] = Field(default=(), exclude_if=lambda ids: not ids)
+    meaning: CommitmentMeaning | None = Field(default=None, exclude_if=lambda value: value is None)
     data_origin: DataOrigin = Field(description="承诺数据性质。")
 
 
@@ -145,6 +176,9 @@ class DecisionPlan(VersionedObject):
     supporting_evidence_refs: tuple[NonEmptyStr, ...] = Field(default=(), description="模型E对象ID。")
     commitment_ids: tuple[NonEmptyStr, ...] = Field(default=(), description="本计划锁定或承接的条件承诺ID；新承诺反向绑定本计划完整hash，避免循环内容hash。")
     inherited_commitment_refs: tuple[ArtifactRef, ...] = Field(default=(), description="本计划显式承接的既往承诺完整对象引用；当前新承诺不列入，避免与反向计划hash形成循环。")
+    supporting_belief_refs: tuple[ArtifactRef, ...] = Field(default=(), exclude_if=lambda refs: not refs)
+    commitment_reviews: tuple[CommitmentReview, ...] = Field(default=(), exclude_if=lambda rows: not rows)
+    retired_commitment_ids: tuple[NonEmptyStr, ...] = Field(default=(), exclude_if=lambda ids: not ids)
     alternative_pathway: NonEmptyStr | None = Field(description="REDIRECT替代方向；不适用为null。")
     reassessment_plan: NonEmptyStr | None = Field(description="再评估安排；不适用为null。")
     raw_output_ref: ArtifactRef = Field(description="原始模型输出封存件。")

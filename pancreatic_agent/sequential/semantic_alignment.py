@@ -77,8 +77,9 @@ def memory_alignment(before, after, citation_versions=None):
     return {
         'E': aligned_e,
         'B': align_objects(before.beliefs, after.beliefs, identity=lambda x: x.belief_id,
-            key=lambda x: (x.dimension, x.dictionary_version), content=content,
-            basis='Belief dimension and dictionary version'),
+            key=lambda x: (x.dimension, x.dictionary_version, getattr(x, 'belief_type', None),
+                           normalized_label(getattr(x, 'clinical_scope', None))), content=content,
+            basis='Belief dictionary, dimension, type and exact normalized scope'),
         'U': align_objects(before.uncertainties, after.uncertainties, identity=lambda x: x.uncertainty_id,
             key=lambda x: normalized_label(x.question), content=content, basis='Exact normalized question'),
     }
@@ -108,6 +109,7 @@ def action_alignment(before, after):
 COMMITMENT_FIELDS = (
     'depends_on_evidence_ids', 'depends_on_uncertainty_ids', 'constrained_next_step',
     'original_expression', 'predicates', 'predicate_combination', 'on_satisfied', 'on_not_satisfied', 'on_undetermined',
+    'depends_on_belief_ids', 'meaning',
 )
 
 
@@ -119,6 +121,8 @@ def commitment_diff(before, after):
         if field == 'predicates':
             return sorted(canonical_sha256(predicate.model_dump(mode='json', exclude={'predicate_id'}))
                           for predicate in value)
+        if field == 'meaning':
+            return value
         return normalized_label(value)
 
     return tuple(field for field in COMMITMENT_FIELDS if field_value(before, field) != field_value(after, field))

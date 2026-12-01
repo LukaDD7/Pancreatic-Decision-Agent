@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 
 from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef
 from pancreatic_agent.sequential.cognitive_audit import verify_operation_checkpoint
@@ -13,10 +15,14 @@ from .run_development_transition import _load
 from .run_ebu_repair import _one
 
 
-def restore_prefix(harness, source, run_id, schedule, destination, *, decision_access):
+def restore_prefix(harness, source, run_id, schedule, destination, *, decision_access, expected_contract=None):
     """Copy only a verified, contiguous operation prefix into a fresh run directory."""
     state_rows = []
     archive = ArtifactRepository(source / 'artifacts')
+    if expected_contract is not None:
+        saved = _load(_one(archive.root / ('EPISODE-RESUME-CONTRACT-' + run_id) / '1'))
+        if saved != expected_contract:
+            raise ValueError('RESUME_PROMPT_PROVIDER_CODE_OR_STRATEGY_MISMATCH')
     for checkpoint, _, _ in schedule:
         step = archive.root / ('EPISODE-STEP-' + run_id + '-' + checkpoint) / '1'
         if not step.exists():
@@ -28,10 +34,20 @@ def restore_prefix(harness, source, run_id, schedule, destination, *, decision_a
     frames = episode_frames(harness, source, {'run_id': run_id, 'checkpoints': state_rows,
         'resource_use': summary['resource_use']}, allow_trailing_calls=True)
     by_cp = {item.replay.checkpoint_ref.artifact_id: item for item in frames}
-    for frame, (cp, parent, _) in zip(frames, schedule):
+    if expected_contract is not None:
+        prefix_ids = {call.invocation_id for frame in frames for call in frame.calls}
+        uri = (source / 'runs.sqlite3').resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            invocations = connection.execute('SELECT invocation_id,status,http_attempt_count FROM model_invocations WHERE run_id=?',
+                                             (run_id,)).fetchall()
+        if any(status in {'IN_FLIGHT', 'EXTERNAL_OUTCOME_UNKNOWN'} for _, status, _ in invocations):
+            raise ValueError('RESUME_PROVIDER_OUTCOME_UNRESOLVED')
+        if any(key not in prefix_ids and count for key, _, count in invocations):
+            raise ValueError('RESUME_PROVIDER_CALL_OUTSIDE_SEALED_PREFIX')
+    for frame, (cp, parent, edge) in zip(frames, schedule):
         if frame.replay.checkpoint_ref.artifact_id != cp:
             raise ValueError('RESUME_OPERATION_PREFIX_OUT_OF_ORDER')
-        verify_operation_checkpoint(harness, by_cp.get(parent), frame, archive, decision_access)
+        verify_operation_checkpoint(harness, by_cp.get(parent), frame, archive, decision_access, transition=edge)
 
         def copy_ref(ref):
             value = archive.read(ref)

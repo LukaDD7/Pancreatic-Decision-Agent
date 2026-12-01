@@ -13,6 +13,7 @@ from pancreatic_agent.contracts.pdac_v21.common import (
 from pancreatic_agent.contracts.pdac_v21.experiments import LearningUnit, StrategyPatch
 
 from .contracts import canonical_json, canonical_sha256, seal
+from .cognitive_commitments import binding
 from .critic import require_supported_verification
 from .episode_runner import model_usage
 from .local_repair import controlled_probe
@@ -300,7 +301,7 @@ def strategy_version(runner, text, stage):
     return StrategyVersion(text, ref)
 
 
-def generate_candidate(runner, parent, supported, condition, budget):
+def generate_candidate(runner, parent, supported, condition, budget, *, cognitive=False):
     if not supported:
         raise RSIError('NO_INDEPENDENTLY_VERIFIED_LEARNING_SIGNAL')
     for claim, record, finding in supported:
@@ -316,30 +317,44 @@ def generate_candidate(runner, parent, supported, condition, budget):
     cards = sorted({SCOPE[item.code] for claim, record, item in supported if not single or claim.condition == 'F0'})
     if len(cards) == 0 or (single and any(claim.condition != 'F0' for claim, _, _ in supported)):
         raise RSIError('MODIFIER_FEEDBACK_SCOPE_MISMATCH')
-    _, result = _request(runner, 'PDAC21_TECH_LEARNING_UNIT',
-        'Derive a reusable output checking rule from these generic failure categories. Return JSON with exactly '
-        'problem_pattern, evidence_scope, transferable_rule, all strings in English without digits. No examples '
-        'or patient information. The evidence scope is ' + ('one checkpoint.' if single else 'permitted technical output checks.'),
+    base_fields = ('problem_pattern', 'evidence_scope', 'transferable_rule')
+    cognitive_fields = ('trigger', 'possible_strategy_gap', 'expected_improvement', 'potential_side_effects', 'acceptance_behavior')
+    public_fields = (*base_fields, *cognitive_fields) if cognitive else base_fields
+    instruction = ('Derive a reusable output checking rule from these generic failure categories. Return JSON with exactly '
+        + ', '.join(public_fields) + ', all strings in English without digits. No examples or patient information. '
+        'The evidence scope is ' + ('one checkpoint.' if single else 'permitted technical output checks.'))
+    if cognitive:
+        instruction += (' The target component is Memory evidence selection and novelty classification. The strategy can read '
+                        'current permitted sources and authorized prior Memory objects. Preserve relevant observations. '
+                        'The acceptance behavior should be inspectable from operation records and independent source permissions.')
+    _, result = _request(runner, 'PDAC21_TECH_LEARNING_UNIT', instruction,
         {'verified_defect_categories': cards})
     body = result.parsed_json
-    if set(body) != {'problem_pattern', 'evidence_scope', 'transferable_rule'}:
+    if set(body) != set(public_fields):
         raise RSIError('LEARNING_UNIT_MODEL_RESPONSE_INVALID')
     public = {key: _generic(value, single=single) for key, value in body.items()}
     producer = runner._producer(ActorType.MODEL, 'technical-rsi-modifier')
     delta_origin = (DataOrigin.SYNTHETIC if any(claim.data_origin == DataOrigin.SYNTHETIC
                     for claim, _, _ in supported) else supported[0][0].data_origin)
     identity = canonical_sha256([parent.ref.sha256, public, result.invocation_id])[:24]
+    details = ()
+    if cognitive:
+        card = runner._store({'target_component': 'MEMORY_EVIDENCE_SELECTION', 'defect_type': 'EVIDENCE_MISUNDERSTANDING',
+                             **public}, 'COGNITIVE-LEARNING-DETAILS-' + identity)
+        details = (binding('learning-unit-cognitive-details', card),)
     unit = seal(LearningUnit(object_id='TECH-LU-' + identity, revision_id='1', parent_revision_id=None,
-        created_at=runner.clock(), producer=producer, input_bindings=(), learning_unit_id='TECH-LU-' + identity,
+        created_at=runner.clock(), producer=producer, input_bindings=details, learning_unit_id='TECH-LU-' + identity,
         source_dataset='D_evo', supported_verification_refs=tuple(object_ref(record) for _, record, _ in supported),
         patient_fact_refs=tuple(ref for claim, record, _ in supported for ref in (object_ref(claim), object_ref(record))),
-        data_origin=delta_origin, **public))
+        data_origin=delta_origin, **{key: public[key] for key in base_fields}))
     runner._store(unit, unit.object_id)
     _, output = _request(runner, 'PDAC21_TECH_STRATEGY_PATCH',
         'Modify only the supplied memory prompt addon to embody the verified transferable rule. Return JSON with '
         'exactly new_prompt and hypothesis strings in English without digits, Markdown, examples or patient details. '
         'Preserve compatible instructions from the parent. Do not change the model, output schema, source policy, '
-        'or evaluation. Add a concrete response check rather than a vague instruction.',
+        'or evaluation. Add a concrete response check rather than a vague instruction.' + (
+        ' Keep the change to evidence selection and novelty classification. Use no more than a short paragraph. '
+        'The model can use only the legal current and prior inputs supplied to it.' if cognitive else ''),
         {'parent_memory_prompt_addon': parent.content, 'learning_unit': public})
     body = output.parsed_json
     if set(body) != {'new_prompt', 'hypothesis'}:

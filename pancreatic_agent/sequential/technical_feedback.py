@@ -52,6 +52,9 @@ SCOPE = {
     'ARRIVED_EVIDENCE_STILL_PENDING': 'Recheck an explicit acquisition request when its matching source has arrived in the current packet.',
     'OPERATION_RECEIPT_INCONSISTENT': 'Verify the actual operation, immutable object version and update-log links.',
     'COMMITMENT_DEPENDENCY_MISMATCH': 'If a structured existence predicate names an evidence object, check the declared evidence dependency.',
+    'SOURCE_ALREADY_PERMITTED': ('Separate first selection into patient memory from a genuinely new observation. '
+        'Reusing source content already permitted at the prior checkpoint does not establish new evidence. '
+        'Use authorized chronology and retain relevant observations even if novelty is unclear.'),
 }
 
 

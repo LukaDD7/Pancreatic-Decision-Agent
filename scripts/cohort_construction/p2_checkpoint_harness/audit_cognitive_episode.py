@@ -126,11 +126,11 @@ def audit_episode(migration, source, output, *, critic_checkpoint=None):
     schedule = episode_schedule(harness, case_id, episode_id)
     by_cp = {frame.replay.checkpoint_ref.artifact_id: frame for frame in frames}
     rows = []
-    for frame, (cp, parent, _) in zip(frames, schedule):
+    for frame, (cp, parent, edge) in zip(frames, schedule):
         if frame.replay.checkpoint_ref.artifact_id != cp:
             raise ValueError('AUDIT_EPISODE_PREFIX_MISMATCH')
         prior = by_cp.get(parent)
-        row = verify_operation_checkpoint(harness, prior, frame, artifacts, receipt['decision_access'])
+        row = verify_operation_checkpoint(harness, prior, frame, artifacts, receipt['decision_access'], transition=edge)
         findings = scan(frame.memory, frame.release, previous=prior.memory if prior else None,
             previous_release=prior.release if prior else None, operation_execution=frame.operation_execution,
             observations=harness.citation_observations(case_id), ledger=harness.evidence_ledger(case_id),
@@ -148,7 +148,7 @@ def audit_episode(migration, source, output, *, critic_checkpoint=None):
             raise ValueError('CRITIC_CHECKPOINT_REQUIRES_OBSERVED_PREDECESSOR')
         cp, parent, edge = schedule[index]
         before, after = by_cp[parent], by_cp[cp]
-        case = prepare_critic_case(harness, edge, before, after)
+        case = prepare_critic_case(harness, edge, before, after, artifacts=artifacts)
         provider = load_boyu_settings()
         if receipt['model'] != provider.model or receipt['model_config']['provider_thinking'] != provider.thinking:
             raise ValueError('CRITIC_MODEL_CONFIGURATION_CHANGED')
@@ -158,6 +158,15 @@ def audit_episode(migration, source, output, *, critic_checkpoint=None):
             max_output_tokens=receipt['model_config']['max_output_tokens'], timeout_seconds=receipt['model_config']['timeout_seconds'])
         try:
             result, _, claims = runner.execute()
+            if case.cognitive_v0:
+                from pancreatic_agent.sequential.cognitive_verification import verify_cognitive_claims
+
+                verified = verify_cognitive_claims(runner, case, claims, harness, before, after, artifacts)
+                _write_private(output / 'critic_report.json', {'receipt': result, 'verifications': [
+                    {'claim': claim.model_dump(mode='json'), 'status': record.status if record else 'PENDING',
+                     'record': record.model_dump(mode='json') if record else None, 'method': method}
+                    for claim, record, method in verified]})
+                return audit
             feedback_index = next(index for index, req in enumerate(runner.requests)
                                   if req.output_contract == 'PDAC21_CRITIC_FEEDBACK_V1')
             locked = {object_ref(frame.memory): frame.memory.model_dump(mode='json') for frame in (before, after)}

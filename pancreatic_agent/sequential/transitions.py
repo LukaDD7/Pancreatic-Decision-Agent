@@ -148,6 +148,8 @@ def derive_decision_transition(
         "CONDITION-" + ("ADDED" if item in new_conditions - old_conditions else "REMOVED") + "-" + item
         for item in sorted(old_conditions ^ new_conditions)
     ]
+    condition_changes.extend('CONDITION-' + row.operation + '-' + row.commitment_id
+                             for row in current_plan.commitment_reviews)
     if previous_commitments or current_commitments:
         old = {item.commitment_id: item for item in previous_commitments}
         new = {item.commitment_id: item for item in current_commitments}

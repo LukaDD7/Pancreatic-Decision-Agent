@@ -9,10 +9,12 @@ from pancreatic_agent.contracts.pdac_v21.common import (
 )
 from pancreatic_agent.contracts.pdac_v21.memory_decision import (
     ActionInstance,
+    CommitmentReview,
     ConditionPredicate,
     PatientMemorySnapshot,
 )
 
+from .belief_state import BELIEF_STATE_DICTIONARY, BELIEF_STATE_POLICY, BELIEF_TYPES
 from .cognitive_commitments import (
     ASSESSOR,
     ASSESSOR_REF,
@@ -26,6 +28,7 @@ from .cognitive_operations import (
     BELIEF_DICTIONARY,
     OPERATION_POLICY,
     STATE_ROLE,
+    BeliefStateOperations,
     CognitiveOperations,
     OperationError,
     SourcePermissions,
@@ -34,6 +37,7 @@ from .cognitive_operations import (
     apply_operations,
     bind_quote_occurrences,
     model_objects,
+    prior_memory_body,
     read_revisions,
     source_handle,
     source_segments,
@@ -61,6 +65,20 @@ B ADD changes require dimension (ANATOMY/BIOLOGY/PATIENT_CONDITION), state_value
 U ADD changes require question, next_key_step (or null), existence (PRESENT/ABSENT/UNDETERMINED), status (UNRESOLVED/PARTIALLY_RESOLVED/RESOLVED/NO_LONGER_RELEVANT/UNDETERMINED), blocking (YES/NO/UNCERTAIN), support_evidence_ids, potentially_decisive_evidence (or null), and evidence_availability (AVAILABLE/PARTIALLY_AVAILABLE/MISSING/PLANNED/UNKNOWN). Keep the question text and identity fixed when changing other fields. Use RESOLVE for a supported move to RESOLVED, REOPEN for a prior RESOLVED question that is now UNRESOLVED. Evidence acquisition, question resolution, and blocking are separate. Preserve the evidence requirement text when the same requirement persists so later assessment can trace it.
 Declare support/conflict E IDs and basis_evidence_ids for free-text dependencies. Empty dependencies limit historical inheritance. Evidence used must be visible or newly proposed. A missing item may be supported by the context framing the question, without inventing a negative finding. Use selective, clinically substantive updates and short reasons.'''
 
+TYPED_BELIEF_INSTRUCTIONS = '''B represents an independently assessable clinical judgment. Use dimension and one matching belief_type from the S0 dictionary. ADD at any checkpoint for a distinct, relevant judgment. Reuse an existing ID and revision for the same type and clinical scope. Omit unused categories. clinical_scope is optional, stable, and only needed when separate targets warrant separate judgments. For ADD include state_value, status, support_evidence_ids, conflict_evidence_ids, and reason (short, specific rationale). Optional assessment_time and treatment_context describe source-grounded timing or interventions relevant to the assessment. status is DETERMINED, INDETERMINATE (the available evidence itself leaves the question open), INSUFFICIENT_INFORMATION (needed evidence is lacking), NOT_ASSESSED or NOT_APPLICABLE. Do not instantiate irrelevant response categories. Use depends_on_belief_ids on B/U for any distinct B judgments actually used as premises, including temporary B ADD targets. The executor pins exact revisions. A change or absence of reassessment of a premise is an observation to consider. It does not determine the dependent judgment. Omit depends_on_belief_ids to preserve pinned links; provide [] to explicitly clear them. Withheld rows are handles only. Refresh a withheld B only when you can independently re-establish the same scope, all mutable fields, and a new permitted basis, using null for unknown time or context. Refresh a withheld U only when you can provide its exact question, all mutable fields and a new permitted basis.'''
+BELIEF_STATE_PROMPT = '\n'.join(
+    TYPED_BELIEF_INSTRUCTIONS if line.startswith('B ADD changes') else line
+    for line in OPERATION_PROMPT.splitlines())
+BELIEF_STATE_PROMPT += ('\nFor each evidence quote, prefer a longer unique contiguous span if a result or phrase repeats. '
+                        'Use one E for the same anchored observation. Support and conflict ID arrays contain only '
+                        'visible E IDs or temporary targets of E ADD operations in this batch.')
+OPERATION_WIRE_V1 = 'PDAC21_COGNITIVE_OPERATIONS_V1'
+OPERATION_WIRE_V2 = 'PDAC21_COGNITIVE_OPERATIONS_V2'
+LOCATOR_PROMPT = ('Select the intended occurrence from each set of verbatim matches. Return only a JSON object '
+    'with locators, an array of {operation_index, occurrence} integer pairs. Copy one pair per '
+    'listed operation. Choose within the supplied source context. Clinical text, source and all '
+    'other cognitive operations are locked.')
+
 DECISION_RULES = {
     'required_top_level_fields': ['mode', 'plan_state', 'actions', 'proposed_next_step',
         'unresolved_issue_refs', 'supporting_evidence_refs', 'commitments', 'alternative_pathway', 'reassessment_plan'],
@@ -79,31 +97,62 @@ DECISION_RULES = {
 }
 DECISION_SYSTEM = DECISION_PROMPT + '\n' + canonical_json(DECISION_RULES)
 
+TYPED_DECISION_RULES = {
+    **DECISION_RULES,
+    'optional_top_level_fields': ['supporting_belief_ids', 'commitment_reviews'],
+    'commitment_candidate_contract': commitment_candidate_schema(typed=True),
+    'commitment_review_contract': CommitmentReview.model_json_schema(),
+    'rules': [DECISION_RULES['rules'][0],
+        'Use current_memory for patient facts and the supplied task and action space. Provide supporting_belief_ids for judgments actually used, supporting_evidence_refs for E, and unresolved_issue_refs for U. All IDs must be currently visible.',
+        'The historical management_logic carries only proposed intent, condition structure, and conditional consequences. Use current Memory to interpret its linked objects. Evidence acquisition, resolution of a question, and fulfillment of a clinical condition are distinct. Supply your own clinical condition judgment in a commitment review when warranted.',
+        'Use commitments for new or substantively revised commitments. For a new commitment choose an unused CM-N, provide the meaning object, bind distinct visible E/B/U IDs using the matching fields, and use the exact ID of a declared dependency as every predicate subject. Prefer CLINICAL_JUDGMENT when clinical interpretation is needed. Supply original_expression and full consequences as current reasoning.',
+        'commitment_reviews is optional. Use RETAIN_COMMITMENT, REASSESS_COMMITMENT, or RETIRE_COMMITMENT only with a visible prior item and its exact commitment_ref. For REVISE_COMMITMENT also put a replacement with the same commitment_id, exact supersedes_commitment_ref and nonempty revision_reason in commitments. Omit inherited commitments you did not assess. Never copy the full prior object into commitments.',
+        *DECISION_RULES['rules'][-2:]],
+}
+TYPED_DECISION_SYSTEM = ('PDAC v2.1 Decision construction. Return one strict JSON object with the required '
+    'top-level fields below. Include supporting_belief_ids for beliefs actually used and commitment_reviews '
+    'when explicitly assessing an inherited commitment.\n' + canonical_json(TYPED_DECISION_RULES))
+DECISION_WIRE_V2 = 'PDAC21_DECISION_CANDIDATE_V2'
+
 
 class CognitiveEpisodeRunner(EpisodeRunner):
     """Development longitudinal entry point with explicitly crossed Memory and Decision factors."""
 
     def __init__(self, *args, memory_method: Literal['OPERATIONS', 'SNAPSHOT'] = 'OPERATIONS',
-                 decision_access: Literal['MEDIATED', 'AUGMENTED'] = 'MEDIATED', **kwargs):
+                 decision_access: Literal['MEDIATED', 'AUGMENTED'] = 'MEDIATED', decision_strategy='', **kwargs):
         super().__init__(*args, **kwargs)
         if memory_method not in {'OPERATIONS', 'SNAPSHOT'} or decision_access not in {'MEDIATED', 'AUGMENTED'}:
             raise DevelopmentReplayError('INVALID_COGNITIVE_EPISODE_CONDITION')
         if self.settings.enabled_memory_components != ('E', 'B', 'U'):
             raise DevelopmentReplayError('COGNITIVE_EPISODE_REQUIRES_E_B_U')
-        if memory_method == 'OPERATIONS' and self.settings.memory_policy_version != OPERATION_POLICY:
+        if memory_method == 'OPERATIONS' and self.settings.memory_policy_version not in {OPERATION_POLICY, BELIEF_STATE_POLICY}:
             raise DevelopmentReplayError('OPERATION_POLICY_VERSION_MISMATCH')
         self.memory_method = memory_method
         self.decision_access = decision_access
-        self.prompt_hash = canonical_sha256([OPERATION_PROMPT if memory_method == 'OPERATIONS' else self.prompt_hash,
-                                             DECISION_SYSTEM, self.memory_strategy])
-        self.config_hash = canonical_sha256([self.config_hash, memory_method, decision_access, BELIEF_DICTIONARY])
+        self.typed = memory_method == 'OPERATIONS' and self.settings.memory_policy_version == BELIEF_STATE_POLICY
+        self.decision_strategy = decision_strategy
+        self.decision_prompt = TYPED_DECISION_SYSTEM if self.typed else DECISION_SYSTEM
+        if decision_strategy:
+            self.decision_prompt += '\nApproved decision strategy:\n' + decision_strategy
+        self.operation_contract = OPERATION_WIRE_V2 if self.typed else OPERATION_WIRE_V1
+        schema = BeliefStateOperations if self.typed else CognitiveOperations
+        self.operation_prompt = (BELIEF_STATE_PROMPT if self.typed else OPERATION_PROMPT) + '\n' + canonical_json(schema.model_json_schema())
+        if self.typed:
+            self.operation_prompt += '\nS0 belief dictionary:\n' + canonical_json(BELIEF_TYPES)
+        if self.memory_strategy:
+            self.operation_prompt += '\nApproved technical memory strategy:\n' + self.memory_strategy
+        self.prompt_hash = canonical_sha256([self.operation_prompt if memory_method == 'OPERATIONS' else self.prompt_hash,
+                                             self.decision_prompt, LOCATOR_PROMPT])
+        self.config_hash = canonical_sha256([self.config_hash, memory_method, decision_access,
+                                             BELIEF_STATE_DICTIONARY if self.typed else BELIEF_DICTIONARY])
         self._scopes = {}
         self._source_catalog = self.harness.citation_catalog(self.settings.patient_id)
         self._decision_inputs = {}
 
     def _run_metadata(self):
         return {'memory_method': self.memory_method, 'decision_access': self.decision_access,
-                'cognitive_memory_policy': self.settings.memory_policy_version,
+                'cognitive_memory_policy': self.settings.memory_policy_version, 'prompt_sha256': self.prompt_hash,
+                'belief_dictionary': BELIEF_STATE_DICTIONARY if self.typed else BELIEF_DICTIONARY,
                 'model': self.settings.model, 'model_config': {
                     'max_output_tokens': self.settings.max_output_tokens, 'temperature': 0,
                     'provider_thinking': self.settings.provider_thinking,
@@ -111,10 +160,32 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                     'timeout_seconds': self.settings.timeout_seconds,
                 }}
 
+    def resume_contract(self):
+        return {**self._run_metadata(), 'run_id': self.settings.run_id, 'patient_id': self.settings.patient_id,
+                'episode_id': self.settings.episode_id, 'system_version': self.settings.system_version,
+                'namespace': self.context.cache_namespace, 'memory_strategy': self.memory_strategy,
+                'decision_strategy': self.decision_strategy, 'operation_prompt_sha256': canonical_sha256(self.operation_prompt),
+                'decision_prompt_sha256': canonical_sha256(self.decision_prompt), 'max_model_requests': self.settings.max_model_requests,
+                'inter_request_delay_seconds': self.settings.inter_request_delay_seconds,
+                'execution_provenance': self.settings.execution_provenance}
+
+    def execute_episode(self, **kwargs):
+        if self.typed:
+            self._store(self.resume_contract(), 'EPISODE-RESUME-CONTRACT-' + self.settings.run_id)
+        return super().execute_episode(**kwargs)
+
+    def _episode_call_budget(self, resumed):
+        budget = super()._episode_call_budget(resumed)
+        if not self.typed:
+            return budget
+        used = sum(len(call.attempts) for frame in resumed.values() for call in frame.calls)
+        return max(0, budget - used)
+
     def _resume_model_matches(self, checkpoint):
         return (checkpoint.operation_execution is not None and checkpoint.plan.producer.model == self.settings.model
                 and all(request.model == self.settings.model and request.max_output_tokens == self.settings.max_output_tokens
-                        and request.timeout_seconds == self.settings.timeout_seconds for request in checkpoint.requests))
+                        and request.timeout_seconds == self.settings.timeout_seconds for request in checkpoint.requests)
+                and (not self.typed or checkpoint.plan.producer.prompt_sha256 == self.prompt_hash))
 
     def _scope(self, release):
         key = release.checkpoint_ref.artifact_id
@@ -160,7 +231,7 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         if self.memory_method == 'SNAPSHOT':
             return self._snapshot_view(memory, scope), revisions
         log_status = {item.current_object_id: item.update_type for item in memory.update_log} if memory else {}
-        return working_memory(memory, revisions, scope, reassessments=log_status), revisions
+        return working_memory(memory, revisions, scope, reassessments=log_status, typed=self.typed), revisions
 
     @staticmethod
     def _task(packet):
@@ -193,16 +264,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         body = {'task': self._task(packet), 'permitted_citations': self._source_input(bundle.release),
                 'previous_memory': view.body if prior else None}
         if self.memory_method == 'OPERATIONS':
-            if view.refreshable_beliefs:
-                values = model_objects(prior)
-                body['previous_memory']['beliefs'].extend(
-                    {'belief_id': key, 'revision': revisions[key].revision_id,
-                     'dimension': values[key][1].dimension.value, 'visibility': 'WITHHELD'}
-                    for key in view.refreshable_beliefs)
-            prompt = OPERATION_PROMPT + '\n' + canonical_json(CognitiveOperations.model_json_schema())
-            if self.memory_strategy:
-                prompt += '\nApproved technical memory strategy:\n' + self.memory_strategy
-            request = self._new_request(bundle, stage, body, prompt, 'PDAC21_COGNITIVE_OPERATIONS_V1')
+            body['previous_memory'] = prior_memory_body(prior, revisions, view, typed=self.typed)
+            request = self._new_request(bundle, stage, body, self.operation_prompt, self.operation_contract)
         else:
             legacy = super()._request(stage, cp_id, bundle, packet, None, None, memory_components=memory_components)
             request = self._new_request(bundle, stage, body, legacy.messages[0].content, legacy.output_contract)
@@ -225,26 +288,32 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         body = {'task': self._task(packet), 'action_space': packet['action_space'], 'current_memory': view.body,
                 'condition_commitments': projected,
                 'occupied_commitment_ids': [item.commitment_id for item in bundle.commitments]}
+        if self.typed and bundle.previous_decision:
+            body['occupied_commitment_ids'].extend(bundle.previous_decision.retired_commitment_ids)
         if access == 'AUGMENTED':
             body['permitted_citations'] = self._source_input(bundle.release)
-        request = self._new_request(bundle, 'DECISION', body, DECISION_SYSTEM, 'PDAC21_DECISION_CANDIDATE_V1')
+        request = self._new_request(bundle, 'DECISION', body, self.decision_prompt,
+                                    DECISION_WIRE_V2 if self.typed else 'PDAC21_DECISION_CANDIDATE_V1')
         memory_ref = self._store(memory, memory.object_id, memory.revision_id)
         self._decision_inputs[memory.content_sha256] = (view.ids, frozenset(row['commitment_id'] for row in projected),
-                                                       memory_ref, revisions)
+                                                       memory_ref, revisions, access)
         self._store({'decision_access': access, 'memory_ref': object_ref(memory).model_dump(mode='json'),
                      'withheld_objects': view.redactions, 'withheld_commitment_ids': withheld,
-                     'historical_commitment_projection': 'CURRENT_MEMORY_LINKS_ONLY'}, request.request_id + '-access')
+                     'historical_commitment_projection': 'TYPED_MEDIATED_INTENT' if self.typed else 'CURRENT_MEMORY_LINKS_ONLY'},
+                    request.request_id + '-access')
         return request
 
     def _decode_decision(self, call, bundle):
         return call.parsed_json or {}, self._raw_output(call)
 
     def _build_episode_decision(self, bundle, memory, candidate, raw_ref):
-        visible_ids, commitment_ids, memory_ref, revisions = self._decision_inputs[memory.content_sha256]
+        visible_ids, commitment_ids, memory_ref, revisions, access = self._decision_inputs[memory.content_sha256]
         return build_decision(bundle, memory, candidate, raw_output_ref=raw_ref,
             producer=self._producer(ActorType.MODEL, 'cognitive-episode-decision'), created_at=self.clock(),
             visible_memory_ids=visible_ids, visible_commitment_ids=commitment_ids,
-            bind_commitment=lambda item: bind_commitment(item, memory_ref, revisions, visible_ids))
+            belief_revisions={key: revisions[key].ref() for key in visible_ids if revisions[key].component == 'B'} if self.typed else None,
+            bind_commitment=lambda item: bind_commitment(item, memory_ref, revisions, visible_ids,
+                                                          typed=self.typed, mediated=access == 'MEDIATED'))
 
     def _propose_operations(self, request, bundle):
         previous = bundle.previous_memory
@@ -252,7 +321,7 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         revisions = self._object_revisions(previous)
         aliases = self._citation_aliases(bundle.release)
         requests, calls, attempts = [], [], []
-        locator_attempted = False
+        locator_proposals = set()
 
         def call_model(current):
             requests.append(current)
@@ -264,7 +333,7 @@ class CognitiveEpisodeRunner(EpisodeRunner):
 
         def execute(candidate):
             return apply_operations(previous, revisions, candidate, scope=scope, aliases=aliases,
-                                    run_id=self.settings.run_id)
+                                    run_id=self.settings.run_id, policy=self.settings.memory_policy_version)
 
         def reject(error, request, call, raw_ref):
             code = getattr(error, 'code', str(error).split(':', 1)[0])
@@ -286,16 +355,18 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                 applied = execute(proposal)
                 return applied, raw_ref, proposal, None, tuple(requests), tuple(calls), attempts
             except (OperationError, ContractValidationError, DevelopmentReplayError) as exc:
+                if primary_call is None and calls and calls[-1].request_id == request.request_id:
+                    primary_call = calls[-1]
                 failure = reject(exc, request, primary_call, raw_ref)
+                if primary_call and primary_call.status == 'EXTERNAL_OUTCOME_UNKNOWN':
+                    raise
                 code = failure['code']
-                if code == 'QUOTE_OCCURRENCE_AMBIGUOUS' and not locator_attempted:
-                    locator_attempted = True
-                    choices = ambiguous_quote_choices(proposal, aliases)
+                proposal_hash = raw_ref.sha256 if (raw_ref and self.typed) else 'legacy-single-locator'
+                if code == 'QUOTE_OCCURRENCE_AMBIGUOUS' and proposal_hash not in locator_proposals:
+                    locator_proposals.add(proposal_hash)
+                    choices = ambiguous_quote_choices(proposal, aliases, typed=self.typed)
                     locator = self._new_request(bundle, 'LOCATOR_REPAIR', {'ambiguous_quotes': choices},
-                        'Select the intended occurrence from each set of verbatim matches. Return only a JSON object '
-                        'with locators, an array of {operation_index, occurrence} integer pairs. Copy one pair per '
-                        'listed operation. Choose within the supplied source context. Clinical text, source and all '
-                        'other cognitive operations are locked.', 'PDAC21_OPERATION_LOCATOR_REPAIR_V1')
+                                                LOCATOR_PROMPT, 'PDAC21_OPERATION_LOCATOR_REPAIR_V1')
                     locator_call, locator_ref = None, None
                     try:
                         locator_call = call_model(locator)
@@ -306,7 +377,11 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                                   'effective_proposal': corrected}
                         return applied, raw_ref, proposal, repair, tuple(requests), tuple(calls), attempts
                     except (OperationError, ContractValidationError, DevelopmentReplayError) as repair_error:
+                        if locator_call is None and calls and calls[-1].request_id == locator.request_id:
+                            locator_call = calls[-1]
                         failure = reject(repair_error, locator, locator_call, locator_ref)
+                        if locator_call and locator_call.status == 'EXTERNAL_OUTCOME_UNKNOWN':
+                            raise
                         code = failure['code']
                 if attempt == 2:
                     raise
@@ -317,6 +392,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                     'UNKNOWN_OR_WITHHELD_EVIDENCE_REFERENCE': 'Use only visible E or an ADD of a clearly distinct anchored E. Never depend on an uncertain match proposal.',
                     'QUOTE_OCCURRENCE_AMBIGUOUS': 'For the indexed operation, give the correct integer changes.occurrence, or quote a longer unique span.',
                     'QUOTE_NOT_VERBATIM': 'Select a shorter contiguous quote from the specified source span without normalizing punctuation or whitespace.',
+                    'CYCLIC_BELIEF_DEPENDENCIES': 'Remove circular dependencies. Reference only independent premises for each judgment.',
+                    'UNKNOWN_OR_WITHHELD_BELIEF_REFERENCE': 'Use a visible B or an applied B operation with a permitted basis.',
                 }.get(code, '')
                 prompt = (requests[0].messages[0].content + '\nThe previous proposal was rejected. Submit a complete valid batch. '
                           'Use only the supplied sources and object handles. ' + guidance + ' Structural feedback ' + canonical_json(feedback))
@@ -349,11 +426,11 @@ class CognitiveEpisodeRunner(EpisodeRunner):
             input_bindings=(binding(STATE_ROLE, manifest_ref),), patient_id=bundle.replay.patient_id,
             episode_id=self.settings.episode_id, checkpoint_ref=checkpoint, run_id=self.settings.run_id,
             system_version=self.settings.system_version, input_packet_hash=bundle.release.packet_ref.sha256,
-            previous_memory_ref=bundle.replay.previous_memory_ref, memory_policy_version=OPERATION_POLICY,
+            previous_memory_ref=bundle.replay.previous_memory_ref, memory_policy_version=self.settings.memory_policy_version,
             evidence=applied.components['E'], beliefs=applied.components['B'], uncertainties=applied.components['U'],
             update_log=applied.update_log, raw_output_ref=raw_ref, data_origin=bundle.replay.data_origin))
         self._store(memory, memory.object_id, memory.revision_id)
-        execution = {'format': OPERATION_POLICY, 'status': 'APPLIED',
+        execution = {'format': self.settings.memory_policy_version, 'status': 'APPLIED',
                      'input_memory_ref': object_ref(prior).model_dump(mode='json') if prior else None,
                      'output_memory_ref': object_ref(memory).model_dump(mode='json'),
                      'revision_manifest_ref': manifest_ref.model_dump(mode='json'),
@@ -384,7 +461,7 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         return result
 
     def _assess(self, decision, memory):
-        visible_ids, _, _, revisions = self._decision_inputs[memory.content_sha256]
+        visible_ids, _, _, revisions, _ = self._decision_inputs[memory.content_sha256]
         self._store(ASSESSOR, ASSESSOR_REF.artifact_id)
         # Persist the producing commitment before storing its assessment.
         results = []

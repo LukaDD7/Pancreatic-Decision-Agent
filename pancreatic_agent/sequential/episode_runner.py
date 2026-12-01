@@ -110,9 +110,11 @@ def model_usage(calls):
     fields = ('prompt_tokens', 'completion_tokens', 'total_tokens')
     usage = {field: sum(getattr(item.usage, field) for item in calls)
              if all(getattr(item.usage, field) is not None for item in calls) else None for field in fields}
+    known_usage = {field: sum(getattr(item.usage, field) or 0 for item in calls) for field in fields}
     return {'logical_calls': len(calls), 'provider_calls': sum(item.provider_invocation_occurred for item in calls),
             'cache_hits': sum(item.cache_hit for item in calls), 'http_attempts': sum(len(item.attempts) for item in calls),
-            'usage': usage, 'errors': [item.error_code or item.status for item in calls if item.status != 'SUCCESS'],
+            'usage': usage, 'known_usage': known_usage, 'usage_missing_calls': sum(item.usage.total_tokens is None for item in calls),
+            'errors': [item.error_code or item.status for item in calls if item.status != 'SUCCESS'],
             'invocation_ids': [item.invocation_id for item in calls]}
 
 
@@ -312,14 +314,19 @@ class EpisodeRunner(DevelopmentTransitionRunner):
         request = self._request('MEMORY', cp_id, bundle, packet, None, delta, memory_components=components)
         requests, calls = [], []
         for attempt in range(3):
+            call = None
             try:
                 requests.append(request)
-                call = self._call(request)
-                calls.append(call)
+                try:
+                    call = self._call(request)
+                finally:
+                    if self._all_calls and self._all_calls[-1].request_id == request.request_id:
+                        call = self._all_calls[-1]
+                        calls.append(call)
                 memory, patches = self.memory_from_call(cp_id, bundle, call)
                 return memory, tuple(requests), tuple(calls), patches
             except (MemoryUpdateError, ContractValidationError, DevelopmentReplayError) as exc:
-                if attempt == 2:
+                if attempt == 2 or call and call.status == 'EXTERNAL_OUTCOME_UNKNOWN':
                     raise
                 message = str(exc).split(':', 1)[0]
                 self._store({'request_id': request.request_id, 'failure': str(exc)},
@@ -349,7 +356,7 @@ class EpisodeRunner(DevelopmentTransitionRunner):
             locked = prior[item['commitment_id']]
             expected = object_ref(locked).model_dump(mode='json')
             old = locked.model_dump(mode='json')
-            changed = any(item.get(field, old[field]) != old[field] for field in COMMITMENT_FIELDS)
+            changed = any(item.get(field, old.get(field)) != old.get(field) for field in COMMITMENT_FIELDS)
             if changed and item.get('supersedes_commitment_ref') == expected and item.get('revision_reason'):
                 retained.append(item)
             else:
@@ -374,8 +381,12 @@ class EpisodeRunner(DevelopmentTransitionRunner):
             call = None
             try:
                 requests.append(request)
-                call = self._call(request)
-                calls.append(call)
+                try:
+                    call = self._call(request)
+                finally:
+                    if self._all_calls and self._all_calls[-1].request_id == request.request_id:
+                        call = self._all_calls[-1]
+                        calls.append(call)
                 candidate, raw_ref = self._decode_decision(call, bundle)
                 decision = self._build_episode_decision(bundle, memory, candidate, raw_ref)
                 if decision.completeness_receipt.status != 'PASS':
@@ -383,11 +394,11 @@ class EpisodeRunner(DevelopmentTransitionRunner):
                         issue.code for issue in decision.completeness_receipt.issues))
                 return decision, tuple(requests), tuple(calls)
             except (DecisionValidationError, ContractValidationError, DevelopmentReplayError) as exc:
-                message = str(exc).split(':', 1)[0]
+                message = str(exc) if str(exc).startswith('DECISION_INCOMPLETE:') else str(exc).split(':', 1)[0]
                 self._store({'request_id': request.request_id, 'failure': str(exc),
                              'invocation_id': call.invocation_id if call else None},
                             request.request_id + '-validation-failure')
-                if attempt == 2:
+                if attempt == 2 or call and call.status == 'EXTERNAL_OUTCOME_UNKNOWN':
                     raise
                 prompt = request.messages[0].content + '\nYour prior response failed this structural requirement: ' + message
                 if message == 'CONDITION_REVISION_MUST_EXPLICITLY_SUPERSEDE_LOCKED_HASH':
@@ -414,6 +425,9 @@ class EpisodeRunner(DevelopmentTransitionRunner):
     def _resume_model_matches(self, checkpoint):
         return checkpoint.memory.producer.model == self.settings.model
 
+    def _episode_call_budget(self, resumed):
+        return self.settings.max_model_requests
+
     def execute_episode(self, *, resume=None, resume_from=None, checkpoint_limit=None) -> EpisodeRun:
         settings = self.settings
         schedule = episode_schedule(self.harness, settings.patient_id, settings.episode_id)
@@ -421,13 +435,13 @@ class EpisodeRunner(DevelopmentTransitionRunner):
             if not 1 <= checkpoint_limit <= len(schedule):
                 raise DevelopmentReplayError('INVALID_EPISODE_PREFIX_LENGTH')
             schedule = schedule[:checkpoint_limit]
-        self.repository.ensure_run(settings.run_id, settings.patient_id, self.context.purpose,
-                                   max_model_requests=settings.max_model_requests)
         results = {}
         rows = []
         resumed = resume or {}
         if set(resumed) != {row[0] for row in schedule[:len(resumed)]}:
             raise DevelopmentReplayError('EPISODE_RESUME_MUST_BE_A_CONTIGUOUS_PREFIX')
+        self.repository.ensure_run(settings.run_id, settings.patient_id, self.context.purpose,
+                                   max_model_requests=self._episode_call_budget(resumed))
         for cp_id, prior_id, edge in schedule:
             prior = results.get(prior_id)
             self._prior_result = prior

@@ -16,9 +16,14 @@ from pancreatic_agent.contracts.pdac_v21.common import (
 from pancreatic_agent.contracts.pdac_v21.environment import PermittedCitation
 from pancreatic_agent.contracts.pdac_v21.memory_decision import (
     BeliefDimension,
+    CognitiveBelief,
     MemoryUpdate,
 )
 
+from .belief_state import (
+    BELIEF_STATE_DICTIONARY, BELIEF_STATE_POLICY, BELIEF_TYPES, FULL_BELIEF_FIELDS,
+    FULL_UNCERTAINTY_FIELDS, TYPED_CONTEXT_FIELDS,
+)
 from .contracts import canonical_json, canonical_sha256, verify_sealed
 from .memory import _COMPONENTS, MemoryUpdateError
 from .replay import object_ref
@@ -56,6 +61,14 @@ class CognitiveOperations(ContractModel):
     operations: tuple[CognitiveOperation, ...]
 
 
+class BeliefStateOperation(CognitiveOperation):
+    depends_on_belief_ids: tuple[NonEmptyStr, ...] | None = None
+
+
+class BeliefStateOperations(ContractModel):
+    operations: tuple[BeliefStateOperation, ...]
+
+
 class SourceSpan(ContractModel):
     citation_id: NonEmptyStr
     source_id: NonEmptyStr
@@ -80,6 +93,7 @@ class ObjectRevision(ContractModel):
     undeclared_dependency: bool
     acquisition: UAcquisition | None
     refines: ArtifactRef | None
+    belief_dependency_refs: tuple[ArtifactRef, ...] = Field(default=(), exclude_if=lambda refs: not refs)
 
     def ref(self) -> ArtifactRef:
         return artifact_ref(self.object_id, self.revision_id, self.model_dump(mode='json'))
@@ -255,10 +269,51 @@ class WorkingMemory:
     refreshable_beliefs: dict[str, str]
 
 
-def working_memory(memory, revisions, scope, *, reassessments=None) -> WorkingMemory:
+def prior_memory_body(memory, revisions, view, *, typed):
+    if memory is None:
+        return None
+    body = {key: list(values) for key, values in view.body.items()}
+    objects = model_objects(memory)
+    for identity, rev in view.refreshable_beliefs.items():
+        value = objects[identity][1]
+        row = {'belief_id': identity, 'revision': rev, 'dimension': value.dimension.value, 'visibility': 'WITHHELD'}
+        if typed:
+            row['belief_type'] = value.belief_type
+        body['beliefs'].append(row)
+    if typed:
+        body['uncertainties'].extend({'uncertainty_id': identity, 'revision': revisions[identity].revision_id,
+                                     'visibility': 'WITHHELD'}
+                                    for identity in view.redactions if objects[identity][0] == 'U')
+    return body
+
+
+def _remove_withheld_dependents(eligible, revisions, redactions):
+    # A derived object cannot carry text from an unavailable premise, including transitively.
+    while True:
+        withheld = {key for key in eligible if any(ref.artifact_id not in eligible for ref in
+                    (*revisions[key].evidence_revision_refs, *revisions[key].belief_dependency_refs))}
+        if not withheld:
+            return
+        for key in withheld:
+            redactions[key] = 'REFERENCED_COGNITIVE_BASIS_WITHHELD'
+        eligible.difference_update(withheld)
+
+
+def working_memory(memory, revisions, scope, *, reassessments=None, typed=False) -> WorkingMemory:
     groups = {field: [] for field, _, _ in _COMPONENTS.values()}
     visible, redactions, refreshable = set(), {}, {}
-    for identity, (component, value) in model_objects(memory).items():
+    objects = model_objects(memory)
+    if typed:
+        for identity, (_, value) in objects.items():
+            revision = revisions[identity]
+            if revision.undeclared_dependency and revision.origin_checkpoint_ref != scope.release.checkpoint_ref:
+                redactions[identity] = 'UNDECLARED_HISTORICAL_DEPENDENCY'
+            reason = next((scope.status(span) for span in revision.basis if not scope.permits(span)), None)
+            if reason:
+                redactions[identity] = reason
+        eligible = set(objects) - redactions.keys()
+        _remove_withheld_dependents(eligible, revisions, redactions)
+    for identity, (component, value) in objects.items():
         revision = revisions.get(identity)
         if revision is None or revision.value_sha256 != canonical_sha256(value.model_dump(mode='json')):
             raise OperationError('MEMORY_OBJECT_REVISION_MISMATCH')
@@ -291,6 +346,13 @@ def working_memory(memory, revisions, scope, *, reassessments=None) -> WorkingMe
                      if ref.artifact_id in revisions and ref != revisions[ref.artifact_id].ref()]
             if stale:
                 body['basis_evidence_has_new_revision'] = sorted(set(stale))
+            if typed:
+                body['belief_dependencies'] = [
+                    {'belief_id': ref.artifact_id, 'basis_revision': ref.revision_id,
+                     'current_revision': revisions[ref.artifact_id].revision_id,
+                     'has_new_revision': revisions[ref.artifact_id].ref() != ref,
+                     'checkpoint_assessment': (reassessments or {}).get(ref.artifact_id)}
+                    for ref in revision.belief_dependency_refs]
         if component == 'U':
             body['evidence_availability'] = revision.acquisition
         groups[_COMPONENTS[component][0]].append(body)
@@ -306,9 +368,11 @@ class AppliedOperations:
     update_log: tuple[MemoryUpdate, ...]
 
 
-def _payload(operation, old, *, aliases, scope):
+def _payload(operation, old, *, aliases, scope, typed):
     component = operation.component
     changes = dict(operation.changes)
+    if typed and component == 'B' and old is None:
+        changes.setdefault('reason', operation.reason)
     value = old.model_dump(mode='json') if old else {}
     source = None
     acquisition = changes.pop('evidence_availability', None) if component == 'U' else None
@@ -323,9 +387,13 @@ def _payload(operation, old, *, aliases, scope):
     id_field = _COMPONENTS[component][2]
     if id_field in changes or (component == 'B' and 'dictionary_version' in changes):
         raise OperationError('PROGRAM_OWNED_IDENTITY_OR_DICTIONARY')
-    identity_field = {'E': 'reported_clinical_object', 'B': 'dimension', 'U': 'question'}[component]
-    if old and identity_field in changes and changes.pop(identity_field) != value[identity_field]:
-        raise OperationError('IMMUTABLE_CLINICAL_OBJECT_FIELD')
+    identity_fields = {'E': ('reported_clinical_object',), 'B': ('dimension',), 'U': ('question',)}[component]
+    if typed and component == 'B':
+        identity_fields += ('belief_type', 'clinical_scope')
+    if old:
+        for field in identity_fields:
+            if field in changes and changes.pop(field) != value[field]:
+                raise OperationError('IMMUTABLE_CLINICAL_OBJECT_FIELD')
     if component == 'E' and 'permitted_citation_id' in changes and source is None:
         raise OperationError('PROGRAM_OWNED_SOURCE_BINDING')
     if component == 'U' and old:
@@ -350,15 +418,47 @@ def _parse(model, payload, code):
         raise OperationError(code, detail=fields) from exc
 
 
-def apply_operations(previous, previous_revisions, candidate, *, scope, aliases, run_id) -> AppliedOperations:
+def _ordered_operations(operations):
+    indexed = dict(enumerate(operations))
+    evidence = [index for index, op in indexed.items() if op.component == 'E']
+    beliefs = {op.target: index for index, op in indexed.items() if op.component == 'B'}
+    ordered = dict.fromkeys(evidence)
+    pending = set(beliefs.values())
+    while pending:
+        ready = [index for index in sorted(pending) if not any(
+            beliefs.get(dep) in pending for dep in (indexed[index].depends_on_belief_ids or ()))]
+        if not ready:
+            raise OperationError('CYCLIC_BELIEF_DEPENDENCIES')
+        ordered.update(dict.fromkeys(ready))
+        pending.difference_update(ready)
+    ordered.update(dict.fromkeys(index for index in indexed if index not in ordered))
+    return ((index, indexed[index]) for index in ordered)
+
+
+def _validate_belief_graph(revisions):
+    parents = {key: {ref.artifact_id for ref in revision.belief_dependency_refs}
+               for key, revision in revisions.items() if revision.component == 'B'}
+    while parents:
+        roots = {key for key, dependencies in parents.items() if not dependencies}
+        if not roots:
+            raise OperationError('CYCLIC_BELIEF_DEPENDENCIES')
+        parents = {key: deps - roots for key, deps in parents.items() if key not in roots}
+
+
+def apply_operations(previous, previous_revisions, candidate, *, scope, aliases, run_id,
+                     policy=OPERATION_POLICY) -> AppliedOperations:
     """Validate the complete batch before the caller persists any accepted revisions."""
-    operations = _parse(CognitiveOperations, candidate, 'INVALID_OPERATION_CONTRACT').operations
+    typed = policy == BELIEF_STATE_POLICY
+    if policy not in {OPERATION_POLICY, BELIEF_STATE_POLICY} or (previous and previous.memory_policy_version != policy):
+        raise OperationError('OPERATION_POLICY_VERSION_MISMATCH')
+    schema = BeliefStateOperations if typed else CognitiveOperations
+    operations = _parse(schema, candidate, 'INVALID_OPERATION_CONTRACT').operations
     old = model_objects(previous)
     if previous is not None and (previous.run_id != run_id or previous.patient_id != scope.release.patient_id):
         raise OperationError('OPERATION_MEMORY_RUN_OR_PATIENT_MISMATCH')
     if old.keys() != previous_revisions.keys():
         raise OperationError('MISSING_PREVIOUS_OBJECT_REVISION')
-    view = working_memory(previous, previous_revisions, scope)
+    view = working_memory(previous, previous_revisions, scope, typed=typed)
     if len({item.target for item in operations}) != len(operations):
         raise OperationError('MULTIPLE_OPERATIONS_ON_ONE_TARGET')
     values, revisions = dict(old), dict(previous_revisions)
@@ -376,6 +476,13 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
             raise OperationError('UNKNOWN_OR_WITHHELD_EVIDENCE_REFERENCE', detail='Use a visible E or an applied E ADD.')
         return tuple(dict.fromkeys(resolved))
 
+    def belief_refs(ids):
+        resolved = tuple(dict.fromkeys(created.get(key, key) for key in ids))
+        if any(key not in revisions or revisions[key].component != 'B' or not (
+                key in view.ids or key in created.values() or key in logs) for key in resolved):
+            raise OperationError('UNKNOWN_OR_WITHHELD_BELIEF_REFERENCE')
+        return tuple(revisions[key].ref() for key in resolved)
+
     def record(index, op, before, after, status, basis=(), code=None):
         row = {'index': index, 'operation': op.operation, 'component': op.component, 'target': op.target,
                'status': status, 'before_ref': before.ref().model_dump(mode='json') if before else None,
@@ -391,10 +498,16 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
             row['update_id'] = update_id
         rows[index] = row
 
-    for index, op in sorted(enumerate(operations), key=lambda pair: pair[1].component != 'E'):
+    order = _ordered_operations(operations) if typed else sorted(enumerate(operations), key=lambda pair: pair[1].component != 'E')
+    for index, op in order:
         try:
             component, target, operation = op.component, op.target, op.operation
             _, model, id_field = _COMPONENTS[component]
+            dependency_ids = op.depends_on_belief_ids if typed else None
+            if dependency_ids is not None and (component == 'E' or operation == 'RETAIN'):
+                raise OperationError('BELIEF_DEPENDENCIES_REQUIRE_B_OR_U_UPDATE')
+            if typed and component == 'B':
+                model = CognitiveBelief
             add = operation == 'ADD'
             if not op.reason.strip() or (component != 'U' and operation in {'RESOLVE', 'REOPEN'}):
                 raise OperationError('INVALID_OPERATION_REASON_OR_COMPONENT')
@@ -410,7 +523,7 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                 if link and (link not in view.ids or previous_revisions[link].component != component):
                     raise OperationError('MATCH_OR_REFINEMENT_TARGET_NOT_VISIBLE')
             if add:
-                if component == 'B' and previous is not None:
+                if not typed and component == 'B' and previous is not None:
                     raise OperationError('LATER_B_MUST_USE_EXISTING_DIMENSION_SLOT')
                 if not TEMP.fullmatch(target) or op.expected_revision is not None:
                     raise OperationError('ADD_REQUIRES_TEMPORARY_REFERENCE')
@@ -429,19 +542,24 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                 if before.revision_id != op.expected_revision:
                     raise OperationError('STALE_OBJECT_REVISION')
                 identity, previous_value = target, old[target][1]
-                if target not in view.ids and (
-                        target not in view.refreshable_beliefs or operation not in {'REVISE', 'REASSESS'}
-                        or not {'state_value', 'status', 'support_evidence_ids', 'conflict_evidence_ids', 'reason'} <= op.changes.keys()):
-                    raise OperationError('OPERATION_TARGET_OUTSIDE_WORKING_MEMORY')
-            payload, source, acquisition = _payload(op, previous_value, aliases=aliases, scope=scope)
+                if target not in view.ids:
+                    belief_fields = (FULL_BELIEF_FIELDS | TYPED_CONTEXT_FIELDS | {'clinical_scope'}
+                                     if typed else FULL_BELIEF_FIELDS)
+                    refresh_b = component == 'B' and operation in {'REVISE', 'REASSESS'} and belief_fields <= op.changes.keys()
+                    refresh_u = typed and component == 'U' and operation in {'REVISE', 'REASSESS', 'RESOLVE', 'REOPEN'} and FULL_UNCERTAINTY_FIELDS <= op.changes.keys()
+                    if not (refresh_b or refresh_u):
+                        raise OperationError('OPERATION_TARGET_OUTSIDE_WORKING_MEMORY')
+            payload, source, acquisition = _payload(op, previous_value, aliases=aliases, scope=scope, typed=typed)
             payload[id_field] = identity
             if component == 'B':
-                payload['dictionary_version'] = BELIEF_DICTIONARY
+                payload['dictionary_version'] = BELIEF_STATE_DICTIONARY if typed else BELIEF_DICTIONARY
             basis_ids = evidence_ids(op.basis_evidence_ids)
             for field in ('support_evidence_ids', 'conflict_evidence_ids'):
                 if field in payload and (add or field in op.changes or operation not in {'RETAIN', 'REASSESS'}):
                     payload[field] = evidence_ids(payload[field])
             value = _parse(model, payload, 'INVALID_' + component + '_CHANGES')
+            if typed and component == 'B' and value.belief_type not in BELIEF_TYPES[value.dimension.value]:
+                raise OperationError('BELIEF_TYPE_OUTSIDE_S0_DOMAIN')
             refs = tuple(dict.fromkeys((*basis_ids, *getattr(value, 'support_evidence_ids', ()),
                                         *getattr(value, 'conflict_evidence_ids', ()))))
             if any(key not in revisions or revisions[key].component != 'E' for key in refs):
@@ -459,6 +577,10 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                     raise OperationError('NEW_OBSERVATION_OR_SOURCE_VERSION_REQUIRES_SOURCE')
             source = source or (before.source if before else None)
             match = None
+            if typed and add and component == 'B':
+                match = next((key for key, (group, item) in values.items() if group == 'B'
+                              and item.belief_type == value.belief_type
+                              and normalized_label(item.clinical_scope) == normalized_label(value.clinical_scope)), None)
             if add and component == 'U':
                 match = next((key for key, (group, item) in values.items() if group == 'U'
                               and normalized_label(item.question) == normalized_label(value.question)), None)
@@ -466,7 +588,8 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                 match = next((key for key, (group, item) in values.items() if group == 'E'
                               and revisions[key].source.evidence_version_ref == source.evidence_version_ref
                               and item.exact_quote == value.exact_quote
-                              and normalized_label(item.reported_clinical_object) == normalized_label(value.reported_clinical_object)), None)
+                              and normalized_label(item.reported_clinical_object) == normalized_label(value.reported_clinical_object)
+                              and (not typed or scope.same_anchored_span(revisions[key].source, source))), None)
                 if match and (match in view.ids or match in created.values()):
                     existing = revisions[match]
                     old_source = existing.source
@@ -481,20 +604,32 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
             if match:
                 record(index, op, revisions[match], None, 'REVIEW_REQUIRED', code='EXACT_PRIOR_OBJECT_CANDIDATE')
                 continue
-            if operation in {'RETAIN', 'REASSESS'} and not op.changes:
-                if source is None and not refs:
+            if operation in {'RETAIN', 'REASSESS'} and not op.changes and dependency_ids is None:
+                if source is None and not refs and not before.belief_dependency_refs:
                     raise OperationError('REASSESSMENT_REQUIRES_DECLARED_BASIS')
                 record(index, op, before, before, 'APPLIED',
                        tuple(dict.fromkeys(span.citation_id for span in _basis(revisions, refs, source)
                                            if span.citation_id in scope.citations)))
                 continue
-            full_belief = component == 'B' and {'state_value', 'status', 'support_evidence_ids',
-                                                'conflict_evidence_ids', 'reason'} <= op.changes.keys()
-            carry_basis = before and not full_belief and not (component == 'E' and source != before.source)
-            if before and target not in view.ids and not refs:
+            belief_fields = FULL_BELIEF_FIELDS | TYPED_CONTEXT_FIELDS if typed else FULL_BELIEF_FIELDS
+            full_belief = component == 'B' and belief_fields <= op.changes.keys()
+            full_uncertainty = typed and component == 'U' and FULL_UNCERTAINTY_FIELDS <= op.changes.keys()
+            carry_basis = before and not (full_belief or full_uncertainty or (component == 'E' and source != before.source))
+            prior_beliefs = before.belief_dependency_refs if before else ()
+            if before and target not in view.ids and dependency_ids is None and prior_beliefs:
+                raise OperationError('WITHHELD_REFRESH_REQUIRES_EXPLICIT_BELIEF_BASIS')
+            dependencies = belief_refs(dependency_ids) if dependency_ids is not None else prior_beliefs
+            if before and target not in view.ids and not refs and not dependencies:
                 raise OperationError('WITHHELD_BELIEF_REFRESH_REQUIRES_EVIDENCE')
             basis = _basis(revisions, refs, source)
+            referenced = [revisions[ref.artifact_id] for ref in dependencies]
+            if dependency_ids is not None:
+                basis = tuple(dict.fromkeys((*basis, *(span for dep in referenced for span in dep.basis))))
+            elif prior_beliefs:
+                # Old pinned revisions already contributed their spans to before.basis.
+                basis = tuple(dict.fromkeys((*basis, *before.basis)))
             undeclared = (not basis or any(revisions[key].undeclared_dependency for key in refs)
+                          or any(dep.undeclared_dependency for dep in referenced)
                           or bool(carry_basis and before.undeclared_dependency))
             if carry_basis:
                 basis = tuple(dict.fromkeys((*before.basis, *basis)))
@@ -508,6 +643,8 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                 'source': source, 'basis': basis, 'evidence_revision_refs': used_revisions, 'undeclared_dependency': undeclared,
                 'acquisition': acquisition, 'refines': refines,
             }
+            if typed and (dependencies or prior_beliefs):
+                version_fields['belief_dependency_refs'] = dependencies
             same = before and all(getattr(before, key) == item for key, item in version_fields.items()
                                   if key not in {'origin_checkpoint_ref', 'parent_ref'})
             if same and operation == 'REVISE':
@@ -526,9 +663,12 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
         except OperationError as exc:
             raise OperationError(exc.code, index, exc.detail) from exc
 
-    beliefs = [value.dimension for component, value in values.values() if component == 'B']
-    if len(beliefs) != len(BeliefDimension) or set(beliefs) != set(BeliefDimension):
-        raise OperationError('ONE_BELIEF_PER_FROZEN_DIMENSION_REQUIRED')
+    if typed:
+        _validate_belief_graph(revisions)
+    else:
+        beliefs = [value.dimension for component, value in values.values() if component == 'B']
+        if len(beliefs) != len(BeliefDimension) or set(beliefs) != set(BeliefDimension):
+            raise OperationError('ONE_BELIEF_PER_FROZEN_DIMENSION_REQUIRED')
     for identity, (component, _) in old.items():
         if identity not in logs:
             logs[identity] = MemoryUpdate(
@@ -545,10 +685,11 @@ def _basis(revisions, refs, source):
                                 *((source,) if source else ()))))
 
 
-def ambiguous_quote_choices(candidate, aliases):
+def ambiguous_quote_choices(candidate, aliases, *, typed=False):
     """Catalog duplicates for a bounded locator-only retry using permitted text."""
     choices = []
-    for index, operation in enumerate(_parse(CognitiveOperations, candidate, 'INVALID_OPERATION_CONTRACT').operations):
+    schema = BeliefStateOperations if typed else CognitiveOperations
+    for index, operation in enumerate(_parse(schema, candidate, 'INVALID_OPERATION_CONTRACT').operations):
         if operation.component != 'E' or operation.changes.get('occurrence') is not None:
             continue
         alias, quote = operation.changes.get('citation_id'), operation.changes.get('exact_quote')

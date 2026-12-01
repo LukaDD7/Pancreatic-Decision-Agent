@@ -266,7 +266,7 @@ def execute_operation_local_repair(runner, frame, previous_frame, edge, claim, v
     proposal = {'operations': [{'operation': operation, 'component': component, 'target': identity,
         'expected_revision': revisions[identity].revision_id, 'changes': changes,
         'reason': 'Local patch independently verified by ' + verification.object_id}]}
-    applied = apply_operations(original, revisions, proposal, scope=runner._scope(release),
+    applied = apply_operations(original, revisions, proposal, scope=runner._scope(release), policy=original.memory_policy_version,
                                aliases=runner._citation_aliases(release), run_id=original.run_id)
     if applied.components[component][int(index)] != trial_item or any(
             applied.revisions[key] != ref for key, ref in revisions.items() if key != identity):
