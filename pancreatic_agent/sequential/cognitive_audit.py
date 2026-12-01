@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 
 from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef
@@ -9,6 +10,7 @@ from .belief_state import BELIEF_STATE_POLICY
 from .cognitive_commitments import bind_commitment, inspect_commitment, project_commitment
 from .cognitive_episode import DECISION_WIRE_V2, OPERATION_WIRE_V1, OPERATION_WIRE_V2
 from .cognitive_operations import (
+    OperationError,
     SourcePermissions,
     artifact_ref,
     ambiguous_quote_choices,
@@ -22,6 +24,7 @@ from .cognitive_operations import (
 )
 from .contracts import canonical_sha256, verify_sealed
 from .decision import build_decision
+from .historical_evidence import HISTORICAL_OPERATION_WIRE, HISTORICAL_PROFILE, HistoricalDialogue, HistoricalEvidence
 from .replay import object_ref, prepare_replay
 from .transitions import operation_transition_changes
 
@@ -69,35 +72,72 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
     proposal_ref = ArtifactRef.model_validate(execution['proposal_ref'])
     _require(json.loads(artifacts.read(proposal_ref)) == execution['proposal'] and after.memory.raw_output_ref == proposal_ref,
              'AUDIT_RAW_OPERATIONS_BINDING_MISMATCH')
-    locator = execution.get('locator_repair')
-    effective = locator['effective_proposal'] if locator else execution['proposal']
-    rebuild = apply_operations(previous, old_revisions, effective, scope=scope, aliases=aliases,
-                               run_id=after.memory.run_id, policy=policy)
-    _require(rebuild.revisions == revisions and rebuild.update_log == after.memory.update_log
-             and list(rebuild.changes) == execution['changes']
-             and (after.memory.evidence, after.memory.beliefs, after.memory.uncertainties) == tuple(rebuild.components.values()),
-             'AUDIT_EXECUTION_DIFFERS_FROM_SEALED_MEMORY')
-    operation_transition_changes(previous, after.memory, execution)
+    history_execution = execution.get('historical_retrieval')
+    history = None
+    history_refs = iter(())
+    if history_execution is not None:
+        _require(typed and set(history_execution) == {'profile', 'call_refs'}
+                 and history_execution['profile'] == HISTORICAL_PROFILE, 'AUDIT_HISTORY_PROFILE_MISMATCH')
+        history = HistoricalDialogue(HistoricalEvidence(harness, scope, after.memory.episode_id))
+        history_refs = iter(history_execution['call_refs'])
+    memory_contract = HISTORICAL_OPERATION_WIRE if history else OPERATION_WIRE_V2 if typed else OPERATION_WIRE_V1
+
+    def locator_aliases():
+        return {**aliases, **{key: value.citation for key, value in history.citations.items()}} if history else aliases
+
     task_keys = {'management_goal', 'assessment_purpose', 'time_boundary', 'time_boundary_raw',
                  'time_boundary_status', 'time_boundary_precision', 'task_scope', 'task_next_key_step'}
     task = {key: packet['task'][key] for key in task_keys}
     memory_requests, decision_requests, locator_calls = [], [], {}
+    history_call_count = 0
     _require(len(after.calls) == len(after.requests), 'AUDIT_PROVIDER_REQUEST_RECEIPTS_MISSING')
     for request, call in zip(after.requests, after.calls, strict=True):
         _require(call.request_id == request.request_id and call.request_sha256 == canonical_sha256(request.model_dump(mode='json'))
-                 and not request.tools and not call.cache_hit and call.provider_invocation_occurred,
+                 and not call.cache_hit and call.provider_invocation_occurred,
                  'AUDIT_ACTUAL_WIRE_OR_PROVIDER_BINDING_MISMATCH')
+        _require(tuple(msg.role for msg in request.messages[:2]) == ('system', 'user')
+                 and all(not msg.tool_call_id and not msg.name for msg in request.messages[:2]),
+                 'AUDIT_UNEXPECTED_REQUEST_ENVELOPE')
+        if history and request.output_contract == memory_contract:
+            try:
+                history.authorize(request)
+            except OperationError as exc:
+                raise CognitiveAuditError('AUDIT_HISTORY_REQUEST_OUTSIDE_WHITELIST') from exc
+        else:
+            _require(len(request.messages) == 2 and not request.tools and request.tool_choice is None
+                     and not call.tool_calls and call.status != 'TOOL_CALLS', 'AUDIT_TOOL_OUTSIDE_MEMORY_WHITELIST')
         visible = json.loads(request.messages[1].content)
         if request.output_contract == 'PDAC21_OPERATION_LOCATOR_REPAIR_V1':
-            choices = ambiguous_quote_choices(memory_requests[-1].parsed_json, aliases, typed=typed)
+            choices = ambiguous_quote_choices(memory_requests[-1].parsed_json, locator_aliases(), typed=typed)
             _require(choices and visible == {'ambiguous_quotes': choices}, 'AUDIT_LOCATOR_SCOPE_CHANGED')
             locator_calls[request.request_id] = call
             continue
         _require(visible.get('task') == task, 'AUDIT_UNEXPECTED_TASK_INPUT')
-        if request.output_contract == (OPERATION_WIRE_V2 if typed else OPERATION_WIRE_V1):
+        if request.output_contract == memory_contract:
             _require(visible == {'task': task, 'permitted_citations': sources, 'previous_memory': previous_body},
                      'AUDIT_MEMORY_REQUEST_HAS_UNAUTHORIZED_CONTENT')
+            _require(not decision_requests, 'AUDIT_MEMORY_REQUEST_AFTER_DECISION')
             memory_requests.append(call)
+            if history and call.status == 'TOOL_CALLS':
+                try:
+                    results = history.receive(request, call)
+                except OperationError as exc:
+                    _require(any(row['request_id'] == request.request_id and row['code'] == exc.code
+                                 for row in execution['operation_attempts']), 'AUDIT_UNRECORDED_TOOL_REJECTION')
+                    continue
+                for index, result in enumerate(results, 1):
+                    pointer = next(history_refs, None)
+                    _require(pointer is not None, 'AUDIT_HISTORICAL_CALL_RECEIPT_MISSING')
+                    ref = ArtifactRef.model_validate(pointer)
+                    _require(ref.artifact_id == f'{call.invocation_id}-historical-tool-{index}', 'AUDIT_HISTORICAL_CALL_ID_MISMATCH')
+                    recorded = json.loads(artifacts.read(ref))
+                    when = recorded.pop('observed_at', None)
+                    _require(isinstance(when, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})', when)
+                             and recorded == {**result, 'checkpoint_ref': release.checkpoint_ref.model_dump(mode='json'),
+                                 'request_id': request.request_id, 'invocation_id': call.invocation_id,
+                                 'provider_usage': call.usage.model_dump(mode='json'), 'local_provider_calls': 0,
+                                 'monetary_charge_status': 'NOT_REPORTED'}, 'AUDIT_HISTORICAL_CALL_RECEIPT_MISMATCH')
+                    history_call_count += 1
         elif request.output_contract == (DECISION_WIRE_V2 if typed else 'PDAC21_DECISION_CANDIDATE_V1'):
             expected = {'task': task, 'action_space': packet['action_space'], 'current_memory': projected.body,
                         'condition_commitments': expected_history,
@@ -110,10 +150,20 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
             decision_requests.append(call)
         else:
             raise CognitiveAuditError('AUDIT_UNEXPECTED_MODEL_STAGE')
+    _require(next(history_refs, None) is None, 'AUDIT_UNMATCHED_HISTORICAL_CALL_RECEIPT')
     _require(memory_requests and decision_requests and memory_requests[-1].parsed_json == execution['proposal']
              and memory_requests[-1].raw_content_sha256 == proposal_ref.sha256
              and decision_requests[-1].raw_content_sha256 == after.plan.raw_output_ref.sha256,
              'AUDIT_LOCKED_OUTPUT_DOES_NOT_MATCH_PROVIDER_RESPONSE')
+    locator = execution.get('locator_repair')
+    effective = locator['effective_proposal'] if locator else execution['proposal']
+    rebuild = apply_operations(previous, old_revisions, effective, scope=scope, aliases=aliases,
+                               historical_aliases=history.citations if history else None, run_id=after.memory.run_id, policy=policy)
+    _require(rebuild.revisions == revisions and rebuild.update_log == after.memory.update_log
+             and list(rebuild.changes) == execution['changes']
+             and (after.memory.evidence, after.memory.beliefs, after.memory.uncertainties) == tuple(rebuild.components.values()),
+             'AUDIT_EXECUTION_DIFFERS_FROM_SEALED_MEMORY')
+    operation_transition_changes(previous, after.memory, execution)
     if typed and (before is None or transition is not None):
         replay = prepare_replay(after.replay, release, packet_sha256=packet['packet_sha256'], previous_memory=previous,
                                 previous_decision=before.plan if before else None,
@@ -133,7 +183,7 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
         _require(locator_call.raw_content_sha256 == locator_ref.sha256
                  and json.loads(artifacts.read(locator_ref)) == locator_call.parsed_json
                  and bind_quote_occurrences(execution['proposal'], locator_call.parsed_json,
-                     ambiguous_quote_choices(execution['proposal'], aliases, typed=typed)) == effective,
+                     ambiguous_quote_choices(execution['proposal'], locator_aliases(), typed=typed)) == effective,
                  'AUDIT_LOCATOR_CHANGED_CLINICAL_OPERATION')
     for failure in execution['operation_attempts']:
         ref = ArtifactRef.model_validate(failure['ref'])
@@ -148,6 +198,7 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
         _require(row['dependencies'] == inspect_commitment(item, after.memory, revisions, projected.ids, artifacts.read)
                  and assessment['status'] == 'UNDETERMINED', 'AUDIT_COMMITMENT_ASSESSMENT_CHANGED')
     return {'checkpoint_id': cp, 'status': 'PASS', 'memory_requests': len(memory_requests),
+            **({'historical_tool_calls': history_call_count} if history else {}),
             'decision_requests': len(decision_requests), 'locator_repair_requests': len(locator_calls), 'permission_withholding': dict(Counter(prior.redactions.values())),
             'operation_counts': dict(Counter(row['operation'] for row in execution['changes'] if row['status'] == 'APPLIED')),
             'pending_count': sum(row['status'] == 'REVIEW_REQUIRED' for row in execution['changes']),

@@ -43,7 +43,12 @@ class BudgetedAdapter:
 
     async def send_once(self, request):
         # UTF-8 bytes plus message overhead conservatively reserve prompt capacity.
-        reserve = sum(len(item.content.encode('utf-8')) + 64 for item in request.messages) + request.max_output_tokens + 512
+        if request.tools:
+            wire_context = [request.tools, [item.model_dump(mode='json', exclude_none=True) for item in request.messages]]
+            prompt_capacity = len(canonical_json(wire_context).encode('utf-8')) + 64 * len(request.messages)
+        else:
+            prompt_capacity = sum(len((item.content or '').encode('utf-8')) + 64 for item in request.messages)
+        reserve = prompt_capacity + request.max_output_tokens + 512
         if self.used >= self.budget.provider_calls or self.reserved + reserve > self.budget.token_reservation:
             raise RSIError('TECHNICAL_RSI_BUDGET_EXHAUSTED')
         self.used += 1
@@ -297,7 +302,14 @@ def critic_and_verify(runner, episode, condition, *, component, checkpoint_index
 
 
 def strategy_version(runner, text, stage):
-    ref = runner._store({'content': text, 'component': PROMPT_PATH}, 'TECH-PROMPT-' + canonical_sha256(text)[:24], stage)
+    body = {'content': text, 'component': PROMPT_PATH}
+    identity = canonical_sha256(text)
+    if getattr(runner, 'historical_retrieval', False):
+        from .historical_evidence import HISTORICAL_PROFILE
+
+        body['historical_retrieval'] = HISTORICAL_PROFILE
+        identity = canonical_sha256(body)
+    ref = runner._store(body, 'TECH-PROMPT-' + identity[:24], stage)
     return StrategyVersion(text, ref)
 
 
@@ -327,6 +339,11 @@ def generate_candidate(runner, parent, supported, condition, budget, *, cognitiv
         instruction += (' The target component is Memory evidence selection and novelty classification. The strategy can read '
                         'current permitted sources and authorized prior Memory objects. Preserve relevant observations. '
                         'The acceptance behavior should be inspectable from operation records and independent source permissions.')
+    history_enabled = cognitive and getattr(runner, 'historical_retrieval', False)
+    if history_enabled:
+        instruction += (' The Memory agent can also call retrieve_historical_evidence under fixed source permissions. '
+                        'A reusable strategy may guide when to call, what to query, or how to use a returned source. '
+                        'Leave the tool requirements and call budget fixed.')
     _, result = _request(runner, 'PDAC21_TECH_LEARNING_UNIT', instruction,
         {'verified_defect_categories': cards})
     body = result.parsed_json
@@ -354,7 +371,9 @@ def generate_candidate(runner, parent, supported, condition, budget, *, cognitiv
         'Preserve compatible instructions from the parent. Do not change the model, output schema, source policy, '
         'or evaluation. Add a concrete response check rather than a vague instruction.' + (
         ' Keep the change to evidence selection and novelty classification. Use no more than a short paragraph. '
-        'The model can use only the legal current and prior inputs supplied to it.' if cognitive else ''),
+        'The model can use only the legal current and prior inputs supplied to it.' if cognitive else '') + (
+        ' You may guide use of retrieve_historical_evidence without changing its permission scope, limits or interface.'
+        if history_enabled else ''),
         {'parent_memory_prompt_addon': parent.content, 'learning_unit': public})
     body = output.parsed_json
     if set(body) != {'new_prompt', 'hypothesis'}:

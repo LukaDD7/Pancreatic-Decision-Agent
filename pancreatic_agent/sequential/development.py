@@ -295,7 +295,7 @@ class DevelopmentTransitionRunner:
             output_contract="PDAC21_" + stage + "_CANDIDATE_V1",
         )
 
-    def _call(self, request: ModelRequest) -> ModelCallResult:
+    def _call(self, request: ModelRequest, *, allow_tool_calls: bool = False) -> ModelCallResult:
         if self._call_count and self.settings.inter_request_delay_seconds > 0:
             time.sleep(self.settings.inter_request_delay_seconds)
         self._call_count += 1
@@ -303,6 +303,8 @@ class DevelopmentTransitionRunner:
         result = _invoke_sync(self.gateway, request, self.context)
         self._store(result, result.invocation_id, revision_id="model-result")
         self._record_call(result)
+        if result.status == "TOOL_CALLS" and allow_tool_calls:
+            return result
         if result.status != "SUCCESS" or result.parsed_json is None:
             raise DevelopmentReplayError("MODEL_CALL_NOT_SUCCESSFUL:" + result.status)
         return result

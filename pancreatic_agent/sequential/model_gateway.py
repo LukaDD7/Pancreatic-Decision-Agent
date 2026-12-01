@@ -10,6 +10,7 @@ from typing import Any, Protocol
 import openai
 
 from pancreatic_agent.contracts.pdac_v21.common import (
+    FunctionToolCall,
     HTTPAttempt,
     InvocationContext,
     ModelCallResult,
@@ -35,6 +36,7 @@ class ProviderObservation:
     http_status: int | None = None
     retryable: bool = False
     outcome_unknown: bool = False
+    tool_calls: tuple[FunctionToolCall, ...] = ()
 
 
 class ProviderAdapter(Protocol):
@@ -146,6 +148,16 @@ class UnifiedModelGateway:
                 final = self._result(request.request_id, invocation_id, request_hash,
                                      "EXTERNAL_OUTCOME_UNKNOWN", observation, attempts)
                 break
+            if observation.status in {"SUCCESS", "TOOL_CALLS"} and (observation.tool_calls or observation.finish_reason == "tool_calls"):
+                permitted = bool(observation.tool_calls and request.tools and request.tool_choice != "none")
+                observation = ProviderObservation(**{**observation.__dict__, "parsed_json": None,
+                    "status": "TOOL_CALLS" if permitted else "FAILED",
+                    "error_code": None if permitted else "UNEXPECTED_PROVIDER_TOOL_CALLS"})
+                attempts.append(HTTPAttempt(attempt=attempt_number, status="SUCCESS",
+                                            reason_code=observation.error_code, http_status=observation.http_status))
+                final = self._result(request.request_id, invocation_id, request_hash,
+                                     observation.status, observation, attempts)
+                break
             if observation.status == "SUCCESS":
                 parsed, parse_error = _parse_provider_json(observation.raw_content)
                 observation = ProviderObservation(**{**observation.__dict__, "parsed_json": parsed,
@@ -170,6 +182,7 @@ class UnifiedModelGateway:
                 "request_id": request.request_id, "invocation_id": invocation_id,
                 "raw_content": final.raw_content, "raw_content_sha256": final.raw_content_sha256,
                 "provider_request_id": final.provider_request_id,
+                **({"tool_calls": [tool.model_dump(mode="json") for tool in final.tool_calls]} if final.tool_calls else {}),
             }, artifact_id=invocation_id + "-raw", revision_id="1")
         if self.repository is not None:
             self.repository.finish_model_invocation(invocation_id, final.status,
@@ -185,7 +198,7 @@ class UnifiedModelGateway:
         return ModelCallResult(request_id=request_id, invocation_id=invocation_id,
             request_sha256=request_hash, status=status, raw_content=raw,
             raw_content_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest() if raw is not None else None,
-            parsed_json=observation.parsed_json, refusal=observation.refusal,
+            parsed_json=observation.parsed_json, tool_calls=observation.tool_calls, refusal=observation.refusal,
             finish_reason=observation.finish_reason, provider_request_id=observation.provider_request_id,
             usage=observation.usage, attempts=tuple(attempts), error_code=observation.error_code)
 
@@ -229,6 +242,8 @@ class OpenAISDKAdapter:
         }
         if request.tools:
             kwargs["tools"] = list(request.tools)
+            if request.tool_choice is not None:
+                kwargs["tool_choice"] = request.tool_choice
         if self.thinking:
             kwargs["extra_body"] = {"thinking": {"type": self.thinking}}
         if request.response_mode == "JSON_SCHEMA":
@@ -264,8 +279,11 @@ class OpenAISDKAdapter:
             return ProviderObservation(status="FAILED", raw_content=content, finish_reason=finish,
                                        provider_request_id=getattr(response, "id", None), usage=measured,
                                        error_code="OUTPUT_TRUNCATED")
-        return ProviderObservation(status="SUCCESS", raw_content=content, finish_reason=finish,
-                                   provider_request_id=getattr(response, "id", None), usage=measured)
+        tool_calls = tuple(FunctionToolCall.model_validate(tool.model_dump(include={"id", "type", "function"}))
+                           for tool in (getattr(message, "tool_calls", None) or ()))
+        return ProviderObservation(status="TOOL_CALLS" if tool_calls else "SUCCESS", raw_content=content,
+                                   finish_reason=finish, provider_request_id=getattr(response, "id", None),
+                                   usage=measured, tool_calls=tool_calls)
 
 
 class LegacyTransportAdapter:

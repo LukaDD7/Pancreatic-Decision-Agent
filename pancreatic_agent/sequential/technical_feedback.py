@@ -63,7 +63,8 @@ def _finding(code, subject, path, *, longitudinal=False, dependent_paths=()):
 
 
 def _technical_rows(memory, release, previous=None, *, observations=None, ledger=None, task=None,
-                    commitments=(), previous_release=None, citation_catalog=None, operation_execution=None):
+                    commitments=(), previous_release=None, citation_catalog=None, operation_execution=None,
+                    verified_historical_spans=None):
     permitted = {item.citation_id: item for item in release.permitted_citations}
     evidence_ids = {item.model_evidence_id for item in memory.evidence}
     observation_ids = observations or {}
@@ -94,6 +95,9 @@ def _technical_rows(memory, release, previous=None, *, observations=None, ledger
         key = item.model_evidence_id
         field = f'/evidence/{index}'
         citation = permitted.get(item.permitted_citation_id)
+        bound_history = (verified_historical_spans or {}).get(key)
+        if citation is None and bound_history and bound_history.citation_id == item.permitted_citation_id:
+            citation = bound_history
         unchanged = previous_evidence.get(key) == item
         if limits.get(item.permitted_citation_id) == 'FUTURE_INFORMATION':
             yield _finding('VERIFIED_FUTURE_CITATION', key, field + '/permitted_citation_id',

@@ -66,6 +66,7 @@ def restore_prefix(harness, source, run_id, schedule, destination, *, decision_a
         refs = [frame.memory.raw_output_ref, frame.plan.raw_output_ref,
                 ArtifactRef.model_validate(execution['execution_ref']),
                 *(ArtifactRef.model_validate(item['assessment_ref']) for item in frame.condition_assessments)]
+        refs.extend(ArtifactRef.model_validate(ref) for ref in execution.get('historical_retrieval', {}).get('call_refs', ()))
         if execution.get('locator_repair'):
             refs.append(ArtifactRef.model_validate(execution['locator_repair']['raw_locator_ref']))
         for attempt in execution['operation_attempts']:

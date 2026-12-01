@@ -16,6 +16,7 @@ from pancreatic_agent.sequential.cognitive_verification import POLICY as FACT_PO
 from pancreatic_agent.sequential.contracts import canonical_json, canonical_sha256
 from pancreatic_agent.sequential.critic import require_supported_verification
 from pancreatic_agent.sequential.episode_runner import model_usage
+from pancreatic_agent.sequential.historical_evidence import HISTORICAL_PROFILE, HISTORICAL_S0
 from pancreatic_agent.sequential.persistence import ArtifactRepository, PersistenceError, RunRepository
 from pancreatic_agent.sequential.replay import object_ref
 from pancreatic_agent.sequential.technical_feedback import Finding
@@ -60,10 +61,13 @@ def _runner(root, harness, episode_id, case_id, args, provider, adapter, provena
     root.mkdir(mode=0o700, exist_ok=False)
     repo = RunRepository(root / 'runs.sqlite3', ArtifactRepository(root / 'artifacts'))
     run_id = 'COGNITIVE-EVOLUTION-' + canonical_sha256(str(root.resolve()))[:20]
+    historical = getattr(args, 'historical_retrieval', False)
+    system_version = HISTORICAL_S0 + '-' + version if historical else 'PDAC21-belief-state-' + version
     settings = live_settings(provider, run_id, case_id, episode_id, args, provenance, condition=condition,
-                             system_version='PDAC21-belief-state-' + version)
+                             system_version=system_version)
     settings = replace(settings, memory_policy_version=BELIEF_STATE_POLICY)
-    return CognitiveEpisodeRunner(harness, settings, repo, adapter, purpose=purpose, memory_strategy=strategy)
+    return CognitiveEpisodeRunner(harness, settings, repo, adapter, purpose=purpose, memory_strategy=strategy,
+                                  historical_retrieval=historical)
 
 
 def _acceptance_arm(root, harness, episode_id, case_id, args, provider, adapter, provenance, version, condition):
@@ -106,7 +110,8 @@ def execute(args):
               'heldout_packet_sha256': [heldout.development_release(cp)[0].packet_ref.sha256 for cp, _, _ in schedule[:args.heldout_checkpoints]],
               'learning_scope': 'S_long_TECHNICAL_D_evo', 'heldout_scope': 'D_accept_PRIVATE_EVALUATOR',
               'same_settings': {'model': provider.model, 'thinking': provider.thinking, 'delay': args.delay,
-                                'timeout': args.timeout, 'max_output_tokens': args.max_output_tokens, 'max_calls': args.max_calls},
+                                'timeout': args.timeout, 'max_output_tokens': args.max_output_tokens, 'max_calls': args.max_calls,
+                                **({'historical_retrieval': HISTORICAL_PROFILE} if getattr(args, 'historical_retrieval', False) else {})},
               'provenance': provenance, 'feedback_comparison_sha256': canonical_sha256(comparison)}
     _write_private(args.output / 'fixed_acceptance.json', policy)
     modifier = _runner(args.output / 'modifier', source_harness, frames[0].memory.episode_id, source_id, args, provider,
@@ -168,6 +173,7 @@ def main(argv=None):
     parser.add_argument('--max-output-tokens', type=int, default=16000)
     parser.add_argument('--delay', type=float, default=1)
     parser.add_argument('--timeout', type=float, default=300)
+    parser.add_argument('--historical-retrieval', action='store_true', help='Use the same historical tool profile for parent and candidate.')
     args = parser.parse_args(argv)
     os.umask(0o077)
     print(execute(args)['status'])

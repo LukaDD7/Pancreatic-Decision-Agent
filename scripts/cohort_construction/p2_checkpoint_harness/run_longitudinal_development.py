@@ -10,6 +10,7 @@ from pancreatic_agent.sequential.cognitive_operations import OPERATION_POLICY
 from pancreatic_agent.sequential.contracts import canonical_json
 from pancreatic_agent.sequential.development import DevelopmentReplaySettings
 from pancreatic_agent.sequential.episode_harness import EpisodeHarness
+from pancreatic_agent.sequential.historical_evidence import HISTORICAL_PROFILE, HISTORICAL_S0
 from pancreatic_agent.sequential.episode_runner import (
     EpisodeRunner,
     episode_schedule,
@@ -75,7 +76,7 @@ def main(argv=None):
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--resume', type=Path, help='Patient directory of an interrupted episode replay')
-    parser.add_argument('--memory-method', choices=('operations', 'operations-v1', 'snapshot', 'legacy-snapshot'))
+    parser.add_argument('--memory-method', choices=('operations', 'operations-history', 'operations-v1', 'snapshot', 'legacy-snapshot'))
     parser.add_argument('--decision-access', choices=('mediated', 'augmented'), default='mediated')
     parser.add_argument('--checkpoint-limit', type=int, help='Replay this many checkpoints from the original first CP')
     parser.add_argument('--decision-counterfactual', type=int, help='Repeat Decision at this 1-based CP with the other source-access condition')
@@ -105,16 +106,19 @@ def main(argv=None):
                 manifest = args.resume / 'episode_receipt.json'
                 source_manifest = _load(manifest if manifest.exists() else args.resume / 'preflight.json')
             saved_policy = source_manifest.get('cognitive_memory_policy')
-            method = args.memory_method or ({BELIEF_STATE_POLICY: 'operations', OPERATION_POLICY: 'operations-v1'}
-                                            .get(saved_policy, 'legacy-snapshot' if args.resume else 'operations'))
+            saved_method = ({BELIEF_STATE_POLICY: 'operations', OPERATION_POLICY: 'operations-v1'}
+                            .get(saved_policy, 'legacy-snapshot' if args.resume else 'operations'))
+            method = args.memory_method or ('operations-history' if source_manifest.get('historical_retrieval') else saved_method)
+            historical = method == 'operations-history'
             if args.resume and method == 'snapshot':
                 raise ValueError('RESUME_REQUIRES_OPERATIONS_OR_LEGACY_SNAPSHOT')
             if args.decision_counterfactual is not None and method == 'legacy-snapshot':
                 raise ValueError('COUNTERFACTUAL_REQUIRES_OPERATIONS_OR_SNAPSHOT')
-            policy = {'operations': BELIEF_STATE_POLICY, 'operations-v1': OPERATION_POLICY}.get(method)
+            policy = {'operations': BELIEF_STATE_POLICY, 'operations-history': BELIEF_STATE_POLICY, 'operations-v1': OPERATION_POLICY}.get(method)
             run_id = source_manifest.get('run_id') or (
                 (args.resume.parent.name if args.resume else args.output.name) + '-' + case_id)
-            preflight = {'case_id': case_id, 'episode_id': episode_id, 'run_id': run_id, 'cognitive_memory_policy': policy, 'schedule': [
+            preflight = {'case_id': case_id, 'episode_id': episode_id, 'run_id': run_id, 'cognitive_memory_policy': policy,
+                **({'historical_retrieval': HISTORICAL_PROFILE} if historical else {}), 'schedule': [
                 {'cp': cp, 'parent': prior, 'edge': edge.relation_type if edge else None}
                 for cp, prior, edge in schedule], 'execution_provenance': provenance}
             _write_private(root / 'preflight.json', preflight)
@@ -134,9 +138,9 @@ def main(argv=None):
                 memory_method = 'OPERATIONS' if policy else 'SNAPSHOT'
                 settings = replace(settings, condition=memory_method + '-' + access,
                                    memory_policy_version=policy or settings.memory_policy_version,
-                                   system_version='PDAC21-belief-state-S0' if method == 'operations' else settings.system_version)
+                                   system_version=HISTORICAL_S0 if historical else 'PDAC21-belief-state-S0' if method == 'operations' else settings.system_version)
                 runner = CognitiveEpisodeRunner(harness, settings, repo, new_adapter(provider),
-                    memory_method=memory_method, decision_access=access, progress=progress)
+                    memory_method=memory_method, decision_access=access, progress=progress, historical_retrieval=historical)
             resume = {}
             if args.resume and policy:
                 from .resume_cognitive_episode import restore_prefix

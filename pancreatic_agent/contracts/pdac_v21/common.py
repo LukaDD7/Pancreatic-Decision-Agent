@@ -173,17 +173,42 @@ class TaskContract(VersionedObject):
         return self
 
 
+class FunctionToolArguments(ContractModel):
+    name: NonEmptyStr = Field(description="模型请求的函数名称。")
+    arguments: str = Field(description="供应商原样返回的参数字符串，由调用方校验。")
+
+
+class FunctionToolCall(ContractModel):
+    id: NonEmptyStr = Field(description="供应商分配的工具调用身份。")
+    type: Literal["function"] = "function"
+    function: FunctionToolArguments
+
+
 class ModelMessage(ContractModel):
     role: Literal["system", "user", "assistant", "tool"] = Field(description="OpenAI兼容消息角色。")
-    content: NonEmptyStr = Field(description="实际发送文本。")
+    content: str | None = Field(description="实际发送文本；模型只请求工具时可为null。")
     name: NonEmptyStr | None = Field(default=None, description="可选工具或参与者名称。")
     tool_call_id: NonEmptyStr | None = Field(default=None, description="工具响应对应调用身份。")
+    tool_calls: tuple[FunctionToolCall, ...] = Field(default=(), exclude_if=lambda calls: not calls,
+        description="模型原始函数调用，按供应商返回顺序保存。")
+
+    @model_validator(mode="after")
+    def consistent_message(self):
+        if self.tool_calls and self.role != "assistant":
+            raise ValueError("Only assistant messages can request tool calls")
+        if not self.content and not self.tool_calls:
+            raise ValueError("Model messages require content or assistant tool calls")
+        if self.role == "tool" and not self.tool_call_id:
+            raise ValueError("Tool responses require the matching call ID")
+        return self
 
 
 class ModelRequest(ContractModel):
     request_id: NonEmptyStr = Field(description="请求稳定身份。")
     messages: tuple[ModelMessage, ...] = Field(min_length=1, description="准确模型输入消息。")
     tools: tuple[dict[str, Any], ...] = Field(default=(), description="获准工具定义；发送前另做JSON安全检查。")
+    tool_choice: Literal["auto", "none"] | None = Field(default=None, exclude_if=lambda mode: mode is None,
+        description="显式的函数调用模式；无工具的旧请求保持原有序列化。")
     model: NonEmptyStr = Field(description="请求模型。")
     temperature: float = Field(default=0, ge=0, le=2, description="采样温度。")
     max_output_tokens: int = Field(gt=0, description="输出token上限。")
@@ -221,10 +246,12 @@ class ModelCallResult(ContractModel):
     request_id: NonEmptyStr = Field(description="对应ModelRequest身份。")
     invocation_id: NonEmptyStr = Field(description="调用回执身份。")
     request_sha256: Sha256 = Field(description="准确请求规范hash。")
-    status: Literal["SUCCESS", "REFUSED", "FAILED", "PARSE_ERROR", "PROVIDER_ERROR", "BUDGET_EXHAUSTED", "EXTERNAL_OUTCOME_UNKNOWN"] = Field(description="技术调用结果。")
+    status: Literal["SUCCESS", "TOOL_CALLS", "REFUSED", "FAILED", "PARSE_ERROR", "PROVIDER_ERROR", "BUDGET_EXHAUSTED", "EXTERNAL_OUTCOME_UNKNOWN"] = Field(description="技术调用结果。")
     raw_content: str | None = Field(description="供应商可见原始输出；无输出为null。")
     raw_content_sha256: Sha256 | None = Field(description="原始输出UTF-8字节hash；无输出为null。")
     parsed_json: dict[str, Any] | None = Field(description="严格JSON解析结果；不是对象或失败为null。")
+    tool_calls: tuple[FunctionToolCall, ...] = Field(default=(), exclude_if=lambda calls: not calls,
+        description="模型返回的原始函数调用；任何本地执行需另行核验。")
     refusal: NonEmptyStr | None = Field(description="供应商拒绝原因；无拒绝为null。")
     finish_reason: NonEmptyStr | None = Field(description="供应商完成原因；未知为null。")
     provider_request_id: NonEmptyStr | None = Field(description="供应商请求ID；未提供为null。")
@@ -238,6 +265,8 @@ class ModelCallResult(ContractModel):
     def consistent_payload(self):
         if self.status == "SUCCESS" and (self.raw_content is None or self.parsed_json is None):
             raise ValueError("SUCCESS requires raw content and parsed object")
+        if self.status == "TOOL_CALLS" and (not self.tool_calls or self.parsed_json is not None):
+            raise ValueError("TOOL_CALLS requires calls and no final JSON result")
         if self.status == "EXTERNAL_OUTCOME_UNKNOWN" and self.usage.status != "UNKNOWN":
             raise ValueError("Unknown external outcome cannot assert usage")
         return self

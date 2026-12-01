@@ -13,6 +13,8 @@ from pancreatic_agent.contracts.pdac_v21.common import (
 from pancreatic_agent.contracts.pdac_v21.memory_decision import DecisionPlan
 from pancreatic_agent.sequential.cognitive_audit import verify_operation_checkpoint
 from pancreatic_agent.sequential.cognitive_operations import (
+    SourcePermissions,
+    read_revisions,
     source_handle,
     source_segments,
 )
@@ -131,10 +133,16 @@ def audit_episode(migration, source, output, *, critic_checkpoint=None):
             raise ValueError('AUDIT_EPISODE_PREFIX_MISMATCH')
         prior = by_cp.get(parent)
         row = verify_operation_checkpoint(harness, prior, frame, artifacts, receipt['decision_access'], transition=edge)
+        verified_history = None
+        if frame.operation_execution.get('historical_retrieval'):
+            scope = SourcePermissions(frame.release, harness.get_snapshot(cp)['snapshot'], harness.evidence_ledger(case_id))
+            verified_history = {key: item.source for key, item in read_revisions(frame.memory, artifacts.read).items()
+                                if item.source and item.source.historical_checkpoint_ref and scope.permits(item.source)}
         findings = scan(frame.memory, frame.release, previous=prior.memory if prior else None,
             previous_release=prior.release if prior else None, operation_execution=frame.operation_execution,
             observations=harness.citation_observations(case_id), ledger=harness.evidence_ledger(case_id),
-            citation_catalog=harness.citation_catalog(case_id), task=harness.get_task(cp)['task'], commitments=frame.commitments)
+            citation_catalog=harness.citation_catalog(case_id), task=harness.get_task(cp)['task'], commitments=frame.commitments,
+            verified_historical_spans=verified_history)
         row['verifier_findings'] = [{**item.__dict__, 'defect_class': item.defect_class} for item in findings]
         rows.append(row)
     audit = {'status': 'PASS', 'checkpoints': rows, 'clinical_review_status': 'NOT_REVIEWED'}

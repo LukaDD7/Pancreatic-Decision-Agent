@@ -110,7 +110,7 @@ class EpisodeHarness:
             if citation is None:
                 raise EpisodeHarnessError("PERMITTED_CITATION_NOT_ACCESSIBLE:" + cp_id)
             actual_hash = canonical_sha256(citation.model_dump(mode="json"))
-            if actual_hash != entry.permitted_citation_ref.sha256:
+            if actual_hash != entry.permitted_citation_ref.sha256 or citation.evidence_version_ref != entry.evidence_version_ref:
                 raise EpisodeHarnessError("PERMITTED_CITATION_HASH_MISMATCH:" + cp_id)
             projection = (citation.source_id, citation.permitted_text_sha256)
             if projection not in seen_projections:

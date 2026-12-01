@@ -13,7 +13,7 @@ from pancreatic_agent.contracts.pdac_v21.common import (
     ContractModel,
     NonEmptyStr,
 )
-from pancreatic_agent.contracts.pdac_v21.environment import PermittedCitation
+from pancreatic_agent.contracts.pdac_v21.environment import PermittedCitation, SnapshotDisposition
 from pancreatic_agent.contracts.pdac_v21.memory_decision import (
     BeliefDimension,
     CognitiveBelief,
@@ -33,6 +33,8 @@ OPERATION_POLICY = 'PDAC21-cognitive-operations-1'
 BELIEF_DICTIONARY = 'pdac-v21-clinical-dictionary-draft-1.0'
 STATE_ROLE = 'cognitive-object-revision-manifest'
 MASK = re.compile(r'\[(?:[^\[\]\n]*已遮蔽|REDACTED|MASKED)\]', re.IGNORECASE)
+HISTORICAL_DENIALS = {'FUTURE_INFORMATION', 'WITHHELD', 'EXPERIMENT_WITHHELD', 'WITHDRAWN',
+                      'SOURCE_WITHDRAWN', 'REVOKED', 'SOURCE_REVOKED', 'PERMISSION_REVOKED'}
 TEMP = re.compile(r'^new_[a-zA-Z0-9_]{1,32}$')
 UAcquisition = Literal['AVAILABLE', 'PARTIALLY_AVAILABLE', 'MISSING', 'PLANNED', 'UNKNOWN']
 EChange = Literal['NEW_OBSERVATION', 'HISTORICAL_OBSERVATION', 'SOURCE_REVISION', 'REINTERPRETATION']
@@ -78,6 +80,7 @@ class SourceSpan(ContractModel):
     start: int
     end: int
     exact_quote: NonEmptyStr
+    historical_checkpoint_ref: ArtifactRef | None = Field(default=None, exclude_if=lambda ref: ref is None)
 
 
 class ObjectRevision(ContractModel):
@@ -162,6 +165,7 @@ class SourcePermissions:
         if object_ref(snapshot) != release.snapshot_ref or ledger.patient_id != release.patient_id:
             raise OperationError('SOURCE_PERMISSION_SCOPE_MISMATCH')
         self.release = release
+        self.snapshot = snapshot
         self.citations = {item.citation_id: item for item in release.permitted_citations}
         self.by_source: dict[str, list[PermittedCitation]] = defaultdict(list)
         for item in release.permitted_citations:
@@ -197,7 +201,38 @@ class SourcePermissions:
                           evidence_version_ref=source.evidence_version_ref,
                           start=source.start + start, end=source.start + end, exact_quote=quote)
 
+    def historical_fragments(self, segment: PermittedCitation) -> tuple[PermittedCitation, ...]:
+        """Intersect a bound, unmasked historical segment with today's permission."""
+        policy = self.policy.get(segment.evidence_version_ref)
+        version = self.versions.get(segment.evidence_version_ref)
+        if (not policy or not version or version.patient_id != self.release.patient_id
+                or version.source_anchor.source_id != segment.source_id
+                or policy.reason_code in HISTORICAL_DENIALS
+                or MASK.search(segment.exact_quote)):
+            return ()
+        candidates = self.by_source.get(segment.source_id, ())
+        if policy.disposition == SnapshotDisposition.EXCLUDED and policy.reason_code == 'PERMITTED_HISTORICAL_SOURCE':
+            # A competing current projection may carry a mask or a replacement version.
+            return (segment,) if not candidates else ()
+        if policy.disposition != SnapshotDisposition.INCLUDED:
+            return ()
+        fragments = []
+        for current in source_segments(candidates):
+            if (current.evidence_version_ref, current.source_version, current.permitted_text_sha256) != (
+                    segment.evidence_version_ref, segment.source_version, segment.permitted_text_sha256):
+                continue
+            start, end = max(segment.start, current.start), min(segment.end, current.end)
+            text = segment.exact_quote[start - segment.start:end - segment.start]
+            if start < end and text.strip() and text == current.exact_quote[start - current.start:end - current.start]:
+                fragments.append(segment.model_copy(update={'start': start, 'end': end, 'exact_quote': text}))
+        return tuple({(item.start, item.end): item for item in fragments}.values())
+
     def status(self, span: SourceSpan) -> str:
+        if span.historical_checkpoint_ref is not None:
+            segment = PermittedCitation.model_validate(span.model_dump(exclude={'historical_checkpoint_ref'}))
+            if segment in self.historical_fragments(segment):
+                return 'CURRENTLY_PERMITTED' if self.by_source.get(span.source_id) else 'PERMITTED_HISTORY'
+            return 'HISTORICAL_PERMISSION_UNESTABLISHED'
         policy = self.policy.get(span.evidence_version_ref)
         candidates = self.by_source.get(span.source_id, ())
         if policy and policy.reason_code in {'FUTURE_INFORMATION', 'WITHHELD', 'EXPERIMENT_WITHHELD'}:
@@ -229,8 +264,8 @@ class SourcePermissions:
             return (prior.start, prior.end) == (proposed.start, proposed.end)
         # A CP-specific mask can move an unchanged literal within a projection.
         # Require a unique location in the full current permitted source.
-        current = self.citations[proposed.citation_id]
-        return (self.permits(prior) and current.exact_quote.count(proposed.exact_quote) == 1
+        current = self.citations.get(proposed.citation_id)
+        return (current is not None and self.permits(prior) and current.exact_quote.count(proposed.exact_quote) == 1
                 and current.start + current.exact_quote.index(proposed.exact_quote) == proposed.start)
 
 
@@ -259,6 +294,19 @@ class SourcePermissions:
                             and relation.relation_type in {'SUPERSEDES', 'INVALIDATES'}):
                         return 'SUPERSEDED' if relation.relation_type == 'SUPERSEDES' else 'INVALIDATED'
         return None
+
+
+@dataclass(frozen=True)
+class HistoricalCitation:
+    citation: PermittedCitation
+    origin: SourcePermissions
+
+    def span(self, current: SourcePermissions, quote, occurrence):
+        span = self.origin.span(self.citation, quote, occurrence).model_copy(
+            update={'historical_checkpoint_ref': self.origin.release.checkpoint_ref})
+        if not current.permits(span):
+            raise OperationError('HISTORICAL_CITATION_OUTSIDE_CURRENT_PERMISSION')
+        return span
 
 
 @dataclass(frozen=True)
@@ -368,7 +416,7 @@ class AppliedOperations:
     update_log: tuple[MemoryUpdate, ...]
 
 
-def _payload(operation, old, *, aliases, scope, typed):
+def _payload(operation, old, *, aliases, historical_aliases, scope, typed):
     component = operation.component
     changes = dict(operation.changes)
     if typed and component == 'B' and old is None:
@@ -380,9 +428,13 @@ def _payload(operation, old, *, aliases, scope, typed):
         raise OperationError('INVALID_EVIDENCE_AVAILABILITY')
     if component == 'E' and (not old or {'citation_id', 'exact_quote', 'occurrence'} & changes.keys()):
         alias = changes.pop('citation_id', None)
-        if not isinstance(alias, str) or alias not in aliases:
+        quote, occurrence = changes.pop('exact_quote', None), changes.pop('occurrence', None)
+        if isinstance(alias, str) and alias in aliases:
+            source = scope.span(aliases[alias], quote, occurrence)
+        elif isinstance(alias, str) and alias in historical_aliases:
+            source = historical_aliases[alias].span(scope, quote, occurrence)
+        else:
             raise OperationError('CITATION_OUTSIDE_CURRENT_H')
-        source = scope.span(aliases[alias], changes.pop('exact_quote', None), changes.pop('occurrence', None))
         changes.update(permitted_citation_id=source.citation_id, exact_quote=source.exact_quote)
     id_field = _COMPONENTS[component][2]
     if id_field in changes or (component == 'B' and 'dictionary_version' in changes):
@@ -446,11 +498,14 @@ def _validate_belief_graph(revisions):
 
 
 def apply_operations(previous, previous_revisions, candidate, *, scope, aliases, run_id,
-                     policy=OPERATION_POLICY) -> AppliedOperations:
+                     policy=OPERATION_POLICY, historical_aliases=None) -> AppliedOperations:
     """Validate the complete batch before the caller persists any accepted revisions."""
     typed = policy == BELIEF_STATE_POLICY
     if policy not in {OPERATION_POLICY, BELIEF_STATE_POLICY} or (previous and previous.memory_policy_version != policy):
         raise OperationError('OPERATION_POLICY_VERSION_MISMATCH')
+    if historical_aliases and not typed:
+        raise OperationError('HISTORICAL_CITATIONS_REQUIRE_TYPED_OPERATIONS')
+    historical_aliases = historical_aliases or {}
     schema = BeliefStateOperations if typed else CognitiveOperations
     operations = _parse(schema, candidate, 'INVALID_OPERATION_CONTRACT').operations
     old = model_objects(previous)
@@ -482,6 +537,10 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                 key in view.ids or key in created.values() or key in logs) for key in resolved):
             raise OperationError('UNKNOWN_OR_WITHHELD_BELIEF_REFERENCE')
         return tuple(revisions[key].ref() for key in resolved)
+
+    def basis_ids_for_log(basis):
+        return tuple(dict.fromkeys(span.citation_id for span in basis if span.citation_id in scope.citations
+                                   or (span.historical_checkpoint_ref is not None and scope.permits(span))))
 
     def record(index, op, before, after, status, basis=(), code=None):
         row = {'index': index, 'operation': op.operation, 'component': op.component, 'target': op.target,
@@ -549,7 +608,8 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                     refresh_u = typed and component == 'U' and operation in {'REVISE', 'REASSESS', 'RESOLVE', 'REOPEN'} and FULL_UNCERTAINTY_FIELDS <= op.changes.keys()
                     if not (refresh_b or refresh_u):
                         raise OperationError('OPERATION_TARGET_OUTSIDE_WORKING_MEMORY')
-            payload, source, acquisition = _payload(op, previous_value, aliases=aliases, scope=scope, typed=typed)
+            payload, source, acquisition = _payload(op, previous_value, aliases=aliases,
+                historical_aliases=historical_aliases, scope=scope, typed=typed)
             payload[id_field] = identity
             if component == 'B':
                 payload['dictionary_version'] = BELIEF_STATE_DICTIONARY if typed else BELIEF_DICTIONARY
@@ -607,9 +667,7 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
             if operation in {'RETAIN', 'REASSESS'} and not op.changes and dependency_ids is None:
                 if source is None and not refs and not before.belief_dependency_refs:
                     raise OperationError('REASSESSMENT_REQUIRES_DECLARED_BASIS')
-                record(index, op, before, before, 'APPLIED',
-                       tuple(dict.fromkeys(span.citation_id for span in _basis(revisions, refs, source)
-                                           if span.citation_id in scope.citations)))
+                record(index, op, before, before, 'APPLIED', basis_ids_for_log(_basis(revisions, refs, source)))
                 continue
             belief_fields = FULL_BELIEF_FIELDS | TYPED_CONTEXT_FIELDS if typed else FULL_BELIEF_FIELDS
             full_belief = component == 'B' and belief_fields <= op.changes.keys()
@@ -658,8 +716,7 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
             revisions[identity] = version
             if add:
                 created[target] = identity
-            record(index, op, before, version, 'APPLIED', tuple(dict.fromkeys(
-                span.citation_id for span in basis if span.citation_id in scope.citations)))
+            record(index, op, before, version, 'APPLIED', basis_ids_for_log(basis))
         except OperationError as exc:
             raise OperationError(exc.code, index, exc.detail) from exc
 

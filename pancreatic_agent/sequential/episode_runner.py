@@ -114,7 +114,7 @@ def model_usage(calls):
     return {'logical_calls': len(calls), 'provider_calls': sum(item.provider_invocation_occurred for item in calls),
             'cache_hits': sum(item.cache_hit for item in calls), 'http_attempts': sum(len(item.attempts) for item in calls),
             'usage': usage, 'known_usage': known_usage, 'usage_missing_calls': sum(item.usage.total_tokens is None for item in calls),
-            'errors': [item.error_code or item.status for item in calls if item.status != 'SUCCESS'],
+            'errors': [item.error_code or item.status for item in calls if item.status not in {'SUCCESS', 'TOOL_CALLS'}],
             'invocation_ids': [item.invocation_id for item in calls]}
 
 
