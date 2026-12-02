@@ -177,6 +177,8 @@ class ModifierProvider:
 
     async def send_once(self, request):
         body = json.loads(request.messages[1].content)
+        if 'json' not in ' '.join(message.content for message in request.messages).lower():
+            return ProviderObservation(status='PROVIDER_ERROR', error_code='PROVIDER_HTTP_ERROR', http_status=400)
         self.contexts.append(body)
         if 'LEARNING_UNIT' in request.output_contract:
             result = {'problem_pattern': 'An observation lacks a traceable event comparison.',

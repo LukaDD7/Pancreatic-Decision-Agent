@@ -32,7 +32,7 @@ from pancreatic_agent.sequential.replay import object_ref
 from pancreatic_agent.sequential.technical_rsi import Budget, BudgetedAdapter, TechnicalStrategyLifecycle, strategy_version
 from scripts.cohort_construction.model_api import load_boyu_settings
 
-from .audit_cognitive_episode import saved_calls
+from .audit_cognitive_episode import episode_frames, saved_calls
 from .resume_cognitive_episode import restore_prefix
 from .run_cognitive_critic import load_episode
 from .run_cognitive_evolution import _verified_signal
@@ -240,6 +240,41 @@ def _acceptance_arm(root, harness, episode_id, patient, args, provider, provenan
     return rows, {**status, 'cost': accounting['budget'], 'within_budget': within_budget}
 
 
+def replay_acceptance_s0(root, saved, harness, schedule, patient, episode, policy, strategy):
+    receipt = _load(saved / 'episode_receipt.json')
+    provider = receipt['model_config']
+    stored = _load(saved / 'provider_accounting.json')['budget']
+    if (receipt['status'] != 'COMPLETED' or receipt['patient_id'] != patient or receipt['episode_id'] != episode
+            or receipt['model'] != policy['model'] or provider['provider_thinking'] != policy['thinking']
+            or provider['temperature'] != policy['temperature'] or provider['max_output_tokens'] != policy['max_output_tokens']
+            or provider['fresh_client_per_request'] != policy['fresh_client_per_request']
+            or provider['timeout_seconds'] != policy['timeout_seconds'] or receipt['decision_access'] != 'MEDIATED'
+            or receipt['strategy_sha256'] != canonical_sha256(strategy.content)
+            or receipt['chronology_profile'] != CHRONOLOGY_TOOL_PROFILE
+            or receipt['skill_bank_ref']['sha256'] != canonical_sha256(strategy.skill_bank.model_dump(mode='json'))
+            or stored['contract'] != policy['per_arm_budget']
+            or stored['provider_attempts'] > stored['contract']['provider_calls']
+            or stored['token_capacity_reserved'] > stored['contract']['token_reservation']
+            or len(receipt['checkpoints']) != len(schedule)):
+        raise ValueError('REUSED_BASELINE_NOT_MATCHED_TO_FROZEN_SCOPE')
+    archive = ArtifactRepository(saved / 'artifacts')
+    frames = episode_frames(harness, saved, receipt)
+    visited, rows = {}, {}
+    for (cp, parent, edge), frame in zip(schedule, frames, strict=True):
+        if frame.memory.checkpoint_ref.artifact_id != cp:
+            raise ValueError('REUSED_BASELINE_CHECKPOINT_MISMATCH')
+        rows[cp] = checkpoint_observation(harness, visited.get(parent), frame, archive, edge)
+        visited[cp] = frame
+    root.mkdir(mode=0o700)
+    _write_private(root / 'observations.json', rows)
+    _write_private(root / 'baseline_reuse.json', {'source_episode_sha256': canonical_sha256(receipt),
+        'source_run_id': receipt['run_id'], 'new_provider_calls': 0, 'source_provider_cost': stored})
+    status = {'status': 'COMPLETED', 'reused_audited_baseline': True, 'run_id': receipt['run_id'],
+              'strategy_ref': strategy.ref.model_dump(mode='json'), 'prompt_sha256': receipt['prompt_sha256'],
+              'cost': stored, 'within_budget': True}
+    return rows, status
+
+
 def _gate_reasons(result, details):
     if not result['complete']:
         return ['INCOMPLETE_OR_UNAVAILABLE_ARM']
@@ -319,13 +354,16 @@ def execute(args):
         'frozen_heldout_schedule': {patient: [{'checkpoint': cp, 'parent': parent,
             'packet_sha256': h.development_release(cp)[0].packet_ref.sha256} for cp, parent, _ in planned]
              for patient, (h, _, planned) in heldout.items()}, 'provenance': provenance, 'clinical_acceptability': 'PENDING'}
-    if args.recover_evo:
-        original = _load(args.recover_evo / 'frozen_evaluation.json')
-        expected = {key: value for key, value in policy.items() if key != 'provenance'}
-        archived = {key: value for key, value in original.items() if key != 'provenance'}
-        if canonical_sha256(expected) != canonical_sha256(archived):
-            raise ValueError('RECOVERY_WOULD_CHANGE_FROZEN_METRIC_OR_RUN_SCOPE')
-        policy['recovered_evo_freeze_sha256'] = canonical_sha256(original)
+    provenance_fields = {'provenance', 'recovered_evo_freeze_sha256', 'reused_s0_freeze_sha256'}
+    expected_scope = {key: value for key, value in policy.items() if key not in provenance_fields}
+    for source_path, field in ((args.recover_evo, 'recovered_evo_freeze_sha256'),
+                               (args.reuse_acceptance_s0, 'reused_s0_freeze_sha256')):
+        if source_path:
+            original = _load(source_path / 'frozen_evaluation.json')
+            archived_scope = {key: value for key, value in original.items() if key not in provenance_fields}
+            if canonical_sha256(expected_scope) != canonical_sha256(archived_scope):
+                raise ValueError('RECOVERY_WOULD_CHANGE_FROZEN_METRIC_OR_RUN_SCOPE')
+            policy[field] = canonical_sha256(original)
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     _write_private(args.output / 'frozen_evaluation.json', policy)
     evidence = ArtifactRepository(args.output / 'evo-evidence')
@@ -411,12 +449,17 @@ def execute(args):
     runs = {}
     with ThreadPoolExecutor(max_workers=args.parallel) as executor:
         futures = {}
-        for number, (patient, (h, episode, _)) in enumerate(heldout.items(), 1):
+        for number, (patient, (h, episode, planned)) in enumerate(heldout.items(), 1):
             for label in ARMS:
                 if label in versions:
                     root = testing_root / f'validation-{number}-{label}'
-                    futures[(patient, label)] = executor.submit(_acceptance_arm, root, h, episode, patient, args, provider,
-                                                               provenance, budget, versions[label], label)
+                    if label == 'S0' and args.reuse_acceptance_s0:
+                        saved = args.reuse_acceptance_s0 / 'D_accept' / root.name
+                        futures[(patient, label)] = executor.submit(
+                            replay_acceptance_s0, root, saved, h, planned, patient, episode, policy, versions[label])
+                    else:
+                        futures[(patient, label)] = executor.submit(_acceptance_arm, root, h, episode, patient, args,
+                                                                   provider, provenance, budget, versions[label], label)
         for (patient, label), future in futures.items():
             runs[(patient, label)] = future.result()
             progress('D_ACCEPT_ARM_FINISHED', arm=label, completed=runs[(patient, label)][1]['status'] == 'COMPLETED')
@@ -440,6 +483,7 @@ def main():
     parser.add_argument('--accept-case', action='append', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--recover-evo', type=Path, help='Read a sealed D_evo fork after the known collector failure.')
+    parser.add_argument('--reuse-acceptance-s0', type=Path, help='Read fully audited S0 baseline episodes from the same frozen scope.')
     parser.add_argument('--checkpoints', type=int, default=3)
     parser.add_argument('--max-calls', type=int, default=22)
     parser.add_argument('--token-capacity', type=int, default=2_400_000)

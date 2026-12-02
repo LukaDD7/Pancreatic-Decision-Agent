@@ -103,7 +103,7 @@ def _legacy(path):
 
 
 def _usage(row):
-    return {key: row[key] for key in ('logical_calls', 'provider_calls', 'cache_hits', 'http_attempts', 'usage', 'known_usage',
+    return {key: row.get(key) for key in ('logical_calls', 'provider_calls', 'cache_hits', 'http_attempts', 'usage', 'known_usage',
                                     'usage_missing_calls')}
 
 
@@ -225,8 +225,14 @@ def _budget_accounting(root):
     rows = {}
     for path in sorted(root.glob('*/provider_accounting.json')) + sorted(root.glob('D_accept/*/provider_accounting.json')):
         data = _load(path)
+        recorded = {}
+        for raw in (path.parent / 'artifacts').glob('INV-*/model-result/*.json'):
+            call = _load(raw)
+            recorded[call['request_id']] = {'invocation_id': call['invocation_id'], 'request_sha256': call['request_sha256'],
+                'raw_content_sha256': call['raw_content_sha256'], 'http_attempts': len(call['attempts'])}
         rows[path.parent.name] = {'budget': data['budget'], 'usage': _usage(data['model_usage']),
-                                 'calls': data['calls'], 'currency_cost': data['currency_cost']}
+            'calls': [{**call, **recorded.get(call['request_id'], {})} for call in data['calls']],
+            'currency_cost': data['currency_cost']}
     totals = {key: sum(row['budget'][key] for row in rows.values()) for key in (
         'provider_attempts', 'reported_tokens', 'provider_attempts_without_usage', 'token_capacity_reserved')}
     totals.update({key: sum(row['usage']['known_usage'][key] for row in rows.values()) for key in (
@@ -285,6 +291,7 @@ def write_archive(root, output, receipt, *, previous_runs=()):
         path = arm / 'observation.json'
         evo[label] = {'status': 'COMPLETED' if path.is_file() else 'FAILED' if arm.exists() else 'NOT_RUN',
              'checkpoint': _checkpoint(_load(path), lambda ignored: 'Prior development CP') if path.is_file() else None,
+             'provider_outputs_replayed': (arm / 'recovery.json').is_file(),
              'rejected_operations': _operation_failures(arm), 'failure': _failure_summary(arm)}
     resources = _budget_accounting(root)
     earlier = []

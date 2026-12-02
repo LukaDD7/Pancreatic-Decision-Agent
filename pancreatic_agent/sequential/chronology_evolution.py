@@ -98,7 +98,7 @@ def generate_learning_unit(runner, parent, signals, analysis, *, analysis_ref):
         'observations only. Clinical timing, clinical relevance and downstream decision quality are pending. Earlier exact '
         'source permission establishes source visibility. It does not establish clinical event identity or age. '
         'A valid comparison can use legally supplied or retrieved verbatim spans, and explicit uncertainty is allowed. '
-        'Historical retrieval is optional. Preserve relevant observations. Return exactly problem_pattern, evidence_scope, '
+        'Historical retrieval is optional. Preserve relevant observations. Return a JSON object with exactly problem_pattern, evidence_scope, '
         'transferable_rule and hypothesis as concise English strings without digits, Markdown, identifiers or clinical examples. '
         'Describe hypotheses as hypotheses. Use only the frozen operation contract.'
     )
