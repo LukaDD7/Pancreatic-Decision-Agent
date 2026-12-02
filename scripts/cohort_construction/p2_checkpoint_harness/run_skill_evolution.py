@@ -8,7 +8,9 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+from pancreatic_agent.contracts.pdac_v21.environment import ReplayInput
 from pancreatic_agent.contracts.pdac_v21.experiments import FeedbackClaim
+from pancreatic_agent.contracts.pdac_v21.memory_decision import ConditionCommitment, DecisionPlan, PatientMemorySnapshot
 from pancreatic_agent.sequential.belief_state import BELIEF_STATE_POLICY
 from pancreatic_agent.sequential.chronology_acceptance import METRIC, checkpoint_observation, compare_chronology
 from pancreatic_agent.sequential.chronology_evolution import generate_learning_unit, generate_strategy, program_feedback, repairability
@@ -17,6 +19,8 @@ from pancreatic_agent.sequential.cognitive_episode import CognitiveEpisodeRunner
 from pancreatic_agent.sequential.cognitive_operations import SourcePermissions, artifact_ref, read_revisions
 from pancreatic_agent.sequential.cognitive_verification import prior_permission_witnesses, verify_cognitive_claims
 from pancreatic_agent.sequential.contracts import canonical_json, canonical_sha256
+from pancreatic_agent.sequential.decision import DecisionResult, plan_completeness_receipt
+from pancreatic_agent.sequential.development import DevelopmentCheckpointResult
 from pancreatic_agent.sequential.episode_runner import model_usage
 from pancreatic_agent.sequential.evidence_chronology import (
     CHRONOLOGY_VERSION, contains_anchor, exact_packet_visibility, prior_packet_permission,
@@ -33,6 +37,7 @@ from .resume_cognitive_episode import restore_prefix
 from .run_cognitive_critic import load_episode
 from .run_cognitive_evolution import _verified_signal
 from .run_development_transition import _execution_provenance, _load, _safe_error, _write_private
+from .run_ebu_repair import _one, persisted
 from .run_longitudinal_development import episode_schedule, live_settings, load_case, new_adapter
 
 ARMS = ('S0', 'S_prompt', 'S_skill')
@@ -162,6 +167,50 @@ def _fork_checkpoint(root, harness, schedule, index, args, provider, provenance,
         repo.close()
 
 
+def recover_checkpoint(root, harness, schedule, index, frames, receipt, strategy):
+    """Read back a sealed fork after a collector failure, with no provider calls."""
+    stored_input = _load(root / 'fixed_input.json')
+    archived_failure = _load(root / 'failure.json')
+    if archived_failure['error'] != "AttributeError: 'str' object has no attribute 'value'":
+        raise ValueError('RECOVERY_REQUIRES_KNOWN_POST_EXECUTION_COLLECTOR_FAILURE')
+    cp, parent, edge = schedule[index]
+    before = next(frame for frame in frames if frame.memory.checkpoint_ref.artifact_id == parent)
+    release, packet = harness.development_release(cp)
+    if (stored_input['parent_memory'] != object_ref(before.memory).model_dump(mode='json')
+            or stored_input['release'] != object_ref(release).model_dump(mode='json')
+            or stored_input['strategy'] != strategy.ref.model_dump(mode='json')):
+        raise ValueError('RECOVERY_FROZEN_D_EVO_INPUT_MISMATCH')
+    run_id = receipt['run_id']
+    archive = ArtifactRepository(root / 'artifacts')
+    identity = 'COGNITIVE-EXECUTION-' + run_id + '-' + cp
+    execution = _load(_one(archive.root / identity / '1'))
+    execution_ref = artifact_ref(identity, '1', execution)
+    memory = persisted(archive.root, execution['output_memory_ref'], PatientMemorySnapshot)
+    replay = ReplayInput.model_validate_json(_one(archive.root / ('REPLAY-' + run_id + '-' + cp) / '1').read_bytes(), strict=True)
+    invocation_ids = _load(root / 'provider_accounting.json')['model_usage']['invocation_ids']
+    requests, calls = zip(*saved_calls(archive.root, invocation_ids), strict=True)
+    plans = [DecisionPlan.model_validate_json(path.read_bytes(), strict=True)
+             for path in (archive.root / before.plan.object_id).glob('*/*.json')]
+    plan, = [item for item in plans if item.memory_ref == object_ref(memory)
+             and item.raw_output_ref.sha256 == calls[-1].raw_content_sha256]
+    by_id = {}
+    for path in archive.root.glob('CONDITION-ASSESSMENT-*/1/*.json'):
+        row = _load(path)
+        assessment = row['assessment']
+        bindings = {item['role']: item['sha256'] for item in assessment['input_bindings']}
+        if bindings != {'current-memory': memory.content_sha256, 'current-plan': plan.content_sha256}:
+            continue
+        item = persisted(archive.root, assessment['commitment_ref'], ConditionCommitment)
+        ref = artifact_ref(assessment['object_id'], assessment['revision_id'], row)
+        by_id[item.commitment_id] = (item, {**row, 'assessment_ref': ref.model_dump(mode='json')})
+    commitments = tuple(by_id[key][0] for key in plan.commitment_ids)
+    frame = DevelopmentCheckpointResult(release, packet, replay, memory,
+        DecisionResult(plan, commitments, plan_completeness_receipt(plan, commitments)), requests, calls, (),
+        operation_execution={**execution, 'execution_ref': execution_ref.model_dump(mode='json')},
+        condition_assessments=tuple(by_id[key][1] for key in plan.commitment_ids))
+    return frame, checkpoint_observation(harness, before, frame, archive, edge)
+
+
 def _acceptance_arm(root, harness, episode_id, patient, args, provider, provenance, budget, strategy, label):
     repo = _repo(root)
     runner, adapter = _runner(root, repo, harness, episode_id, patient, args, provider, provenance, budget,
@@ -270,6 +319,13 @@ def execute(args):
         'frozen_heldout_schedule': {patient: [{'checkpoint': cp, 'parent': parent,
             'packet_sha256': h.development_release(cp)[0].packet_ref.sha256} for cp, parent, _ in planned]
              for patient, (h, _, planned) in heldout.items()}, 'provenance': provenance, 'clinical_acceptability': 'PENDING'}
+    if args.recover_evo:
+        original = _load(args.recover_evo / 'frozen_evaluation.json')
+        expected = {key: value for key, value in policy.items() if key != 'provenance'}
+        archived = {key: value for key, value in original.items() if key != 'provenance'}
+        if canonical_sha256(expected) != canonical_sha256(archived):
+            raise ValueError('RECOVERY_WOULD_CHANGE_FROZEN_METRIC_OR_RUN_SCOPE')
+        policy['recovered_evo_freeze_sha256'] = canonical_sha256(original)
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     _write_private(args.output / 'frozen_evaluation.json', policy)
     evidence = ArtifactRepository(args.output / 'evo-evidence')
@@ -288,9 +344,16 @@ def execute(args):
     generation = {'S0': parent.ref.model_dump(mode='json')}
     index = comparison['checkpoint_number'] - 1
     baseline_root = args.output / 'evo-s0'
-    learner, frame, baseline = _fork_checkpoint(baseline_root, harness, schedule, index, args, provider, provenance,
-                                               budget, receipt, parent, 'S0')
-    # The fork repository is closed after execution. Its artifact store remains immutable.
+    if args.recover_evo:
+        frame, baseline = recover_checkpoint(args.recover_evo / 'evo-s0', harness, schedule, index, frames, receipt, parent)
+        _write_private(baseline_root / 'observation.json', baseline)
+        _write_private(baseline_root / 'recovery.json', {
+            'status': 'REPLAYED_UNCHANGED_PROVIDER_OUTPUTS', 'provider_calls': 0,
+            'execution_ref': baseline['execution_ref'], 'source_freeze_sha256': policy['recovered_evo_freeze_sha256']})
+        learner = modifier
+    else:
+        learner, frame, baseline = _fork_checkpoint(baseline_root, harness, schedule, index, args, provider, provenance,
+                                                   budget, receipt, parent, 'S0')
     signals = program_feedback(learner, frame, baseline, policy_ref) if baseline else ()
     analysis = repairability(signals)
     analysis['legacy_claims'] = {'scope': 'PERMISSION_CONTEXT_ONLY',
@@ -376,6 +439,7 @@ def main():
     parser.add_argument('--feedback-episode', type=Path, required=True)
     parser.add_argument('--accept-case', action='append', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--recover-evo', type=Path, help='Read a sealed D_evo fork after the known collector failure.')
     parser.add_argument('--checkpoints', type=int, default=3)
     parser.add_argument('--max-calls', type=int, default=22)
     parser.add_argument('--token-capacity', type=int, default=2_400_000)

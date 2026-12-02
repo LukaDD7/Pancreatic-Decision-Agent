@@ -237,3 +237,27 @@ def test_pdac_skill_005_checkpoint_collects_typed_beliefs_and_uncertainties(tmp_
     _, _, rows, _ = _run(tmp_path, 'statuses')
     assert rows[CURRENT]['belief_status'] == {'INDETERMINATE': 1}
     assert rows[CURRENT]['uncertainty_status'] == {'UNRESOLVED': 1}
+
+
+def test_pdac_skill_006_recovers_sealed_provider_outputs_without_invocation(tmp_path):
+    from types import SimpleNamespace
+
+    from pancreatic_agent.sequential.episode_runner import model_usage
+    from pancreatic_agent.sequential.replay import object_ref
+    from scripts.cohort_construction.p2_checkpoint_harness.run_development_transition import _write_private
+    from scripts.cohort_construction.p2_checkpoint_harness.run_skill_evolution import recover_checkpoint
+
+    runner, ep, observations, requests = _run(tmp_path, 'statuses')
+    prior, observed = ep.checkpoints.values()
+    strategy = SimpleNamespace(ref=runner._store({'content': ''}, 'SYNTH-STRATEGY'))
+    _write_private(tmp_path / 'failure.json', {'error': "AttributeError: 'str' object has no attribute 'value'"})
+    _write_private(tmp_path / 'fixed_input.json', {'parent_memory': object_ref(prior.memory).model_dump(mode='json'),
+        'release': object_ref(observed.release).model_dump(mode='json'),
+        'strategy': strategy.ref.model_dump(mode='json')})
+    _write_private(tmp_path / 'provider_accounting.json', {'model_usage': model_usage(observed.calls)})
+    frame, evaluated = recover_checkpoint(tmp_path, runner.harness, ep.schedule, 1, (prior,), ep.receipt, strategy)
+    assert evaluated == observations[CURRENT] and frame.calls == observed.calls
+    assert len(requests) == 4
+    strategy.ref = strategy.ref.model_copy(update={'sha256': 'f' * 64})
+    with pytest.raises(ValueError, match='RECOVERY_FROZEN_D_EVO_INPUT_MISMATCH'):
+        recover_checkpoint(tmp_path, runner.harness, ep.schedule, 1, (prior,), ep.receipt, strategy)
