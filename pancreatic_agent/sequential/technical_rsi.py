@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 
 from pancreatic_agent.contracts.pdac_v21.common import (
     ActorType,
+    ArtifactRef,
     DataOrigin,
     ModelMessage,
     ModelRequest,
@@ -17,6 +18,7 @@ from .cognitive_commitments import binding
 from .critic import require_supported_verification
 from .episode_runner import model_usage
 from .local_repair import controlled_probe
+from .memory_skills import SkillBank
 from .replay import object_ref
 from .rsi import RSIError, validate_strategy_patch
 from .technical_feedback import SCOPE, scan, verify_finding
@@ -78,7 +80,8 @@ class BudgetedAdapter:
 @dataclass(frozen=True)
 class StrategyVersion:
     content: str
-    ref: object
+    ref: ArtifactRef
+    skill_bank: SkillBank | None = None
 
 
 def fixed_acceptance(parent_checks, candidate_checks):
@@ -111,8 +114,9 @@ class TechnicalStrategyLifecycle:
             self._previous, self.current = parent, candidate
         return result
 
-    def postflight(self, persisted_candidate):
-        if self._previous is None or persisted_candidate == self.current.content:
+    def postflight(self, persisted_candidate, *, persisted_skill_bank=None):
+        if self._previous is None or (persisted_candidate == self.current.content
+                                      and persisted_skill_bank == self.current.skill_bank):
             return None
         failed, self.current, self._previous = self.current, self._previous, None
         row = {'decision': 'ROLLBACK', 'reason': 'ACTIVE_STRATEGY_CONTENT_MISMATCH',
@@ -301,7 +305,7 @@ def critic_and_verify(runner, episode, condition, *, component, checkpoint_index
                        'tested_memory_ref': object_ref(memory).model_dump(mode='json')}
 
 
-def strategy_version(runner, text, stage):
+def strategy_version(runner, text, stage, *, skill_bank=None):
     body = {'content': text, 'component': PROMPT_PATH}
     identity = canonical_sha256(text)
     if getattr(runner, 'historical_retrieval', False):
@@ -309,8 +313,13 @@ def strategy_version(runner, text, stage):
 
         body['historical_retrieval'] = HISTORICAL_PROFILE
         identity = canonical_sha256(body)
-    ref = runner._store(body, 'TECH-PROMPT-' + identity[:24], stage)
-    return StrategyVersion(text, ref)
+    if skill_bank is not None:
+        from .historical_evidence import CHRONOLOGY_TOOL_PROFILE
+
+        body.update(skill_bank=skill_bank.model_dump(mode='json'), chronology_profile=CHRONOLOGY_TOOL_PROFILE)
+        identity = canonical_sha256(body)
+    ref = runner._store(body, 'TECH-STRATEGY-' + identity[:24] if skill_bank is not None else 'TECH-PROMPT-' + identity[:24], stage)
+    return StrategyVersion(text, ref, skill_bank)
 
 
 def generate_candidate(runner, parent, supported, condition, budget, *, cognitive=False):

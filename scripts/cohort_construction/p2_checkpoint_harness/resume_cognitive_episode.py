@@ -7,7 +7,7 @@ from contextlib import closing
 from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef
 from pancreatic_agent.sequential.cognitive_audit import verify_operation_checkpoint
 from pancreatic_agent.sequential.cognitive_commitments import binding_ref
-from pancreatic_agent.sequential.cognitive_operations import STATE_ROLE
+from pancreatic_agent.sequential.cognitive_operations import STATE_ROLE, artifact_ref
 from pancreatic_agent.sequential.persistence import ArtifactRepository
 
 from .audit_cognitive_episode import episode_frames
@@ -62,11 +62,16 @@ def restore_prefix(harness, source, run_id, schedule, destination, *, decision_a
                 manifest = json.loads(copy_ref(binding_ref(item)))
                 for ref in manifest['objects']:
                     copy_ref(ArtifactRef.model_validate(ref))
+        memory = frame.memory.model_dump(mode='json')
+        copy_ref(artifact_ref(frame.memory.object_id, frame.memory.revision_id, memory))
         execution = frame.operation_execution
         refs = [frame.memory.raw_output_ref, frame.plan.raw_output_ref,
                 ArtifactRef.model_validate(execution['execution_ref']),
                 *(ArtifactRef.model_validate(item['assessment_ref']) for item in frame.condition_assessments)]
-        refs.extend(ArtifactRef.model_validate(ref) for ref in execution.get('historical_retrieval', {}).get('call_refs', ()))
+        tools = execution.get('historical_retrieval', {})
+        refs.extend(ArtifactRef.model_validate(ref) for ref in tools.get('call_refs', ()))
+        if 'skill_bank_ref' in tools:
+            refs.append(ArtifactRef.model_validate(tools['skill_bank_ref']))
         if execution.get('locator_repair'):
             refs.append(ArtifactRef.model_validate(execution['locator_repair']['raw_locator_ref']))
         for attempt in execution['operation_attempts']:

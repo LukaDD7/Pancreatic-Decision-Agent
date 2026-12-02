@@ -41,9 +41,9 @@ from .run_ebu_repair import _one, load_frame, persisted
 from .run_longitudinal_development import load_case, new_adapter
 
 
-def saved_calls(root, invocation_ids):
+def saved_calls(root, invocation_ids, *, result_revision="model-result"):
     for invocation in invocation_ids:
-        call = ModelCallResult.model_validate_json(_one(root / invocation / 'model-result').read_bytes(), strict=True)
+        call = ModelCallResult.model_validate_json(_one(root / invocation / result_revision).read_bytes(), strict=True)
         request = ModelRequest.model_validate_json(_one(root / call.request_id / '1').read_bytes(), strict=True)
         yield request, call
 

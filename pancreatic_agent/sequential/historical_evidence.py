@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import Field, ValidationError, model_validator
 
@@ -14,9 +15,11 @@ from .contracts import ContractValidationError, canonical_json, canonical_sha256
 from .development import DevelopmentReplayError
 from .episode_harness import EpisodeHarnessError
 from .episode_runner import _compare
+from .evidence_chronology import CHRONOLOGY_VERSION, CHRONOLOGY_WIRE, application_receipt, evidence_relations
+from .memory_skills import HISTORY_TOOL_NAME, SKILL_POLICY, SKILL_TOOL, SKILL_TOOL_NAME, load_selected_skill
 from .replay import object_ref
 
-TOOL_NAME = 'retrieve_historical_evidence'
+TOOL_NAME = HISTORY_TOOL_NAME
 HISTORICAL_OPERATION_WIRE = 'PDAC21_COGNITIVE_OPERATIONS_HISTORY_V1'
 HISTORICAL_S0 = 'PDAC21-belief-state-S0-history-v1'
 MAX_TOOL_CALLS = 3
@@ -64,6 +67,18 @@ HISTORICAL_TOOL = ({'type': 'function', 'function': {
 HISTORICAL_PROFILE = {'version': 'pdac21-historical-evidence-v1', 's0': HISTORICAL_S0,
     'tool_sha256': canonical_sha256(HISTORICAL_TOOL), 'max_calls_per_checkpoint': MAX_TOOL_CALLS,
     'max_matches_per_call': MAX_MATCHES, 'max_excerpt_characters': MAX_EXCERPT_CHARACTERS}
+
+
+class ExplainedHistoricalQuery(HistoricalQuery):
+    intended_use: Literal['CHECK_EARLIER_PERMISSION', 'COMPARE_CLINICAL_EVENT', 'CHECK_REPORT_LINEAGE', 'OTHER'] | None = None
+
+
+CHRONOLOGY_TOOLS = ({**HISTORICAL_TOOL[0], 'function': {
+    **HISTORICAL_TOOL[0]['function'], 'parameters': ExplainedHistoricalQuery.model_json_schema(),
+}}, SKILL_TOOL)
+CHRONOLOGY_TOOL_PROFILE = {**HISTORICAL_PROFILE, 'version': CHRONOLOGY_VERSION,
+                           'skill_policy': SKILL_POLICY, 'max_skill_attempts_per_checkpoint': 1,
+                           'tool_sha256': canonical_sha256(CHRONOLOGY_TOOLS)}
 
 
 @dataclass(frozen=True)
@@ -116,6 +131,7 @@ class HistoricalEvidence:
                 continue
             self.checkpoints[cp_id] = checkpoint
         self._fragments = {}
+        self._scopes = {self.current_id: self.current}
 
     @staticmethod
     def _valid_checkpoint(checkpoint, members, episode):
@@ -134,14 +150,29 @@ class HistoricalEvidence:
         except (DevelopmentReplayError, EpisodeHarnessError, KeyError, ValueError):
             return 'UNKNOWN_TIME'
 
+    def _permission_scope(self, cp_id):
+        if cp_id not in self._scopes:
+            scope = SourcePermissions(self.harness.development_release(cp_id)[0],
+                                      self.harness.get_snapshot(cp_id)['snapshot'], self.ledger)
+            if (not self._valid_snapshot(scope) or scope.release.checkpoint_ref != object_ref(self.checkpoints[cp_id])
+                    or scope.release.purpose != 'MODEL_DEVELOPMENT'):
+                raise OperationError('HISTORY_PRIOR_RELEASE_SCOPE_MISMATCH')
+            self._scopes[cp_id] = scope
+        return self._scopes[cp_id]
+
+    def prior_packet_scopes(self, parent_id):
+        scopes, incomplete = {}, self.incomplete
+        for cp_id in sorted(self.checkpoints.keys() - {self.current_id}):
+            try:
+                scopes[cp_id] = self._permission_scope(cp_id)
+            except (EpisodeHarnessError, OperationError, KeyError, ContractValidationError):
+                incomplete = True
+        return tuple(scopes.values()), incomplete, scopes.get(parent_id)
+
     def _read_checkpoint(self, cp_id):
         if cp_id in self._fragments:
             return self._fragments[cp_id]
-        scope = self.current if cp_id == self.current_id else SourcePermissions(
-            self.harness.development_release(cp_id)[0], self.harness.get_snapshot(cp_id)['snapshot'], self.ledger)
-        if (not self._valid_snapshot(scope) or scope.release.checkpoint_ref != object_ref(self.checkpoints[cp_id])
-                or scope.release.purpose != 'MODEL_DEVELOPMENT'):
-            raise OperationError('HISTORY_PRIOR_RELEASE_SCOPE_MISMATCH')
+        scope = self._permission_scope(cp_id)
         allowed, limited, incomplete = [], False, False
         for original in scope.citations.values():
             entry = scope.policy.get(original.evidence_version_ref)
@@ -279,43 +310,92 @@ class HistoricalEvidence:
 class HistoricalDialogue:
     """Bind tool responses and citation handles to the current Memory conversation."""
 
-    def __init__(self, evidence: HistoricalEvidence):
+    def __init__(self, evidence: HistoricalEvidence, *, skills=None):
         self.evidence = evidence
+        self.skills = skills
         self.messages: list[ModelMessage] = []
         self.citations: dict[str, HistoricalCitation] = {}
         self.call_ids: set[str] = set()
+        self.retrieval_count = 0
+        self.selection_attempted = False
+        self.loaded_skill_ref = None
+
+    @property
+    def tools(self):
+        return HISTORICAL_TOOL if self.skills is None else CHRONOLOGY_TOOLS
+
+    @property
+    def output_contract(self):
+        return HISTORICAL_OPERATION_WIRE if self.skills is None else CHRONOLOGY_WIRE
 
     @property
     def tool_choice(self):
-        return 'auto' if len(self.call_ids) < MAX_TOOL_CALLS else 'none'
+        can_select = self.skills is not None and not self.selection_attempted
+        return 'auto' if self.retrieval_count < MAX_TOOL_CALLS or can_select else 'none'
 
     def bind(self, request):
         messages = (*request.messages[:2], *self.messages)
         request_id = request.request_id if messages == request.messages and request.tool_choice == self.tool_choice else (
             'REQ-' + canonical_sha256([request.request_id, [item.model_dump(mode='json') for item in messages], self.tool_choice])[:32])
         return request.model_copy(update={'messages': messages, 'request_id': request_id,
-                                          'tools': HISTORICAL_TOOL, 'tool_choice': self.tool_choice})
+                                          'tools': self.tools, 'tool_choice': self.tool_choice})
 
     def authorize(self, request):
-        if (request.output_contract != HISTORICAL_OPERATION_WIRE or request.tools != HISTORICAL_TOOL
+        if (request.output_contract != self.output_contract or request.tools != self.tools
                 or request.tool_choice != self.tool_choice or request.messages[2:] != tuple(self.messages)):
             raise OperationError('HISTORY_TOOL_UNAUTHORIZED_REQUEST')
+
+    def chronology_receipt(self, applied, assessments, application, previous, revisions, aliases):
+        parent_id = previous.checkpoint_ref.artifact_id if previous else None
+        prior_scopes, incomplete, parent = self.evidence.prior_packet_scopes(parent_id)
+        return {'version': CHRONOLOGY_VERSION, 'relations': evidence_relations(
+            applied, assessments, old_revisions=revisions, scope=self.evidence.current, ordered_prior_scopes=prior_scopes,
+            prior_incomplete=incomplete, state_parent_scope=parent, has_state_parent=previous is not None,
+            aliases=aliases, historical_aliases=self.citations),
+            'skill_application': application_receipt(applied, application, self.loaded_skill_ref)}
+
+    def _retrieve(self, arguments):
+        if self.skills is None:
+            result = self.evidence.retrieve(arguments)
+            return result, {}
+        try:
+            query = ExplainedHistoricalQuery.model_validate(parse_json_bytes(arguments.encode('utf-8'), max_bytes=8192))
+        except (ValueError, UnicodeError, ValidationError):
+            return _response('INVALID_ARGUMENTS'), {'intended_use': None, 'skill_visible_to_model': self.loaded_skill_ref}
+        result = self.evidence.retrieve(canonical_json(query.model_dump(mode='json', exclude={'intended_use'})))
+        return result, {'intended_use': query.intended_use, 'skill_visible_to_model': self.loaded_skill_ref,
+                        'tool_listed_in_loaded_skill': (any(skill.skill_id == self.loaded_skill_ref['skill_id']
+                            and TOOL_NAME in skill.allowed_tools for skill in self.skills)
+                            if self.loaded_skill_ref else None)}
 
     def receive(self, request, call):
         self.authorize(request)
         ids = {item.id for item in call.tool_calls}
+        names = [item.function.name for item in call.tool_calls]
+        retrievals, selections = names.count(TOOL_NAME), names.count(SKILL_TOOL_NAME)
         if (call.status != 'TOOL_CALLS' or self.tool_choice != 'auto' or not ids
-                or len(ids) != len(call.tool_calls) or ids & self.call_ids or len(ids | self.call_ids) > MAX_TOOL_CALLS
-                or any(item.function.name != TOOL_NAME for item in call.tool_calls)):
+                or len(ids) != len(call.tool_calls) or ids & self.call_ids
+                or len(ids) != retrievals + selections or self.retrieval_count + retrievals > MAX_TOOL_CALLS
+                or selections > (1 if self.skills is not None and not self.selection_attempted else 0)):
             raise OperationError('HISTORY_TOOL_CALL_NOT_ALLOWED')
         messages = [ModelMessage(role='assistant', content=call.raw_content, tool_calls=call.tool_calls)]
         rows, citations = [], {}
+        selected = None
         for item in call.tool_calls:
-            result = self.evidence.retrieve(item.function.arguments)
-            rows.append({'tool_call': item.model_dump(mode='json'), 'response': result.response})
-            messages.append(ModelMessage(role='tool', tool_call_id=item.id, content=canonical_json(result.response)))
-            citations.update(result.citations)
+            if item.function.name == TOOL_NAME:
+                result, metadata = self._retrieve(item.function.arguments)
+                response = result.response
+                citations.update(result.citations)
+            else:
+                response, selected = load_selected_skill(item.function.arguments, self.skills)
+                metadata = {'selected_skill': selected}
+            rows.append({'tool_call': item.model_dump(mode='json'), 'response': response, **metadata})
+            messages.append(ModelMessage(role='tool', tool_call_id=item.id, content=canonical_json(response)))
         self.messages.extend(messages)
         self.citations.update(citations)
         self.call_ids.update(ids)
+        self.retrieval_count += retrievals
+        if selections:
+            self.selection_attempted = True
+            self.loaded_skill_ref = selected
         return rows

@@ -428,7 +428,7 @@ class EpisodeRunner(DevelopmentTransitionRunner):
     def _episode_call_budget(self, resumed):
         return self.settings.max_model_requests
 
-    def execute_episode(self, *, resume=None, resume_from=None, checkpoint_limit=None) -> EpisodeRun:
+    def execute_episode(self, *, resume=None, resume_from=None, checkpoint_limit=None, observe=None) -> EpisodeRun:
         settings = self.settings
         schedule = episode_schedule(self.harness, settings.patient_id, settings.episode_id)
         if checkpoint_limit is not None:
@@ -505,6 +505,8 @@ class EpisodeRunner(DevelopmentTransitionRunner):
                 row['decision_transition_ref'] = _dump_ref(self._store(decision, decision.object_id, decision.revision_id))
             rows.append(row)
             self._store(rows[-1], 'EPISODE-STEP-' + settings.run_id + '-' + cp_id)
+            if observe is not None:
+                observe(result, prior, edge)
             self.progress({'stage': 'CHECKPOINT_COMPLETED', 'checkpoint_id': cp_id,
                            'completeness': row['decision_completeness']})
         receipt = {'status': 'COMPLETED', 'patient_id': settings.patient_id, 'episode_id': settings.episode_id,

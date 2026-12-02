@@ -35,6 +35,7 @@ from .cognitive_operations import (
     WorkingMemory,
     ambiguous_quote_choices,
     apply_operations,
+    artifact_ref,
     bind_quote_occurrences,
     model_objects,
     prior_memory_body,
@@ -54,13 +55,22 @@ from .decision import build_decision, commitment_candidate_schema
 from .development import DevelopmentCheckpointResult, DevelopmentReplayError
 from .episode_runner import EpisodeRunner, model_usage
 from .execution import DECISION_PROMPT
+from .evidence_chronology import (
+    CHRONOLOGY_PROMPT,
+    CHRONOLOGY_WIRE,
+    SKILL_DISCOVERY_PROMPT,
+    ChronologyOperations,
+    separate_assessments,
+)
 from .historical_evidence import (
+    CHRONOLOGY_TOOL_PROFILE,
     HISTORICAL_OPERATION_WIRE,
     HISTORICAL_PROFILE,
     HISTORICAL_PROMPT,
     HistoricalDialogue,
     HistoricalEvidence,
 )
+from .memory_skills import SkillBank
 from .model_gateway import expected_cache_namespace
 from .replay import object_ref
 from .semantic_alignment import action_alignment
@@ -127,7 +137,7 @@ class CognitiveEpisodeRunner(EpisodeRunner):
 
     def __init__(self, *args, memory_method: Literal['OPERATIONS', 'SNAPSHOT'] = 'OPERATIONS',
                  decision_access: Literal['MEDIATED', 'AUGMENTED'] = 'MEDIATED', decision_strategy='',
-                 historical_retrieval=False, **kwargs):
+                 historical_retrieval=False, skill_bank: SkillBank | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         if memory_method not in {'OPERATIONS', 'SNAPSHOT'} or decision_access not in {'MEDIATED', 'AUGMENTED'}:
             raise DevelopmentReplayError('INVALID_COGNITIVE_EPISODE_CONDITION')
@@ -141,12 +151,21 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         if historical_retrieval and not self.typed:
             raise DevelopmentReplayError('HISTORICAL_RETRIEVAL_REQUIRES_TYPED_OPERATIONS')
         self.historical_retrieval = historical_retrieval
+        self.skill_bank = skill_bank
+        if skill_bank is not None and not self.historical_retrieval:
+            raise DevelopmentReplayError('CHRONOLOGY_PROFILE_REQUIRES_HISTORICAL_RETRIEVAL')
+        self.skill_bank_ref = None
+        if skill_bank is not None:
+            body = skill_bank.model_dump(mode='json')
+            self.skill_bank_ref = artifact_ref('MEMORY-SKILL-BANK-' + canonical_sha256(body)[:24], '1', body)
         self.decision_strategy = decision_strategy
         self.decision_prompt = TYPED_DECISION_SYSTEM if self.typed else DECISION_SYSTEM
         if decision_strategy:
             self.decision_prompt += '\nApproved decision strategy:\n' + decision_strategy
         self.operation_contract = OPERATION_WIRE_V2 if self.typed else OPERATION_WIRE_V1
         schema = BeliefStateOperations if self.typed else CognitiveOperations
+        if self.skill_bank is not None:
+            schema = ChronologyOperations
         self.operation_prompt = (BELIEF_STATE_PROMPT if self.typed else OPERATION_PROMPT) + '\n' + canonical_json(schema.model_json_schema())
         if self.typed:
             self.operation_prompt += '\nS0 belief dictionary:\n' + canonical_json(BELIEF_TYPES)
@@ -154,6 +173,9 @@ class CognitiveEpisodeRunner(EpisodeRunner):
             self.operation_contract = HISTORICAL_OPERATION_WIRE
             self.operation_prompt = self.operation_prompt.replace('copy numbered SRC handle',
                 'copy the numbered SRC handle or the returned HIST handle') + '\n' + HISTORICAL_PROMPT
+        if self.skill_bank is not None:
+            self.operation_contract = CHRONOLOGY_WIRE
+            self.operation_prompt += '\n' + CHRONOLOGY_PROMPT + '\n' + SKILL_DISCOVERY_PROMPT
         if self.memory_strategy:
             self.operation_prompt += '\nApproved technical memory strategy:\n' + self.memory_strategy
         self.prompt_hash = canonical_sha256([self.operation_prompt if memory_method == 'OPERATIONS' else self.prompt_hash,
@@ -162,6 +184,9 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                                              BELIEF_STATE_DICTIONARY if self.typed else BELIEF_DICTIONARY])
         if self.historical_retrieval:
             self.config_hash = canonical_sha256([self.config_hash, HISTORICAL_PROFILE])
+        if self.skill_bank_ref:
+            self.config_hash = canonical_sha256([self.config_hash, CHRONOLOGY_TOOL_PROFILE,
+                                                 self.skill_bank_ref.model_dump(mode='json')])
         self._scopes = {}
         self._source_catalog = self.harness.citation_catalog(self.settings.patient_id)
         self._decision_inputs = {}
@@ -170,6 +195,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         return {'memory_method': self.memory_method, 'decision_access': self.decision_access,
                 'cognitive_memory_policy': self.settings.memory_policy_version, 'prompt_sha256': self.prompt_hash,
                 **({'historical_retrieval': HISTORICAL_PROFILE} if self.historical_retrieval else {}),
+                **({'chronology_profile': CHRONOLOGY_TOOL_PROFILE, 'skill_bank_ref': self.skill_bank_ref.model_dump(mode='json')}
+                   if self.skill_bank_ref else {}),
                 'belief_dictionary': BELIEF_STATE_DICTIONARY if self.typed else BELIEF_DICTIONARY,
                 'model': self.settings.model, 'model_config': {
                     'max_output_tokens': self.settings.max_output_tokens, 'temperature': 0,
@@ -283,6 +310,12 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                 'previous_memory': view.body if prior else None}
         if self.memory_method == 'OPERATIONS':
             body['previous_memory'] = prior_memory_body(prior, revisions, view, typed=self.typed)
+            if self.skill_bank_ref:
+                stored = self._store(self.skill_bank, self.skill_bank_ref.artifact_id)
+                if stored != self.skill_bank_ref:
+                    raise DevelopmentReplayError('SKILL_BANK_ARTIFACT_MISMATCH')
+                body['memory_skill_catalog'] = [skill.catalog_entry() for skill in self.skill_bank.discover(
+                    'MEMORY', has_previous_memory=prior is not None)]
             request = self._new_request(bundle, stage, body, self.operation_prompt, self.operation_contract)
         else:
             legacy = super()._request(stage, cp_id, bundle, packet, None, None, memory_components=memory_components)
@@ -340,7 +373,10 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         aliases = self._citation_aliases(bundle.release)
         requests, calls, attempts = [], [], []
         locator_proposals = set()
-        history = HistoricalDialogue(HistoricalEvidence(self.harness, scope, self.settings.episode_id)) if self.historical_retrieval else None
+        available_skills = (self.skill_bank.discover('MEMORY', has_previous_memory=previous is not None)
+                            if self.skill_bank_ref else None)
+        history = (HistoricalDialogue(HistoricalEvidence(self.harness, scope, self.settings.episode_id), skills=available_skills)
+                   if self.historical_retrieval else None)
         history_records = []
 
         def call_model(current, *, allow_tool_calls=False):
@@ -352,9 +388,13 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                     calls.append(self._all_calls[-1])
 
         def execute(candidate):
-            return apply_operations(previous, revisions, candidate, scope=scope, aliases=aliases,
-                                    run_id=self.settings.run_id, policy=self.settings.memory_policy_version,
-                                    historical_aliases=history.citations if history else None)
+            core, assessments, application = separate_assessments(candidate) if self.skill_bank_ref else (candidate, {}, None)
+            applied = apply_operations(previous, revisions, core, scope=scope, aliases=aliases,
+                                       run_id=self.settings.run_id, policy=self.settings.memory_policy_version,
+                                       historical_aliases=history.citations if history else None)
+            chronology = (history.chronology_receipt(applied, assessments, application, previous, revisions, aliases)
+                          if self.skill_bank_ref else None)
+            return applied, chronology
 
         def record_history(request, call):
             for index, row in enumerate(history.receive(request, call)):
@@ -369,7 +409,12 @@ class CognitiveEpisodeRunner(EpisodeRunner):
             return {**aliases, **{key: value.citation for key, value in history.citations.items()}} if history else aliases
 
         def history_receipt():
-            return {'profile': HISTORICAL_PROFILE, 'call_refs': history_records} if history else None
+            if not history:
+                return None
+            if self.skill_bank_ref:
+                return {'profile': CHRONOLOGY_TOOL_PROFILE, 'call_refs': history_records,
+                        'skill_bank_ref': self.skill_bank_ref.model_dump(mode='json')}
+            return {'profile': HISTORICAL_PROFILE, 'call_refs': history_records}
 
         def reject(error, request, call, raw_ref):
             code = getattr(error, 'code', str(error).split(':', 1)[0])
@@ -396,8 +441,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                     record_history(request, primary_call)
                 raw_ref = self._raw_output(primary_call)
                 proposal = primary_call.parsed_json
-                applied = execute(proposal)
-                return applied, raw_ref, proposal, None, tuple(requests), tuple(calls), attempts, history_receipt()
+                applied, chronology = execute(proposal)
+                return applied, raw_ref, proposal, None, tuple(requests), tuple(calls), attempts, history_receipt(), chronology
             except (OperationError, ContractValidationError, DevelopmentReplayError) as exc:
                 if primary_call is None and calls and calls[-1].request_id == request.request_id:
                     primary_call = calls[-1]
@@ -408,7 +453,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                 proposal_hash = raw_ref.sha256 if (raw_ref and self.typed) else 'legacy-single-locator'
                 if code == 'QUOTE_OCCURRENCE_AMBIGUOUS' and proposal_hash not in locator_proposals:
                     locator_proposals.add(proposal_hash)
-                    choices = ambiguous_quote_choices(proposal, locator_aliases(), typed=self.typed)
+                    core = separate_assessments(proposal)[0] if self.skill_bank_ref else proposal
+                    choices = ambiguous_quote_choices(core, locator_aliases(), typed=self.typed)
                     locator = self._new_request(bundle, 'LOCATOR_REPAIR', {'ambiguous_quotes': choices},
                                                 LOCATOR_PROMPT, 'PDAC21_OPERATION_LOCATOR_REPAIR_V1')
                     locator_call, locator_ref = None, None
@@ -416,10 +462,10 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                         locator_call = call_model(locator)
                         locator_ref = self._raw_output(locator_call)
                         corrected = bind_quote_occurrences(proposal, locator_call.parsed_json, choices)
-                        applied = execute(corrected)
+                        applied, chronology = execute(corrected)
                         repair = {'request_id': locator.request_id, 'raw_locator_ref': locator_ref.model_dump(mode='json'),
                                   'effective_proposal': corrected}
-                        return applied, raw_ref, proposal, repair, tuple(requests), tuple(calls), attempts, history_receipt()
+                        return applied, raw_ref, proposal, repair, tuple(requests), tuple(calls), attempts, history_receipt(), chronology
                     except (OperationError, ContractValidationError, DevelopmentReplayError) as repair_error:
                         if locator_call is None and calls and calls[-1].request_id == locator.request_id:
                             locator_call = calls[-1]
@@ -446,13 +492,13 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         raise AssertionError('OPERATION_RETRY_UNREACHABLE')
 
     def _execute_operation_memory(self, cp_id, bundle, packet):
-        applied, raw_ref, proposal, locator, requests, calls, attempts, history = self._propose_operations(
+        applied, raw_ref, proposal, locator, requests, calls, attempts, history, chronology = self._propose_operations(
             self._request('MEMORY', cp_id, bundle, packet, None, None), bundle)
         memory, execution = self._persist_applied_memory(cp_id, bundle, applied, raw_ref, proposal,
-                                                        attempts=attempts, locator=locator, history=history)
+                                                        attempts=attempts, locator=locator, history=history, chronology=chronology)
         return memory, requests, calls, execution
 
-    def _persist_applied_memory(self, cp_id, bundle, applied, raw_ref, proposal, *, attempts=(), locator=None, repair_parent=None, history=None):
+    def _persist_applied_memory(self, cp_id, bundle, applied, raw_ref, proposal, *, attempts=(), locator=None, repair_parent=None, history=None, chronology=None):
         prior = repair_parent or bundle.previous_memory
         checkpoint = bundle.replay.checkpoint_ref
         artifact_revision = "REPAIR-" + raw_ref.sha256[:24] if repair_parent else "1"
@@ -485,6 +531,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
             execution['locator_repair'] = locator
         if history is not None:
             execution['historical_retrieval'] = history
+        if chronology is not None:
+            execution['evidence_chronology'] = chronology
         if repair_parent:
             execution['revision_context'] = 'WITHIN_CHECKPOINT_LOCAL_REPAIR'
         ref = self._store(execution, 'COGNITIVE-EXECUTION-' + self.settings.run_id + '-' + cp_id,

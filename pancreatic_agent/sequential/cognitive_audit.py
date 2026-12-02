@@ -24,7 +24,9 @@ from .cognitive_operations import (
 )
 from .contracts import canonical_sha256, verify_sealed
 from .decision import build_decision
-from .historical_evidence import HISTORICAL_OPERATION_WIRE, HISTORICAL_PROFILE, HistoricalDialogue, HistoricalEvidence
+from .evidence_chronology import separate_assessments
+from .historical_evidence import CHRONOLOGY_TOOL_PROFILE, HISTORICAL_PROFILE, HistoricalDialogue, HistoricalEvidence
+from .memory_skills import SKILL_TOOL_NAME, SkillBank
 from .replay import object_ref, prepare_replay
 from .transitions import operation_transition_changes
 
@@ -75,12 +77,26 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
     history_execution = execution.get('historical_retrieval')
     history = None
     history_refs = iter(())
+    skills = None
     if history_execution is not None:
-        _require(typed and set(history_execution) == {'profile', 'call_refs'}
-                 and history_execution['profile'] == HISTORICAL_PROFILE, 'AUDIT_HISTORY_PROFILE_MISMATCH')
-        history = HistoricalDialogue(HistoricalEvidence(harness, scope, after.memory.episode_id))
+        profile = history_execution['profile']
+        _require(typed and profile in (HISTORICAL_PROFILE, CHRONOLOGY_TOOL_PROFILE), 'AUDIT_HISTORY_PROFILE_MISMATCH')
+        expected_fields = {'profile', 'call_refs'}
+        if profile == CHRONOLOGY_TOOL_PROFILE:
+            expected_fields.add('skill_bank_ref')
+            ref = ArtifactRef.model_validate(history_execution['skill_bank_ref'])
+            bank = SkillBank.model_validate_json(artifacts.read(ref), strict=True)
+            _require(ref == artifact_ref('MEMORY-SKILL-BANK-' + ref.sha256[:24], '1', bank.model_dump(mode='json')),
+                     'AUDIT_SKILL_BANK_REFERENCE_MISMATCH')
+            skills = bank.discover('MEMORY', has_previous_memory=previous is not None)
+        _require(set(history_execution) == expected_fields and ('evidence_chronology' in execution) == (skills is not None),
+                 'AUDIT_HISTORY_PROFILE_MISMATCH')
+        history = HistoricalDialogue(HistoricalEvidence(harness, scope, after.memory.episode_id), skills=skills)
         history_refs = iter(history_execution['call_refs'])
-    memory_contract = HISTORICAL_OPERATION_WIRE if history else OPERATION_WIRE_V2 if typed else OPERATION_WIRE_V1
+    memory_contract = history.output_contract if history else OPERATION_WIRE_V2 if typed else OPERATION_WIRE_V1
+
+    def legacy_proposal(value):
+        return separate_assessments(value)[0] if skills is not None else value
 
     def locator_aliases():
         return {**aliases, **{key: value.citation for key, value in history.citations.items()}} if history else aliases
@@ -89,7 +105,7 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
                  'time_boundary_status', 'time_boundary_precision', 'task_scope', 'task_next_key_step'}
     task = {key: packet['task'][key] for key in task_keys}
     memory_requests, decision_requests, locator_calls = [], [], {}
-    history_call_count = 0
+    history_call_count = skill_call_count = 0
     _require(len(after.calls) == len(after.requests), 'AUDIT_PROVIDER_REQUEST_RECEIPTS_MISSING')
     for request, call in zip(after.requests, after.calls, strict=True):
         _require(call.request_id == request.request_id and call.request_sha256 == canonical_sha256(request.model_dump(mode='json'))
@@ -108,14 +124,16 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
                      and not call.tool_calls and call.status != 'TOOL_CALLS', 'AUDIT_TOOL_OUTSIDE_MEMORY_WHITELIST')
         visible = json.loads(request.messages[1].content)
         if request.output_contract == 'PDAC21_OPERATION_LOCATOR_REPAIR_V1':
-            choices = ambiguous_quote_choices(memory_requests[-1].parsed_json, locator_aliases(), typed=typed)
+            choices = ambiguous_quote_choices(legacy_proposal(memory_requests[-1].parsed_json), locator_aliases(), typed=typed)
             _require(choices and visible == {'ambiguous_quotes': choices}, 'AUDIT_LOCATOR_SCOPE_CHANGED')
             locator_calls[request.request_id] = call
             continue
         _require(visible.get('task') == task, 'AUDIT_UNEXPECTED_TASK_INPUT')
         if request.output_contract == memory_contract:
-            _require(visible == {'task': task, 'permitted_citations': sources, 'previous_memory': previous_body},
-                     'AUDIT_MEMORY_REQUEST_HAS_UNAUTHORIZED_CONTENT')
+            expected = {'task': task, 'permitted_citations': sources, 'previous_memory': previous_body}
+            if skills is not None:
+                expected['memory_skill_catalog'] = [skill.catalog_entry() for skill in skills]
+            _require(visible == expected, 'AUDIT_MEMORY_REQUEST_HAS_UNAUTHORIZED_CONTENT')
             _require(not decision_requests, 'AUDIT_MEMORY_REQUEST_AFTER_DECISION')
             memory_requests.append(call)
             if history and call.status == 'TOOL_CALLS':
@@ -137,7 +155,10 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
                                  'request_id': request.request_id, 'invocation_id': call.invocation_id,
                                  'provider_usage': call.usage.model_dump(mode='json'), 'local_provider_calls': 0,
                                  'monetary_charge_status': 'NOT_REPORTED'}, 'AUDIT_HISTORICAL_CALL_RECEIPT_MISMATCH')
-                    history_call_count += 1
+                    if result['tool_call']['function']['name'] == SKILL_TOOL_NAME:
+                        skill_call_count += 1
+                    else:
+                        history_call_count += 1
         elif request.output_contract == (DECISION_WIRE_V2 if typed else 'PDAC21_DECISION_CANDIDATE_V1'):
             expected = {'task': task, 'action_space': packet['action_space'], 'current_memory': projected.body,
                         'condition_commitments': expected_history,
@@ -157,12 +178,16 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
              'AUDIT_LOCKED_OUTPUT_DOES_NOT_MATCH_PROVIDER_RESPONSE')
     locator = execution.get('locator_repair')
     effective = locator['effective_proposal'] if locator else execution['proposal']
-    rebuild = apply_operations(previous, old_revisions, effective, scope=scope, aliases=aliases,
+    core, assessments, application = separate_assessments(effective) if skills is not None else (effective, {}, None)
+    rebuild = apply_operations(previous, old_revisions, core, scope=scope, aliases=aliases,
                                historical_aliases=history.citations if history else None, run_id=after.memory.run_id, policy=policy)
     _require(rebuild.revisions == revisions and rebuild.update_log == after.memory.update_log
              and list(rebuild.changes) == execution['changes']
              and (after.memory.evidence, after.memory.beliefs, after.memory.uncertainties) == tuple(rebuild.components.values()),
              'AUDIT_EXECUTION_DIFFERS_FROM_SEALED_MEMORY')
+    if skills is not None:
+        expected = history.chronology_receipt(rebuild, assessments, application, previous, old_revisions, aliases)
+        _require(expected == execution['evidence_chronology'], 'AUDIT_EVIDENCE_CHRONOLOGY_CHANGED')
     operation_transition_changes(previous, after.memory, execution)
     if typed and (before is None or transition is not None):
         replay = prepare_replay(after.replay, release, packet_sha256=packet['packet_sha256'], previous_memory=previous,
@@ -183,7 +208,7 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
         _require(locator_call.raw_content_sha256 == locator_ref.sha256
                  and json.loads(artifacts.read(locator_ref)) == locator_call.parsed_json
                  and bind_quote_occurrences(execution['proposal'], locator_call.parsed_json,
-                     ambiguous_quote_choices(execution['proposal'], locator_aliases(), typed=typed)) == effective,
+                     ambiguous_quote_choices(legacy_proposal(execution['proposal']), locator_aliases(), typed=typed)) == effective,
                  'AUDIT_LOCATOR_CHANGED_CLINICAL_OPERATION')
     for failure in execution['operation_attempts']:
         ref = ArtifactRef.model_validate(failure['ref'])
@@ -199,6 +224,7 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
                  and assessment['status'] == 'UNDETERMINED', 'AUDIT_COMMITMENT_ASSESSMENT_CHANGED')
     return {'checkpoint_id': cp, 'status': 'PASS', 'memory_requests': len(memory_requests),
             **({'historical_tool_calls': history_call_count} if history else {}),
+            **({'skill_load_attempts': skill_call_count, 'skill_loaded': history.loaded_skill_ref is not None} if skills is not None else {}),
             'decision_requests': len(decision_requests), 'locator_repair_requests': len(locator_calls), 'permission_withholding': dict(Counter(prior.redactions.values())),
             'operation_counts': dict(Counter(row['operation'] for row in execution['changes'] if row['status'] == 'APPLIED')),
             'pending_count': sum(row['status'] == 'REVIEW_REQUIRED' for row in execution['changes']),
