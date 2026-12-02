@@ -17,7 +17,7 @@ from pancreatic_agent.sequential.historical_evidence import CHRONOLOGY_TOOLS
 from pancreatic_agent.sequential.memory_skills import SKILL_TOOL_NAME, MemorySkill, SkillBank
 from pancreatic_agent.sequential.model_gateway import ProviderObservation
 from pancreatic_agent.sequential.technical_rsi import Budget, TechnicalStrategyLifecycle, strategy_version
-from tests.sequential.test_cognitive_operations import observation
+from tests.sequential.test_cognitive_operations import observation, op
 from tests.sequential.test_development import repository, settings
 from tests.sequential.test_historical_evidence import CARRIED, CURRENT, FIRST, OLD_ONLY, _case, _decision, _scope, _tool
 
@@ -76,6 +76,15 @@ class ChronologyProvider:
                     'comparison_excerpts': [{'citation_id': match['citation_id'], 'exact_quote': OLD_ONLY}]}
                 result['operations'].append(append)
                 result['skill_application'] = {'skill_id': 'memory-compare', 'version': 1, 'targets': ['new_current', 'new_history']}
+        if self.behavior == 'statuses' and request.output_contract == CHRONOLOGY_WIRE and result['operations']:
+            result['operations'].extend([
+                op('ADD', 'B', 'new_belief', {'dimension': 'BIOLOGY', 'belief_type': 'DIAGNOSTIC_CERTAINTY',
+                   'state_value': 'synthetic assessment pending', 'status': 'INDETERMINATE',
+                   'support_evidence_ids': ['new_current'], 'reason': 'Synthetic comparison pending.'}),
+                op('ADD', 'U', 'new_question', {'question': 'Synthetic follow-up question',
+                   'next_key_step': None, 'existence': 'PRESENT', 'status': 'UNRESOLVED', 'blocking': 'UNCERTAIN',
+                   'support_evidence_ids': ['new_current'], 'potentially_decisive_evidence': None}),
+            ])
         return ProviderObservation(status='SUCCESS', raw_content=canonical_json(result),
             usage=Usage(status='REPORTED', prompt_tokens=5, completion_tokens=7, total_tokens=12))
 
@@ -222,3 +231,9 @@ def test_pdac_skill_004_one_verified_unit_feeds_two_typed_patches(tmp_path):
         assert life.current == parent
     finally:
         repo.close()
+
+
+def test_pdac_skill_005_checkpoint_collects_typed_beliefs_and_uncertainties(tmp_path):
+    _, _, rows, _ = _run(tmp_path, 'statuses')
+    assert rows[CURRENT]['belief_status'] == {'INDETERMINATE': 1}
+    assert rows[CURRENT]['uncertainty_status'] == {'UNRESOLVED': 1}

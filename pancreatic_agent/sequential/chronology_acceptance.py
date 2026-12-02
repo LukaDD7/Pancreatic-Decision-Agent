@@ -72,7 +72,7 @@ def checkpoint_observation(harness, before, after, artifacts, transition):
                                  for row in legacy.values()),
             'operations': list(changes.values()),
             'belief_types': sorted({item.belief_type for item in after.memory.beliefs if item.status != 'NOT_ASSESSED'}),
-            'belief_status': dict(Counter(item.status.value for item in after.memory.beliefs)),
+            'belief_status': dict(Counter(item.status for item in after.memory.beliefs)),
             'uncertainty_status': dict(Counter(item.status.value for item in after.memory.uncertainties)),
             'plan_ref': object_ref(after.plan).model_dump(mode='json'), 'mode': after.plan.mode.value,
             'actions': sorted(item.action_code for item in after.plan.actions),
