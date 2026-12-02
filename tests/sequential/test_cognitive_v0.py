@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from pancreatic_agent.contracts.pdac_v21.common import Usage
+from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, Usage
 from pancreatic_agent.contracts.pdac_v21.environment import SnapshotDisposition
 from pancreatic_agent.sequential.belief_state import BELIEF_STATE_POLICY
 from pancreatic_agent.sequential.cognitive_acceptance import compare_acceptance
@@ -18,7 +18,7 @@ from pancreatic_agent.sequential.development import DevelopmentReplayError
 from pancreatic_agent.sequential.model_gateway import ProviderObservation
 from pancreatic_agent.sequential.replay import object_ref
 from pancreatic_agent.sequential.technical_rsi import fixed_acceptance
-from scripts.cohort_construction.p2_checkpoint_harness.resume_cognitive_episode import restore_prefix
+from scripts.cohort_construction.p2_checkpoint_harness.resume_cognitive_episode import active_resume_ledger, restore_prefix
 from scripts.cohort_construction.p2_checkpoint_harness.run_development_transition import _write_private
 from tests.sequential.test_cognitive_operations import observation, op
 from tests.sequential.test_development import repository, settings
@@ -38,6 +38,8 @@ def issue(status, evidence=()):
 
 
 class TypedProvider:
+    offline_fixture = True
+
     def __init__(self, *, unknown_decision=False):
         self.requests = []
         self.unknown_decision = unknown_decision
@@ -221,12 +223,32 @@ def test_pdac_cog_006_resume_rejects_strategy_and_replays_sealed_prefix(tmp_path
                            expected_contract={**resumed.resume_contract(), 'memory_strategy': 'different'}, **kwargs)
         prefix = restore_prefix(original.harness, initial_root, original.settings.run_id, run.schedule, resumed.artifacts,
                                 expected_contract=resumed.resume_contract(), **kwargs)
-        assert resumed._episode_call_budget(prefix) == 18
+        from pancreatic_agent.sequential.persistence import BindingMismatch
+        with pytest.raises(BindingMismatch, match="ORIGINAL_RUN_AUTHORIZATION"):
+            resumed.execute_episode(resume=prefix, checkpoint_limit=2)
+        resumed.repository.close()
+        continuation = tmp_path / 'continuation'
+        continuation.mkdir()
+        (continuation / 'runs.sqlite3').symlink_to(active_resume_ledger(initial_root, original.settings.run_id))
+        resumed = setup_run(continuation, provider_after_prefix)
+        prefix = restore_prefix(original.harness, initial_root, original.settings.run_id, run.schedule, resumed.artifacts,
+                                expected_contract=resumed.resume_contract(), **kwargs)
+        assert resumed._episode_call_budget(prefix) == 20
+        assert sum(row[0] for row in resumed.repository.connection.execute(
+            "SELECT http_attempt_count FROM model_invocations")) == 2
         replay = resumed.execute_episode(resume=prefix, checkpoint_limit=2)
         first, second = replay.checkpoints.values()
         assert second.memory.previous_memory_ref == object_ref(first.memory)
         assert replay.receipt['resource_use']['provider_calls'] == 4
         assert replay.receipt['new_resource_use']['provider_calls'] == 2
+        assert replay.receipt['checkpoints'][:1] == run.receipt['checkpoints']
+        _write_private(continuation / 'episode_receipt.json', replay.receipt)
+        restored = restore_prefix(resumed.harness, continuation, resumed.settings.run_id, replay.schedule,
+                                  original.artifacts, expected_contract=resumed.resume_contract(), **kwargs)
+        assert tuple(restored) == tuple(replay.checkpoints)
+        for comparison in ('cognitive_transition_ref', 'decision_transition_ref'):
+            ref = ArtifactRef.model_validate(replay.receipt['checkpoints'][1][comparison])
+            assert original.artifacts.exists(ref)
     finally:
         original.repository.close()
         resumed.repository.close()
@@ -263,3 +285,65 @@ def test_pdac_cog_008_repeated_verbatim_text_keeps_distinct_source_positions(typ
     duplicate = apply_operations(None, {}, {'operations': [left, right]}, **bindings)
     assert len(duplicate.components['E']) == 1
     assert duplicate.changes[1]['status'] == 'EXACT_EXISTING_REFERENCE'
+
+
+class FieldRepairProvider(TypedProvider):
+    def __init__(self, outcome):
+        super().__init__()
+        self.outcome = outcome
+        self.patch_requests = []
+
+    async def send_once(self, request):
+        response = await super().send_once(request)
+        body = json.loads(request.messages[1].content)
+        if request.output_contract == OPERATION_WIRE_V2 and self.memories == 1:
+            proposal = json.loads(response.raw_content)
+            proposal["operations"][2]["changes"]["support_evidence_ids"] = ["new_unknown"]
+            return replace(response, raw_content=canonical_json(proposal))
+        if request.output_contract == "PDAC21_OPERATION_FIELD_REPAIR_V1":
+            self.patch_requests.append(body)
+            assert body["operation_index"] == 2
+            assert body["fields"] == ["changes.support_evidence_ids"]
+            assert body["dependent_indices"] == [0, 1]
+            reply = {"set": {"changes.support_evidence_ids": ["new_observation"]},
+                     "reconfirmed": [1], "dependent_edits": [
+                         {"operation_index": 0, "set": {"changes.state_value": "revised after checking extent"}}]}
+            if self.outcome == "unisolated":
+                reply = {"unisolated_target": "new_observation", "reason": "The observation also needs correction."}
+            elif self.outcome == "outside":
+                reply["set"]["changes.belief_type"] = "ANATOMICAL_RESECTABILITY"
+            elif self.outcome == "unaccounted":
+                reply["reconfirmed"] = []
+            elif self.outcome == "invalid":
+                reply["set"]["changes.support_evidence_ids"] = ["still_unknown"]
+            return replace(response, raw_content=canonical_json(reply))
+        return response
+
+
+@pytest.mark.parametrize("outcome", ["local", "unisolated", "outside", "unaccounted", "invalid"])
+def test_i06_i07_repair_scope_atomicity_and_replay(tmp_path, outcome):
+    adapter = FieldRepairProvider(outcome)
+    runner = setup_run(tmp_path, adapter)
+    try:
+        if outcome in ("outside", "unaccounted", "invalid"):
+            expected = "UNKNOWN_OR_WITHHELD" if outcome == "invalid" else "FIELD_REPAIR_OUTSIDE_SCOPE"
+            with pytest.raises(OperationError, match=expected):
+                runner.execute_episode(checkpoint_limit=1)
+            assert adapter.memories == 1 and not adapter.decisions
+            return
+        state, = runner.execute_episode(checkpoint_limit=1).checkpoints.values()
+        assert adapter.decisions == 1 and len(adapter.patch_requests) == 1
+        assert adapter.memories == (2 if outcome == "unisolated" else 1)
+        record = state.operation_execution
+        if outcome == "local":
+            assert record["proposal"]["operations"][2]["changes"]["support_evidence_ids"] == ["new_unknown"]
+            repair = record["field_repair"]
+            assert repair["effective_proposal"]["operations"][3] == record["proposal"]["operations"][3]
+            assert repair["effective_proposal"]["operations"][1] == record["proposal"]["operations"][1]
+            assert any(b.state_value == "revised after checking extent" for b in state.memory.beliefs)
+        else:
+            assert any(row["code"] == "DEPENDENT_JUDGMENT_REQUIRES_REVISION" for row in record["operation_attempts"])
+        assert state.plan.memory_ref == object_ref(state.memory)
+        assert verify_operation_checkpoint(runner.harness, None, state, runner.artifacts, "MEDIATED")["status"] == "PASS"
+    finally:
+        runner.repository.close()

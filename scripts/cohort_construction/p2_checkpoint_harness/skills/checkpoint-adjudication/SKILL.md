@@ -12,7 +12,7 @@ description: 用最小按需检索裁决候选CP的证据演化、同轮支持�
 ## 先处理时间与任务冲突
 
 1. 逐页 `list_candidate_checkpoints`，找出 `review_flags` 含 `ACTION_TASK_MISMATCH_REVIEW_REQUIRED` 的CP。先调用 `read_checkpoint_action_review_context`，阅读当前CP、可选候选动作、`acquisition_clocks`、phase和手术边界；字典动作仅为可选参考。
-2. `read_source(source_id,start=0)` 完整读取至少一份当前来源及至少一份 `operation_source_ids` 中的手术记录，均省略end。若结果被spill替换为头尾预览，必须用 `read_spilled` 对该locator分页读完，预览不算全文。不能只凭 `ACTION_TASK_MISMATCH_REVIEW_REQUIRED` 标签或动作名称下结论。
+2. `read_source(source_id,start=0)` 完整读取至少一份当前来源及至少一份 `operation_source_ids` 中的手术记录，均省略end。若结果被spill替换为头尾预览，必须用 `read_spilled` 使用返回的 handle 分页读完，预览不算全文。不能只凭 `ACTION_TASK_MISMATCH_REVIEW_REQUIRED` 标签或动作名称下结论。
 3. 每个标记CP调用一次 `review_checkpoint_action`。report time只是正式报告时间代理，不是医生实际阅片或知晓结果的时刻；医生可能提前阅片。但手术开始前已完成、报告时间代理落在手术后的检查不再承担独立的术前评价任务时，用 `REMOVE_INDEPENDENT_CP` 撤销独立诊断CP；报告原文仍由程序保留为上下文。若仍有独立术后管理任务，用 `RETAIN_CP_WITH_ACTION` 保留CP，动作参考可全部留空，也可用 `OTHER_SPECIFIED` 自由描述字典外动作，不做动作阶段或完整性校验；是否留空不影响本复审。
 4. 管理CP不能用这个动作工具删除。动作复审完成后才进入管理CP证据演化裁决；被撤销的诊断CP立即退出比较状态，程序自动确定下一个最近保留comparator，不需要Agent选择。
 
@@ -21,7 +21,7 @@ description: 用最小按需检索裁决候选CP的证据演化、同轮支持�
 1. 逐页 `list_candidate_checkpoints`，完成上述动作复审后，管理CP按clock从早到晚处理；其他诊断CP不做证据演化裁决。
 2. 每个管理CP调用 `read_checkpoint_adjudication_context`。程序返回当前CP、唯一最近保留或待核comparator和 `same_time_candidate_states` 同刻候选索引，不需要选择或填写comparator ID。待核CP若最终保留为独立候选，也进入后续实际比较全景。
 3. 阅读上下文中的双方clock、kind、candidate_actions、member spans和 `diagnostic_target_source_ids`，再 `read_source(source_id,start=0)` 完整读取至少一份当前CP来源和至少一份管理comparator来源至文末（end省略），不得只读candidate附近片段或结构化详情就声称全篇没有新证据。同刻候选不能严格定序，但不妨碍语义判断：横向阅读原文后，可以判同轮支持、重复计划或执行；只有语义关系也不明时才待核。
-4. 若上下文有 `timed_interval_report_groups`，逐组 `read_source` 其 `representative_source_id`。这些是程序按报告时钟确定落在当前区间的原始检验、影像、病理或高风险检查报告；区间内检验合并为一个批次，只读一个最新异常代表项核对是否有新检验，不需要逐项阅读，也不能声称已读所有项目。裁决理由必须处理这类新报告，不得再写“无新检查”。程序确认存在这些新报告时不得提交无新增的 `SUPPORT_ONLY`；引用新报告后按是否形成实质再评价选择 `RETAIN_CP` 或 `CONTEXT_ONLY`，只有关系确实不明时才提交 `REVIEW_REQUIRED+UNCERTAIN`。
+4. 若上下文有 `timed_interval_report_groups`，逐组核对其 `representative_source_id`。上下文的 `required_reports` 已完整交付的报告可直接使用。仅对其余必读报告使用 `read_source`；分页预览可用 handle 读全或直接读取相应报告。这些是程序按报告时钟确定落在当前区间的原始检验、影像、病理或高风险检查报告；区间内检验合并为一个批次，只读一个最新异常代表项核对是否有新检验，不需要逐项阅读，也不能声称已读所有项目。裁决理由必须处理这类新报告，不得再写“无新检查”。程序确认存在这些新报告时不得提交无新增的 `SUPPORT_ONLY`；引用新报告后按是否形成实质再评价选择 `RETAIN_CP` 或 `CONTEXT_ONLY`，只有关系确实不明时才提交 `REVIEW_REQUIRED+UNCERTAIN`。
 5. 当前文书只是旧报告复述、既定计划、转科、执行或更具体安排，且没有新区间证据时，直接 `SUPPORT_ONLY`，不需要引文，也不要求读取诊断comparator的报告正文。若文书记载的是comparator之后新发生的外院检查、治疗经过或疗效变化，则不属于旧复述，按证据演化继续判断。
 6. 准备声称 `RETAIN_CP` 或 `CONTEXT_ONLY` 的 `NEW_EVIDENCE_ROUND` 时，诊断comparator的目标报告必须在当前上下文中读取；此前其他CP的读取不替代本次读取。新证据关系不清时可选检索、读取相关原始证据，不要求为了提交REVIEW而补读诊断报告。
 7. 证据演化与来源核验分开。外院或来源不明的原报告未交付，不妨碍当前文书记录构成新证据：引用当前文书中的逐字复述，设置 `evidence_source_status=EXTERNAL_RESTATEMENT` 或 `UNATTRIBUTED_RESTATEMENT`，程序自动添加来源与底层时间待核标签。原报告可找到且证明是comparator旧报告时，仍须引用原报告，不得重新定时。

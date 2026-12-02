@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from typing import Literal
 
-from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, Producer
+from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, CompletedStageResult, Producer, TaskContract
 from pancreatic_agent.contracts.pdac_v21.environment import (
     CheckpointTransition,
+    ReleasePackage,
     VerificationStatus,
 )
 from pancreatic_agent.contracts.pdac_v21.memory_decision import (
@@ -16,8 +18,9 @@ from pancreatic_agent.contracts.pdac_v21.memory_decision import (
 )
 
 from .cognitive_operations import model_objects
-from .contracts import canonical_sha256, seal, verify_sealed
-from .replay import object_ref
+from .contracts import canonical_sha256, seal, validate_stage_result, verify_sealed
+from .persistence import AccessContext, AttemptKey, RunRepository
+from .replay import formal_release_binding, object_ref, require_formal_transition_endpoints
 from .semantic_alignment import action_alignment, commitment_diff, memory_alignment
 
 
@@ -33,13 +36,21 @@ def derive_model_transition(
     producer: Producer,
     created_at: str,
     require_independent_review: bool = True,
+    endpoint_releases: tuple[ReleasePackage, ReleasePackage] | None = None,
+    endpoint_tasks: tuple[TaskContract, TaskContract] | None = None,
     citation_versions: dict[str, str] | None = None,
     operation_execution: dict | None = None,
 ) -> CognitiveTransition:
     for value in (transition, previous_memory, current_memory):
         verify_sealed(value)
-    if require_independent_review and transition.independent_validity != VerificationStatus.VALID:
-        raise TransitionDerivationError("TRANSITION_INDEPENDENT_REVIEW_REQUIRED")
+    if require_independent_review:
+        if (transition.analysis_eligibility != "ELIGIBLE" or transition.independent_validity != VerificationStatus.VALID
+                or endpoint_releases is None):
+            raise TransitionDerivationError("TRANSITION_INDEPENDENT_REVIEW_REQUIRED")
+        require_formal_transition_endpoints(transition, endpoint_releases, endpoint_tasks)
+        for release, memory in zip(endpoint_releases, (previous_memory, current_memory), strict=True):
+            if formal_release_binding(release) not in memory.input_bindings:
+                raise TransitionDerivationError("FORMAL_MEMORY_RELEASE_BINDING_REQUIRED")
     if transition.from_checkpoint_ref != previous_memory.checkpoint_ref:
         raise TransitionDerivationError("COGNITIVE_TRANSITION_FROM_BINDING_MISMATCH")
     if transition.to_checkpoint_ref != current_memory.checkpoint_ref:
@@ -193,8 +204,33 @@ def evaluate_decision_update(
     *,
     previous_reference_acceptable_modes: frozenset[str],
     current_reference_acceptable_modes: frozenset[str],
+    repository: RunRepository | None = None,
+    attempt: AttemptKey | None = None,
 ) -> Literal["SUCCESS", "FAILURE", "NOT_APPLICABLE"]:
+    """Use the DecisionTransition actually committed by the licensed formal trajectory."""
     verify_sealed(transition)
+    if repository is None or attempt is None:
+        raise TransitionDerivationError("FORMAL_COMMITTED_RESULT_REQUIRED")
+    _, scope = repository.current_run_authorization(attempt.run_id)
+    if scope["purpose"] != "MODEL_FORMAL" or scope["context"]["patient_id"] != transition.patient_id:
+        raise TransitionDerivationError("FORMAL_COMMITTED_RESULT_REQUIRED")
+    committed = repository.committed_for_attempt(attempt)
+    if committed is None:
+        raise TransitionDerivationError("FORMAL_COMMITTED_RESULT_REQUIRED")
+    body = json.loads(committed["result_json"])
+    stage = validate_stage_result(body)
+    if (canonical_sha256(body) != committed["result_sha256"] or not isinstance(stage, CompletedStageResult)
+            or stage.output_ref.artifact_id != "CHECKPOINT-EXECUTION-" + attempt.run_id):
+        raise TransitionDerivationError("FORMAL_COMMITTED_RESULT_REQUIRED")
+    access = AccessContext(transition.patient_id, scope["context"]["purpose"],
+                           frozenset({stage.output_ref.artifact_id}), attempt.run_id)
+    record = json.loads(repository.artifacts.read(stage.output_ref, access, repository))
+    if (record.get("decision_transition") != transition.model_dump(mode="json")
+            or record["release"]["purpose"] != "MODEL_FORMAL"
+            or scope["releases"].get(attempt.unit_id) != record["release"]["content_sha256"]
+            or record["replay"]["previous_decision_ref"] != transition.previous_plan_ref.model_dump(mode="json")):
+        raise TransitionDerivationError("DECISION_TRANSITION_COMMITTED_OUTPUT_MISMATCH")
+    repository.current_run_authorization(attempt.run_id)
     previous_mode = transition.previous_mode.value
     if (previous_mode not in previous_reference_acceptable_modes
             or previous_mode in current_reference_acceptable_modes):

@@ -217,7 +217,7 @@ eval.py         新旧两套产出的可核对计数比较（不是临床准确�
 | `compaction` 保留 | `retain_tokens` | `0.16 × (W − O)` 逐字保留 |
 | `compaction` 事务 | `compact()` | start → summary → `surfaceOp.replace` → end |
 | `compaction` 配对 | `balance_edges()` | 两端外扩，绝不相交 tool call/result |
-| `spill` | `spill.py` | 预览 + `locator:`，读回失败时保留原文 |
+| `spill` | `spill.py` | 预览和本次运行的 `handle`，写入失败时保留工具原文 |
 | `skill` / `tool-skill` | `skills.py` + `agent.py` | 一行目录进 system，正文按需加载 |
 | `agent-loop` | `agent.py` | turn/step 模型；预算硬停是 stop reason |
 | “model-visible means logged” | `session.py` | 每次请求的字节都能从日志复原 |

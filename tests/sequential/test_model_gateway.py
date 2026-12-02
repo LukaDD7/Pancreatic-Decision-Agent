@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
+
+from pancreatic_agent.sequential.contracts import seal
+from tests.sequential.test_memory_decision import release_at
 
 import openai
 import pytest
@@ -35,9 +39,9 @@ def request(request_id="REQ-1"):
                         response_mode="JSON_OBJECT")
 
 
-def context(condition="Z0", repetition=0, patient="P", purpose="D_evo"):
+def context(condition="Z0", repetition=0, patient="P", purpose="D_evo", run_id="RUN"):
     value = InvocationContext(patient_id=patient, purpose=purpose, condition=condition,
-                              repetition=repetition, run_id="RUN", budget_id="B", cache_namespace="pending")
+                              repetition=repetition, run_id=run_id, budget_id="B", cache_namespace="pending")
     return value.model_copy(update={"cache_namespace": expected_cache_namespace(value)})
 
 
@@ -47,17 +51,54 @@ def success(content='{"mode":"ADVANCE"}'):
         provider_request_id="provider-1", http_status=200)
 
 
-def test_tech008_cache_is_bound_to_patient_condition_run_and_independent_repetition():
+def authorize(gateway, ctx=None, req=None):
+    ctx, req = ctx or context(), req or request()
+    from tests.sequential.synthetic import checkpoint
+    cp = seal(checkpoint().model_copy(update={"patient_id": ctx.patient_id, "content_sha256": None}))
+    release, _ = release_at(cp)
+    gateway.start_run(ctx, "EP-1", [release], req.model, {req.output_contract}, "test-config",
+                      authorized_by="fixture-coordinator", expires_at=time.time() + 300)
+    gateway.bind_request(req, ctx, "EP-1", [release])
+    return release
+
+
+def new_gateway(root, adapter):
+    repo = RunRepository(root / "ledger.sqlite", ArtifactRepository(root / "artifacts"))
+    repo.create_run("RUN", "P", "D_evo", max_model_requests=4)
+    return UnifiedModelGateway(adapter, repository=repo, max_attempts=1)
+
+
+@pytest.mark.parametrize("adapter", [
+    OpenAISDKAdapter(api_key="not-used", client=SimpleNamespace()),
+    LegacyTransportAdapter(SimpleNamespace(max_attempts=1)),
+], ids=["sdk", "legacy"])
+def test_network_adapters_require_explicit_grant_even_for_synthetic_releases(tmp_path, adapter):
+    gateway = new_gateway(tmp_path, adapter)
+    release, _ = release_at()
+    ctx, req = context(), request()
+    try:
+        with pytest.raises(BindingMismatch, match="EXPLICIT_RUN_AUTHORIZATION_REQUIRED"):
+            gateway.start_run(ctx, "EP-1", [release], req.model, {req.output_contract}, "test-config")
+        assert not gateway.repository.has_run_authorization(ctx.run_id)
+    finally:
+        gateway.repository.close()
+
+
+def test_tech008_cache_is_bound_to_patient_condition_run_and_independent_repetition(tmp_path):
     async def scenario():
         provider = StaticProviderAdapter([success(), success(), success(), success()])
-        gateway = UnifiedModelGateway(provider, max_attempts=1)
+        gateway = new_gateway(tmp_path, provider)
+        authorize(gateway)
         first = await gateway.invoke(request(), context())
         cached = await gateway.invoke(request(), context())
         assert first.provider_invocation_occurred and cached.cache_hit
         assert not cached.provider_invocation_occurred
-        await gateway.invoke(request(), context(condition="Z1"))
-        await gateway.invoke(request(), context(repetition=1))
-        await gateway.invoke(request(), context(patient="OTHER"))
+        for ctx in (context(condition="Z1", run_id="R2"), context(repetition=1, run_id="R3"),
+                    context(patient="OTHER", run_id="R4")):
+            gateway.repository.create_run(ctx.run_id, ctx.patient_id, ctx.purpose, max_model_requests=1)
+            authorize(gateway, ctx)
+            assert not (await gateway.invoke(request(), ctx)).cache_hit
+        gateway.repository.close()
         assert len(provider.calls) == 4
     asyncio.run(scenario())
 
@@ -72,6 +113,7 @@ def test_tech009_only_gateway_retries_and_http_attempts_match_ledger(tmp_path):
         ])
         gateway = UnifiedModelGateway(provider, repository=repository, max_attempts=2,
                                       sleeper=lambda _: asyncio.sleep(0))
+        authorize(gateway)
         result = await gateway.invoke(request(), context())
         assert result.status == "SUCCESS"
         assert len(provider.calls) == 2
@@ -88,6 +130,7 @@ def test_tech006_timeout_after_send_is_unknown_and_not_retried(tmp_path):
         repository.create_run("RUN", "P", "D_evo", max_model_requests=3)
         provider = StaticProviderAdapter([openai.APITimeoutError(request=None)])
         gateway = UnifiedModelGateway(provider, repository=repository, max_attempts=3)
+        authorize(gateway)
         result = await gateway.invoke(request(), context())
         assert result.status == "EXTERNAL_OUTCOME_UNKNOWN"
         assert result.usage.status == "UNKNOWN" and result.usage.total_tokens is None
@@ -97,7 +140,7 @@ def test_tech006_timeout_after_send_is_unknown_and_not_retried(tmp_path):
     asyncio.run(scenario())
 
 
-def test_tech012_sdk_adapter_preserves_refusal_usage_and_tool_request_semantics():
+def test_tech012_sdk_adapter_preserves_refusal_usage_and_tool_request_semantics(tmp_path):
     class Completions:
         async def create(self, **kwargs):
             self.kwargs = kwargs
@@ -107,18 +150,24 @@ def test_tech012_sdk_adapter_preserves_refusal_usage_and_tool_request_semantics(
     completions = Completions()
     client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
     adapter = OpenAISDKAdapter(api_key="not-used", client=client, thinking="disabled")
-    observation = asyncio.run(adapter.send_once(request()))
+    gateway = new_gateway(tmp_path / "configured", adapter)
+    authorize(gateway)
+    observation = asyncio.run(gateway.invoke(request(), context()))
+    gateway.repository.close()
     assert observation.status == "REFUSED"
     assert observation.refusal == "synthetic refusal"
     assert observation.usage.total_tokens == 1
     assert completions.kwargs["response_format"] == {"type": "json_object"}
     assert completions.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
     without_thinking = OpenAISDKAdapter(api_key="not-used", client=client)
-    asyncio.run(without_thinking.send_once(request()))
+    gateway = new_gateway(tmp_path / "default", without_thinking)
+    authorize(gateway)
+    asyncio.run(gateway.invoke(request(), context()))
+    gateway.repository.close()
     assert "thinking" not in completions.kwargs
 
 
-def test_sdk_adapter_can_isolate_and_close_each_provider_connection(monkeypatch):
+def test_sdk_adapter_can_isolate_and_close_each_provider_connection(monkeypatch, tmp_path):
     clients = []
 
     class Completions:
@@ -145,19 +194,24 @@ def test_sdk_adapter_can_isolate_and_close_each_provider_connection(monkeypatch)
     adapter = OpenAISDKAdapter(
         api_key="not-used", base_url="https://synthetic.invalid", thinking="disabled",
         fresh_client_per_request=True)
-    asyncio.run(adapter.send_once(request("REQ-FRESH-1")))
-    asyncio.run(adapter.send_once(request("REQ-FRESH-2")))
+    gateway = new_gateway(tmp_path, adapter)
+    for number in (1, 2):
+        req = request(f"REQ-FRESH-{number}")
+        authorize(gateway, req=req)
+        asyncio.run(gateway.invoke(req, context()))
+    gateway.repository.close()
     assert len(clients) == 2
     assert all(client.closed for client in clients)
 
 
-def test_tech012_legacy_and_sdk_adapters_share_gateway_output_contract():
+def test_tech012_legacy_and_sdk_adapters_share_gateway_output_contract(tmp_path):
     class Legacy:
         max_attempts = 1
         def complete(self, messages, **kwargs):
             return {"mode": "ADVANCE"}, {"usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}
     async def scenario():
-        gateway = UnifiedModelGateway(LegacyTransportAdapter(Legacy()), max_attempts=1)
+        gateway = new_gateway(tmp_path, LegacyTransportAdapter(Legacy()))
+        authorize(gateway)
         result = await gateway.invoke(request(), context())
         assert result.status == "SUCCESS"
         assert result.parsed_json == {"mode": "ADVANCE"}
@@ -171,6 +225,7 @@ def test_aud004_gateway_rejects_cross_patient_cross_purpose_and_stale_cached_con
         repository.create_run("RUN", "P", "D_evo", max_model_requests=3)
         provider = StaticProviderAdapter([success()])
         gateway = UnifiedModelGateway(provider, repository=repository, max_attempts=1)
+        authorize(gateway, req=request("CONTROL"))
         assert (await gateway.invoke(request("CONTROL"), context())).status == "SUCCESS"
         with pytest.raises(BindingMismatch, match="PATIENT_OR_PURPOSE"):
             await gateway.invoke(request("WRONG-PATIENT"), context(patient="OTHER"))
@@ -198,6 +253,7 @@ def test_aud005_cancelled_invocation_is_unknown_and_cannot_be_resent_on_recovery
         repository = RunRepository(tmp_path / "ledger.sqlite", ArtifactRepository(tmp_path / "artifacts"))
         repository.create_run("RUN", "P", "D_evo", max_model_requests=3)
         provider = InterruptedProvider()
+        authorize(UnifiedModelGateway(provider, repository=repository))
         with pytest.raises(asyncio.CancelledError):
             await UnifiedModelGateway(provider, repository=repository, max_attempts=1).invoke(request(), context())
         row = repository.connection.execute(
@@ -218,6 +274,7 @@ def test_aud005_terminal_failure_can_be_retried_without_blocking_a_new_invocatio
         repository.create_run("RUN", "P", "D_evo", max_model_requests=3)
         provider = StaticProviderAdapter([RuntimeError("TERMINAL_SYNTHETIC_FAILURE"), success()])
         gateway = UnifiedModelGateway(provider, repository=repository, max_attempts=1)
+        authorize(gateway)
         assert (await gateway.invoke(request(), context())).status == "FAILED"
         assert (await gateway.invoke(request(), context())).status == "SUCCESS"
         assert len(provider.calls) == 2

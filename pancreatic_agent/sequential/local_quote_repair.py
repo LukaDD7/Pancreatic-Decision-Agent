@@ -43,6 +43,7 @@ def execute_supported_quote_repair(runner, original, claim, verification, *, ver
         raise ValueError('LOCAL_REPAIR_CLAIM_OBJECT_MISMATCH')
     runner.repository.ensure_run(runner.settings.run_id, runner.settings.patient_id, 'D_evo',
                                  max_model_requests=runner.settings.max_model_requests)
+    runner._authorize_run([original.checkpoint_ref.artifact_id])
     memory_request = runner._request('MEMORY', release.checkpoint_ref.artifact_id,
                                      bundle, packet, None, None)
     quote_request = runner._quote_repair_request(

@@ -125,7 +125,7 @@ def audit_episode(migration, source, output, *, critic_checkpoint=None):
         raise ValueError('AUDIT_REQUIRES_OPERATION_EPISODE')
     artifacts = ArtifactRepository(source / 'artifacts')
     frames = episode_frames(harness, source, receipt)
-    schedule = episode_schedule(harness, case_id, episode_id)
+    schedule = episode_schedule(harness, case_id, episode_id).require_complete()
     by_cp = {frame.replay.checkpoint_ref.artifact_id: frame for frame in frames}
     rows = []
     for frame, (cp, parent, edge) in zip(frames, schedule):

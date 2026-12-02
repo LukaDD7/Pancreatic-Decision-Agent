@@ -82,6 +82,7 @@ class CriticCase:
     content: tuple[dict[str, Any], ...]
     alignment_rows: tuple[dict[str, Any], ...]
     data_origin: Any
+    releases: tuple
     uses_operations: bool = False
     cognitive_v0: bool = False
 
@@ -285,7 +286,7 @@ def prepare_critic_case(harness, transition, before, after, *, artifacts=None) -
                      'basis': basis, 'delta_ref': object_ref(item).model_dump(mode='json') if item else None})
     return CriticCase(transition.patient_id, transition.episode_id, object_ref(transition),
                       {'BEFORE': transition.from_checkpoint_ref, 'AFTER': transition.to_checkpoint_ref},
-                      tuple(content), tuple(rows), transition.data_origin, uses_operations, cognitive_v0)
+                      tuple(content), tuple(rows), transition.data_origin, (before.release, after.release), uses_operations, cognitive_v0)
 
 
 def _pointer(body, path):
@@ -304,7 +305,8 @@ def _pointer(body, path):
 
 class DevelopmentCriticRunner:
     def __init__(self, case: CriticCase, repository, adapter, *, run_id, condition, model,
-                 created_at, code_commit, max_output_tokens=4000, timeout_seconds=300, progress=None, focus=None):
+                 created_at, code_commit, max_output_tokens=4000, timeout_seconds=300, progress=None, focus=None,
+                 authorization_ref=None, authorization_expires_at=None):
         if condition not in {'F0', 'F1', 'F2'}:
             raise CriticExecutionError('UNKNOWN_CRITIC_CONDITION')
         self.case, self.repository = case, repository
@@ -313,6 +315,7 @@ class DevelopmentCriticRunner:
         self.max_output_tokens, self.timeout_seconds = max_output_tokens, timeout_seconds
         self.progress = progress
         self.focus = focus
+        self.authorization_ref, self.authorization_expires_at = authorization_ref, authorization_expires_at
         provisional = InvocationContext(patient_id=case.patient_id, purpose='D_evo', condition=condition,
                                         repetition=0, run_id=run_id, budget_id='BUDGET-' + run_id,
                                         cache_namespace='pending')
@@ -341,6 +344,7 @@ class DevelopmentCriticRunner:
         self._store(request, request.request_id)
         if self.progress:
             self.progress({'event': 'CRITIC_CALL_STARTED', 'condition': self.condition, 'stage': stage})
+        self.gateway.bind_request(request, self.context, self.case.episode_id, self.case.releases)
         call = _invoke_sync(self.gateway, request, self.context)
         self._store(call, call.invocation_id)
         self.requests.append(request)
@@ -444,9 +448,16 @@ class DevelopmentCriticRunner:
         return repaired, request
 
     def execute(self):
+        self.repository.ensure_run(self.run_id, self.case.patient_id, 'D_evo',
+                                   max_model_requests=2 if self.case.cognitive_v0 else 3)
+        self.gateway.start_run(self.context, self.case.episode_id, self.case.releases, self.model,
+            {'PDAC21_CRITIC_FEEDBACK_V1', 'PDAC21_CRITIC_METADATA_REPAIR_V1', 'PDAC21_CRITIC_PRELIMINARY_V1'},
+            canonical_sha256([self.code_commit, self.focus, self.case.transition_ref.sha256,
+                              self.max_output_tokens, self.timeout_seconds, self.case.entries() and
+                              [item.content_sha256 for item in self.case.entries()]]),
+            authorized_by=self.authorization_ref, expires_at=self.authorization_expires_at)
         if self.case.cognitive_v0:
             return self._execute_cognitive()
-        self.repository.ensure_run(self.run_id, self.case.patient_id, 'D_evo', max_model_requests=3)
         preliminary_input = {'stage': 'CURRENT_CP_PRELIMINARY', 'content': self.case.visible(
             current_only=True, sources_only=True), 'development_only': True}
         preliminary_contract = {
@@ -588,7 +599,6 @@ class DevelopmentCriticRunner:
 
         if self.condition not in {'F0', 'F2'}:
             raise CriticExecutionError('COGNITIVE_CRITIC_REQUIRES_SINGLE_OR_LONGITUDINAL')
-        self.repository.ensure_run(self.run_id, self.case.patient_id, 'D_evo', max_model_requests=2)
         single = self.case.visible(current_only=True)
         ids = {row['content_id'] for row in single}
         visible = {'stage': 'FEEDBACK', 'content': single, 'development_only': True}

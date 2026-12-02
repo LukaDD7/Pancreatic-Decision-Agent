@@ -19,6 +19,7 @@ from pancreatic_agent.contracts.pdac_v21.common import (
     ModelMessage,
     ModelRequest,
     Producer,
+    TaskContract,
     UnknownStageResult,
     Usage,
 )
@@ -97,6 +98,8 @@ class ExecutionSettings(ExecutionModel):
     max_total_tokens: int | None = Field(default=None, ge=0)
     max_output_tokens: int = Field(default=8192, gt=0)
     timeout_seconds: float = Field(default=120, gt=0)
+    authorization_ref: str | None = None
+    authorization_expires_at: float | None = None
     executor_id: str = "pdac-v21-domain-executor"
     code_commit: str = "development"
 
@@ -120,6 +123,7 @@ class ReviewSubmission(ExecutionModel):
 
 class CheckpointExecutionInput(ExecutionModel):
     release: ReleasePackage
+    task: TaskContract | None = None
     packet_sha256: str
     transition: CheckpointTransition | None = None
     decision_rationale_change: str | None = None
@@ -238,6 +242,7 @@ def _condition_input(
             run_id=settings.run_id,
             repetition=settings.repetition,
             z0_measurement_mode=None,
+            development_only=settings.purpose == "D_evo",
         ).decision_input
     return ConditionDecisionInput(
         condition=settings.condition,
@@ -363,12 +368,19 @@ class SequentialDomainExecutor:
             settings.purpose,
             max_model_requests=settings.max_model_requests,
         )
+        self.gateway.start_run(_context(settings), settings.episode_id, [item.release for item in value.checkpoints],
+            settings.model, {"PDAC21_MEMORY_CANDIDATE_V1", "PDAC21_DECISION_CANDIDATE_V1"},
+            canonical_sha256(settings.model_dump(mode="json")), authorized_by=settings.authorization_ref,
+            expires_at=settings.authorization_expires_at,
+            resume=any(item.resume_submission_id is not None for item in value.checkpoints))
         results: list[CheckpointExecutionResult] = []
         previous: CheckpointExecutionRecord | None = None
         synthetic_reviews = 0
+        previous_task = None
         for item in value.checkpoints:
             result, previous = self._execute_checkpoint(
-                settings, item, previous, after_commit=after_commit)
+                settings, item, previous, after_commit=after_commit, previous_task=previous_task)
+            previous_task = item.task
             results.append(result)
             if result.status != "COMPLETED":
                 break
@@ -397,8 +409,8 @@ class SequentialDomainExecutor:
                   else results[-1].status)
         return self._receipt(status, settings, results, synthetic_reviews)
 
-    def _execute_checkpoint(self, settings, item, previous, *, after_commit):
-        bundle = self._replay(settings, item, previous)
+    def _execute_checkpoint(self, settings, item, previous, *, after_commit, previous_task=None):
+        bundle = self._replay(settings, item, previous, previous_task)
         replay = bundle.replay
         condition_input = _condition_input(settings, item.release, previous)
         unit_id = item.release.checkpoint_ref.artifact_id
@@ -416,7 +428,7 @@ class SequentialDomainExecutor:
 
         def executor(lease: AttemptLease):
             return self._build_stage_result(
-                settings, item, bundle, condition_input, previous, assignment_id, lease)
+                settings, item, bundle, condition_input, previous, assignment_id, lease, previous_task)
 
         graph_result = run_business_graph(
             self.repository,
@@ -449,14 +461,19 @@ class SequentialDomainExecutor:
             error_ref=error_ref,
         ), record or previous
 
-    def _build_stage_result(self, settings, item, bundle, condition_input, previous, assignment_id, lease):
+    def _call(self, settings, release, request):
+        context = _context(settings)
+        self.gateway.bind_request(request, context, settings.episode_id, [release])
+        return _invoke_sync(self.gateway, request, context)
+
+    def _build_stage_result(self, settings, item, bundle, condition_input, previous, assignment_id, lease, previous_task):
         replay = bundle.replay
         requests: list[ModelRequest] = []
         calls: list[ModelCallResult] = []
         try:
             memory_request = _request(settings, item, bundle, condition_input, "MEMORY")
             requests.append(memory_request)
-            memory_call = _invoke_sync(self.gateway, memory_request, _context(settings))
+            memory_call = self._call(settings, item.release, memory_request)
             calls.append(memory_call)
             if memory_call.status != "SUCCESS":
                 return self._technical_failure(lease, memory_call, "MEMORY_MODEL_CALL_NOT_SUCCESSFUL")
@@ -474,7 +491,7 @@ class SequentialDomainExecutor:
             decision_request = _request(
                 settings, item, bundle, condition_input, "DECISION", memory=memory)
             requests.append(decision_request)
-            decision_call = _invoke_sync(self.gateway, decision_request, _context(settings))
+            decision_call = self._call(settings, item.release, decision_request)
             calls.append(decision_call)
             if decision_call.status != "SUCCESS":
                 return self._technical_failure(lease, decision_call, "DECISION_MODEL_CALL_NOT_SUCCESSFUL")
@@ -494,6 +511,9 @@ class SequentialDomainExecutor:
             if previous is not None and item.transition is not None:
                 cognitive = derive_model_transition(
                     item.transition, previous.memory, memory,
+                    require_independent_review=item.release.purpose == "MODEL_FORMAL",
+                    endpoint_releases=(previous.release, item.release),
+                    endpoint_tasks=(previous_task, item.task) if previous_task and item.task else None,
                     producer=_producer(settings, ActorType.PROGRAM, "transition-deriver"),
                     created_at=self.clock())
                 decision_transition = derive_decision_transition(
@@ -634,7 +654,7 @@ class SequentialDomainExecutor:
         repair_request = _request(
             settings, item, bundle, condition_input, "DECISION",
             memory=applied.repaired, repair_sequence=1)
-        repair_call = _invoke_sync(self.gateway, repair_request, _context(settings))
+        repair_call = self._call(settings, item.release, repair_request)
         if repair_call.status != "SUCCESS":
             raise ExecutionError("REPAIRED_DECISION_MODEL_CALL_NOT_SUCCESSFUL")
         repaired_decision = self._decision(settings, bundle, applied.repaired, repair_call)
@@ -680,7 +700,7 @@ class SequentialDomainExecutor:
             error_ref=error_ref,
         )
 
-    def _replay(self, settings, item, previous) :
+    def _replay(self, settings, item, previous, previous_task=None):
         context = _context(settings)
         previous_memory_ref = object_ref(previous.memory) if previous else None
         previous_decision_ref = object_ref(previous.plan) if previous else None
@@ -718,6 +738,8 @@ class SequentialDomainExecutor:
             item.release,
             packet_sha256=item.packet_sha256,
             previous_memory=previous.memory if previous else None,
+            previous_release=previous.release if previous else None,
+            transition_tasks=(previous_task, item.task) if previous_task and item.task else None,
             previous_decision=previous.plan if previous else None,
             commitments=commitments,
             transition=item.transition,
@@ -738,6 +760,8 @@ class SequentialDomainExecutor:
             raise ExecutionError("D_EVO_REQUIRES_DEVELOPMENT_RELEASES")
         for index, item in enumerate(value.checkpoints):
             verify_sealed(item.release)
+            if settings.purpose != "D_evo" and item.release.purpose != "MODEL_FORMAL":
+                raise ExecutionError("RESEARCH_REQUIRES_FORMAL_RELEASE")
             if item.release.patient_id != settings.patient_id:
                 raise ExecutionError("EXECUTION_CROSS_PATIENT_RELEASE")
             if item.review is not None and item.release.data_origin != DataOrigin.SYNTHETIC:

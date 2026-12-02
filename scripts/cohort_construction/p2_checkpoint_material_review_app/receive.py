@@ -29,6 +29,8 @@ def receive_submission(assignment, response):
     if canonical_sha256(audit) != response['audit_sha256']:
         raise ContractError('MRA_RESPONSE_AUDIT_HASH_MISMATCH')
     draft = verified['documents']['draft']
+    if audit.get('release_context_sha256') != draft.get('release_context_sha256'):
+        raise ContractError('MRA_RESPONSE_RELEASE_CONTEXT_MISMATCH')
     for key in ('reviewer_id', 'assessment_id', 'audit_protocol_version', 'assessed_at'):
         if not isinstance(audit.get(key), str) or not audit[key].strip():
             raise ContractError('MRA_EXPLICIT_REVIEWER_METADATA_REQUIRED')

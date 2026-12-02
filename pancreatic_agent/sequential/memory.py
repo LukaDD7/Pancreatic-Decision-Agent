@@ -13,7 +13,7 @@ from pancreatic_agent.contracts.pdac_v21.memory_decision import (
 )
 
 from .contracts import canonical_sha256, seal, validate_object
-from .replay import ReplayBundle
+from .replay import ReplayBundle, formal_release_binding, release_episode
 
 
 class MemoryUpdateError(ValueError):
@@ -137,6 +137,11 @@ def update_memory(
     created_at: str,
     enabled_components: tuple[str, ...] = ("E", "B", "U"),
 ) -> PatientMemorySnapshot:
+    release_bindings = ()
+    if replay.release.purpose == "MODEL_FORMAL":
+        if episode_id != release_episode(replay.release):
+            raise MemoryUpdateError("MEMORY_RELEASE_EPISODE_MISMATCH")
+        release_bindings = (formal_release_binding(replay.release),)
     enabled = set(enabled_components)
     if (len(enabled) != len(enabled_components) or not enabled.issubset(_COMPONENTS)
             or (("B" in enabled or "U" in enabled) and "E" not in enabled)):
@@ -203,7 +208,7 @@ def update_memory(
         parent_revision_id=previous.revision_id if previous else None,
         created_at=created_at,
         producer=producer,
-        input_bindings=(),
+        input_bindings=release_bindings,
         patient_id=replay.replay.patient_id,
         episode_id=episode_id,
         checkpoint_ref=replay.replay.checkpoint_ref,

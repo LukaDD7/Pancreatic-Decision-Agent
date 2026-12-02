@@ -1,4 +1,5 @@
 """Tool registry: batching, write gate, error surfacing, spill integration."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -131,7 +132,7 @@ class SpillIntegrationTests(unittest.TestCase):
         registry.register(_tool("big", run=lambda value="": "字" * 500))
         results = registry.execute([dict(id="1", name="big", arguments={})],
                                    session=self.session)
-        self.assertIn("locator:", results[0].content)
+        self.assertIn("handle:", results[0].content)
         self.assertTrue(results[0].metadata.get("spilled"))
         self.assertEqual(len(store.written), 1)
 
@@ -142,7 +143,7 @@ class SpillIntegrationTests(unittest.TestCase):
         registry.register(_tool("small", run=lambda value="": "短"))
         results = registry.execute([dict(id="1", name="small", arguments={})],
                                    session=self.session)
-        self.assertNotIn("locator:", results[0].content)
+        self.assertNotIn("handle:", results[0].content)
         self.assertEqual(store.written, [])
 
     def test_HTR015_error_results_never_spilled(self):
@@ -180,11 +181,11 @@ class SpillIntegrationTests(unittest.TestCase):
         registry = harness.new_registry()
         registry.register(_tool("big", run=lambda value="": "字" * 500))
         result = registry.execute([dict(id="1", name="big", arguments={})])[0]
-        locator = result.metadata["locator"]
-        read = registry.get("read_spilled").run(path=locator, start=0, end=20)
+        locator = result.metadata["handle"]
+        read = registry.get("read_spilled").run(handle=locator, start=0, end=20)
         self.assertEqual(read["text"], "字" * 20)
-        with self.assertRaisesRegex(Exception, "SPILLED_PATH_MISSING"):
-            registry.get("read_spilled").run(path=str(self.dir / "secret"))
+        with self.assertRaisesRegex(Exception, "INVALID_RESULT_HANDLE"):
+            registry.get("read_spilled").run(handle=str(self.dir / "secret"))
         harness.close()
 
     def test_HTR019_spill_read_refuses_existing_path_outside_store(self):
@@ -198,9 +199,58 @@ class SpillIntegrationTests(unittest.TestCase):
         registry = harness.new_registry()
         outside = self.dir / "secret"
         outside.write_text("secret", encoding="utf-8")
-        with self.assertRaisesRegex(Exception, "OUTSIDE_STORE"):
-            registry.get("read_spilled").run(path=str(outside))
+        with self.assertRaisesRegex(Exception, "INVALID_RESULT_HANDLE"):
+            registry.get("read_spilled").run(handle=str(outside))
         harness.close()
+
+    def test_I08_handle_pages_on_reopen_and_all_model_messages_hide_storage_paths(self):
+        from scripts.cohort_construction.p2_checkpoint_harness.harness import Harness, HarnessConfig
+        from scripts.cohort_construction.p2_checkpoint_harness.spill import read_spilled
+        class NoProvider:
+            receipts = []
+        harness = Harness(case_id="SPILL", run_dir=self.dir / "run", cache_dir=self.dir / "cache",
+                          transport=NoProvider(), config=HarnessConfig(max_inline_tool_tokens=400))
+        self.addCleanup(harness.close)
+        metadata = {"source_deidentification": "FHIR_SOURCE_IMPORT_BEFORE_EPISODE_DISCOVERY"}
+        log = self.dir / "pages.jsonl"
+        payload = "虚构页" * 1800
+        hidden = str(self.dir / "private-result")
+        with S.Session(log, session_id="pages", metadata=metadata) as session:
+            registry = harness.new_registry()
+            registry.register(_tool("big", run=lambda: payload))
+            preview, = registry.execute([dict(id="first", name="big", arguments={})], session=session)
+            handle = preview.metadata["handle"]
+            reader = registry.get("read_spilled")
+            self.assertEqual(set(reader.input_schema["properties"]), {"handle", "start", "end"})
+            store = SpillStore(harness.spill.directory)
+            self.assertEqual(read_spilled(handle, 2, 12, allowed_root=store.directory)["text"], payload[2:12])
+            with self.assertRaisesRegex(ValueError, "RESULT_HANDLE_UNAVAILABLE"):
+                read_spilled(handle, allowed_root=self.dir / "another-store")
+            for args in (dict(handle=handle, start=2, end=12), dict(handle=handle, start=-1), dict(path=hidden),
+                         dict(handle=hidden), dict(handle=handle, start=len(payload) + 1)):
+                call = dict(id="page", name="read_spilled", arguments=args)
+                session.append(S.ASSISTANT_MESSAGE, {"tool_calls": [call]})
+                result, = registry.execute([call], session=session)
+                self.assertNotIn(hidden, result.content)
+                if args.get("end") == 12:
+                    self.assertEqual(json.loads(result.content)["text"], payload[2:12])
+                else:
+                    self.assertTrue(result.is_error)
+            (store.directory / (handle + ".txt")).write_text("different", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "RESULT_CONTENT_CHANGED"):
+                read_spilled(handle, allowed_root=store.directory)
+        with S.Session(log, session_id="pages", resume=True) as restored:
+            wire = json.dumps(restored.derive_messages())
+            self.assertIn(handle, wire)
+            self.assertNotIn(str(self.dir), wire)
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        rows[0].pop("pagination")
+        record = next(row for row in rows if row.get("type") == S.TOOL_RESULT)
+        record["payload"]["metadata"] = {"locator": hidden}
+        old = self.dir / "legacy.jsonl"
+        old.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "SESSION_LEGACY_PAGINATION_REQUIRES_FRESH_CONTEXT"):
+            S.Session(old, session_id="pages", resume=True)
 
 
 if __name__ == "__main__":

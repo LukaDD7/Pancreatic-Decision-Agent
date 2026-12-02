@@ -26,6 +26,7 @@ from pancreatic_agent.contracts.pdac_v21.environment import (
     VerificationStatus,
 )
 from pancreatic_agent.sequential.contracts import canonical_sha256, seal
+from scripts.cohort_construction.p2_pathway_replay.core import clock_at_precision, relation_to_cutoff
 
 
 class EvidenceLedgerError(ValueError):
@@ -144,7 +145,7 @@ def _parse_instant(value: str) -> datetime:
 
 
 def assess_availability(version: EvidenceVersion, time_boundary: str | None, *,
-                        policy_version: str, formal: bool) -> tuple[SnapshotDisposition, str]:
+                        policy_version: str, formal: bool, boundary_precision: str = "SECOND") -> tuple[SnapshotDisposition, str]:
     if time_boundary is None:
         return SnapshotDisposition.REVIEW_REQUIRED, "TASK_TIME_BOUNDARY_UNRESOLVED"
     available = [item for item in version.times if item.role == TimeRole.AVAILABLE]
@@ -153,6 +154,8 @@ def assess_availability(version: EvidenceVersion, time_boundary: str | None, *,
     clock = available[0]
     if clock.value is None or clock.precision not in (TimePrecision.SECOND, TimePrecision.MINUTE):
         return SnapshotDisposition.REVIEW_REQUIRED, "AVAILABILITY_PRECISION_UNRESOLVED"
+    if formal and not (clock.source_anchor_ref or clock.supporting_anchor_refs):
+        return SnapshotDisposition.REVIEW_REQUIRED, "AVAILABLE_TIME_SOURCE_REQUIRED"
     if clock.conflicting_anchor_refs:
         return SnapshotDisposition.REVIEW_REQUIRED, "AVAILABILITY_ORDER_UNRESOLVED"
     required = VerificationStatus.VALID if formal else VerificationStatus.SOURCE_SUPPORTED
@@ -167,13 +170,26 @@ def assess_availability(version: EvidenceVersion, time_boundary: str | None, *,
         boundary_at = _parse_instant(time_boundary)
         if available_at.tzinfo is None or boundary_at.tzinfo is None:
             return SnapshotDisposition.REVIEW_REQUIRED, "INVALID_AVAILABILITY_DATETIME"
-        if available_at > boundary_at:
-            return SnapshotDisposition.EXCLUDED, "FUTURE_INFORMATION"
     except (ValueError, TypeError):
         return SnapshotDisposition.REVIEW_REQUIRED, "INVALID_AVAILABILITY_DATETIME"
+    source_time = clock_at_precision(clock.value, clock.precision.value.lower())
+    cutoff = clock_at_precision(time_boundary, boundary_precision.lower())
+    order = relation_to_cutoff(source_time, cutoff)
+    if order == "AFTER":
+        return SnapshotDisposition.EXCLUDED, "FUTURE_INFORMATION"
+    if order not in {"BEFORE", "SAME_TIME_UNORDERED"}:
+        # An exact instant at the beginning of a coarse cutoff is always in scope.
+        if not (order == "SAME_MINUTE_UNORDERED" and clock.precision == TimePrecision.SECOND
+                and source_time["value"] == cutoff["value"]):
+            return SnapshotDisposition.REVIEW_REQUIRED, "AVAILABILITY_ORDER_UNRESOLVED"
     if version.source_binding_status not in (VerificationStatus.SOURCE_SUPPORTED, VerificationStatus.VALID):
         return SnapshotDisposition.REVIEW_REQUIRED, "SOURCE_BINDING_NOT_VERIFIED"
     return SnapshotDisposition.INCLUDED, "PERMITTED_BY_" + policy_version
+
+
+def snapshot_members_sha256(checkpoint_id, revision, policy, entries):
+    return canonical_sha256({"checkpoint": checkpoint_id, "checkpoint_revision": revision,
+                             "policy": policy, "entries": [entry.model_dump(mode="json") for entry in entries]})
 
 
 def build_evidence_snapshot(checkpoint: CheckpointRecord, ledger: EvidenceLedger,
@@ -184,6 +200,9 @@ def build_evidence_snapshot(checkpoint: CheckpointRecord, ledger: EvidenceLedger
                             frozen_projection_basis: str | None = None) -> EvidenceSnapshot:
     if checkpoint.patient_id != ledger.patient_id or checkpoint.task_ref.sha256 != task.content_sha256:
         raise EvidenceLedgerError("CHECKPOINT_TASK_OR_PATIENT_BINDING_MISMATCH")
+    if formal and (task.time_boundary_status != "EXACT" or task.time_boundary is None
+                   or task.time_boundary_precision not in ("MINUTE", "SECOND")):
+        raise EvidenceLedgerError("TASK_TIME_BOUNDARY_UNRESOLVED")
     if formal and included_version_ids is not None:
         raise EvidenceLedgerError("FROZEN_DEVELOPMENT_PROJECTION_CANNOT_FORMAL_RELEASE")
     frozen_versions = set(included_version_ids) if included_version_ids is not None else None
@@ -193,7 +212,8 @@ def build_evidence_snapshot(checkpoint: CheckpointRecord, ledger: EvidenceLedger
     for version in ledger.versions:
         if frozen_versions is None:
             disposition, reason = assess_availability(version, task.time_boundary,
-                                                      policy_version=visibility_policy_version, formal=formal)
+                                                      policy_version=visibility_policy_version, formal=formal,
+                                                      boundary_precision=task.time_boundary_precision)
         elif version.evidence_version_id in frozen_versions:
             if version.source_binding_status in (VerificationStatus.SOURCE_SUPPORTED, VerificationStatus.VALID):
                 disposition, reason = SnapshotDisposition.INCLUDED, "FROZEN_DEVELOPMENT_VISIBILITY_PROJECTION"
@@ -225,10 +245,8 @@ def build_evidence_snapshot(checkpoint: CheckpointRecord, ledger: EvidenceLedger
                 media_type="application/json") if citation else None,
             availability_basis=visibility_policy_version + ":" + reason
                                + (":" + frozen_projection_basis if frozen_projection_basis else "")))
-    snapshot_body = {"checkpoint": checkpoint.checkpoint_id, "checkpoint_revision": checkpoint.checkpoint_revision,
-                     "policy": visibility_policy_version,
-                     "entries": [entry.model_dump(mode="json") for entry in entries]}
-    snapshot_hash = canonical_sha256(snapshot_body)
+    snapshot_hash = snapshot_members_sha256(checkpoint.checkpoint_id, checkpoint.checkpoint_revision,
+                                           visibility_policy_version, entries)
     base = {"object_id": "SNAP-" + snapshot_hash[:24], "revision_id": checkpoint.checkpoint_revision,
             "parent_revision_id": None, "created_at": checkpoint.created_at, "producer": producer,
             "input_bindings": ()}

@@ -39,6 +39,10 @@ def make_object(model_cls: type[T], object_id="OBJ-SYNTH", **fields) -> T:
     return seal(model_cls(**base))
 
 
+def reseal(obj, **changes):
+    return seal(obj.model_copy(update={**changes, "content_sha256": None}))
+
+
 def ref_for(model) -> ArtifactRef:
     return artifact(model.object_id + "@" + model.revision_id,
                     model.model_dump(mode="json"), revision_id=model.revision_id,

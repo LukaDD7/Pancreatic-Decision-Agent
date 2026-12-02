@@ -97,6 +97,8 @@ def memory_candidate(citations: list[dict[str, Any]], *, later: bool) -> dict[st
 
 
 class SyntheticTransitionProvider:
+    offline_fixture = True
+
     def __init__(self, *, reported_usage: bool = False, invalid_initial_quote: bool = False,
                  mutate_quote_repair: bool = False, failed_quote_repairs: int = 0,
                  invalid_kept_for_modified: bool = False):
@@ -364,6 +366,8 @@ def test_reported_usage_is_summed_without_inventing_missing_values(tmp_path):
 
 def test_failed_model_call_leaves_failed_ledger_and_no_completion_receipt(tmp_path):
     class FailedProvider:
+        offline_fixture = True
+
         async def send_once(self, request: ModelRequest) -> ProviderObservation:
             return ProviderObservation(status="FAILED", error_code="SYNTHETIC_FAILURE")
 

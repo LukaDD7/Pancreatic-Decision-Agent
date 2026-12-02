@@ -22,6 +22,7 @@ from pancreatic_agent.sequential.technical_feedback import scan
 from pancreatic_agent.sequential.technical_rsi import Budget, BudgetedAdapter, strategy_version
 from scripts.cohort_construction.p2_checkpoint_harness.export_research_contract import adapt_frozen_run
 from scripts.cohort_construction.p2_checkpoint_harness.resume_cognitive_episode import restore_prefix
+from scripts.cohort_construction.p2_checkpoint_harness.stages.evidence_ledger import snapshot_members_sha256
 from scripts.cohort_construction.p2_checkpoint_harness.run_development_transition import _write_private
 from tests.sequential.test_cognitive_operations import observation
 from tests.sequential.test_development import repository, settings
@@ -61,12 +62,13 @@ def _case(*, denied='SOURCE_WITHDRAWN', remask=True):
             packet['episode_id'] = 'EP-OTHER'
         case['checkpoint_materials'].append(packet)
     manifest = case['material_manifest']
-    manifest['packets'] = [{'checkpoint_id': cp} for cp in (FIRST, CURRENT, FUTURE, OTHER)]
     manifest['management_episodes'][0]['checkpoint_ids'] = [FIRST, CURRENT, FUTURE]
     manifest['management_episodes'].append({'episode_id': 'EP-OTHER', 'goal': 'separate synthetic episode',
                                            'checkpoint_ids': [OTHER]})
     for packet in case['checkpoint_materials']:
         packet['content_sha256'] = canonical_sha256({key: val for key, val in packet.items() if key != 'content_sha256'})
+    manifest['packets'] = [{key: packet[key] for key in ('checkpoint_id', 'content_sha256')}
+                           for packet in case['checkpoint_materials']]
     manifest['manifest_sha256'] = canonical_sha256({key: val for key, val in manifest.items() if key != 'manifest_sha256'})
     exported = adapt_frozen_run(case, None, POLICIES)
     ids = {version.evidence_version_id: version.source_anchor.source_id for version in exported.ledgers[0].versions}
@@ -76,8 +78,9 @@ def _case(*, denied='SOURCE_WITHDRAWN', remask=True):
     reasons = {'ARCHIVE': 'PERMITTED_HISTORICAL_SOURCE', 'WITHDRAWN': denied}
     entries = tuple(entry.model_copy(update={'reason_code': reasons[ids[entry.evidence_version_ref.artifact_id]]})
                     if ids[entry.evidence_version_ref.artifact_id] in reasons else entry for entry in snapshot.entries)
-    snapshots[index] = seal(snapshot.model_copy(update={'entries': entries, 'snapshot_sha256': canonical_sha256(
-        [entry.model_dump(mode='json') for entry in entries])}))
+    digest = snapshot_members_sha256(snapshot.checkpoint_ref.artifact_id, snapshot.checkpoint_ref.revision_id,
+                                     snapshot.visibility_policy_version, entries)
+    snapshots[index] = seal(snapshot.model_copy(update={'entries': entries, 'snapshot_sha256': digest}))
     return EpisodeHarness(replace(exported, snapshots=tuple(snapshots)))
 
 
@@ -137,6 +140,8 @@ def test_pdac_hist_002_incomplete_and_no_match_are_separate():
 
 
 class _Provider:
+    offline_fixture = True
+
     def __init__(self, *, apply=False, bad_name=False, bad_handle=False):
         self.apply, self.bad_name, self.bad_handle = apply, bad_name, bad_handle
         self.requests = []

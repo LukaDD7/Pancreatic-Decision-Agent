@@ -23,6 +23,8 @@ from tests.sequential.test_development import SyntheticTransitionProvider
 
 
 class CriticProvider:
+    offline_fixture = True
+
     def __init__(self, *, fault=None, no_claims=False, literal_quote_claim=False):
         self.requests = []
         self.fault, self.no_claims = fault, no_claims

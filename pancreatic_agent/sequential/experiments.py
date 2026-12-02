@@ -104,8 +104,11 @@ def build_condition_decision_input(
         development_only and release.purpose == "MODEL_DEVELOPMENT"
         and release.packet_status in {"DRAFT", "REVIEW_REQUIRED", "RELEASED"})
     if release.purpose == "DOCTOR_REVIEW" or not (
-            release.packet_status == "RELEASED" or permitted_development):
+            (release.purpose == "MODEL_FORMAL" and release.packet_status == "RELEASED") or permitted_development):
         raise ExperimentConfigurationError("CONDITION_RELEASE_NOT_PERMITTED")
+    if not permitted_development:
+        from .replay import require_current_review
+        require_current_review(release, "MODEL_FORMAL")
     expected = EXPECTED_Z_MEMORY[definition.condition]
     if {name for name, _ in enabled_memory_refs} != expected or len(enabled_memory_refs) != len(expected):
         raise ExperimentConfigurationError("CONDITION_MEMORY_INPUT_SET_MISMATCH")

@@ -4,16 +4,22 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, Producer
+from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, InputBinding, Producer
 from pancreatic_agent.contracts.pdac_v21.environment import (
     CheckpointRecord,
     EvidenceSnapshot,
+    EvidenceVersion,
     PermittedCitation,
     ReleasePackage,
     SnapshotDisposition,
     VerificationStatus,
 )
-from pancreatic_agent.sequential.contracts import canonical_sha256, seal
+from pancreatic_agent.sequential.contracts import canonical_sha256, seal, verify_sealed
+from pancreatic_agent.sequential.replay import (
+    QUALIFICATION_VERSION, episode_membership_binding, object_ref, release_episode,
+    release_review_digest, require_current_review,
+)
+from .stages.evidence_ledger import assess_availability, snapshot_members_sha256
 from scripts.cohort_construction.p2_checkpoint_packet import (
     build_source_manifest,
     compile_partition,
@@ -52,14 +58,31 @@ def _citation_map(citations: Iterable[PermittedCitation]) -> dict[str, Permitted
     return result
 
 
+def review_context_sha256(checkpoint, task, snapshot, questionnaire, purpose):
+    """Computed when assigning the semantic review and checked when consuming it."""
+    return canonical_sha256({
+        "protocol": QUALIFICATION_VERSION, "purpose": purpose, "patient": checkpoint.patient_id,
+        "episode": checkpoint.episode_id, "checkpoint": checkpoint.content_sha256,
+        "task": task.content_sha256, "snapshot": snapshot.content_sha256,
+        "questionnaire": questionnaire["sha256"],
+    })
+
+
 def _check_snapshot_bindings(
     checkpoint: CheckpointRecord,
     task: Any,
     snapshot: EvidenceSnapshot,
+    purpose: str,
 ) -> None:
+    for value in (checkpoint, task, snapshot):
+        verify_sealed(value)
+    if purpose not in ("MODEL_FORMAL", "DOCTOR_REVIEW"):
+        raise ReleaseAdapterError("INVALID_STRICT_RELEASE_PURPOSE")
+    if task.time_boundary_status != "EXACT" or task.time_boundary is None or task.time_boundary_precision not in ("MINUTE", "SECOND"):
+        raise ReleaseAdapterError("TASK_TIME_BOUNDARY_UNRESOLVED")
     if checkpoint.patient_id != snapshot.patient_id:
         raise ReleaseAdapterError("RELEASE_CROSS_PATIENT_BINDING")
-    if checkpoint.task_ref.sha256 != task.content_sha256 or snapshot.task_ref.sha256 != task.content_sha256:
+    if checkpoint.task_ref != object_ref(task) or snapshot.task_ref != checkpoint.task_ref:
         raise ReleaseAdapterError("RELEASE_TASK_BINDING_MISMATCH")
     if snapshot.checkpoint_ref.artifact_id != checkpoint.checkpoint_id:
         raise ReleaseAdapterError("RELEASE_CHECKPOINT_BINDING_MISMATCH")
@@ -69,7 +92,9 @@ def _check_snapshot_bindings(
         raise ReleaseAdapterError("RELEASE_CHECKPOINT_HASH_MISMATCH")
     if snapshot.visibility_policy_version != task.visibility_policy_version:
         raise ReleaseAdapterError("RELEASE_VISIBILITY_POLICY_MISMATCH")
-    if checkpoint.mechanical_status != "PASS" or checkpoint.independent_validity != VerificationStatus.VALID:
+    if (checkpoint.mechanical_status != "PASS" or
+        checkpoint.independent_validity in (VerificationStatus.INVALID, VerificationStatus.REJECTED) or
+        (purpose == "MODEL_FORMAL" and checkpoint.independent_validity != VerificationStatus.VALID)):
         raise ReleaseAdapterError("CHECKPOINT_INDEPENDENT_REVIEW_REQUIRED")
     if any(entry.disposition == SnapshotDisposition.REVIEW_REQUIRED for entry in snapshot.entries):
         raise ReleaseAdapterError("SNAPSHOT_AVAILABILITY_REVIEW_REQUIRED")
@@ -113,7 +138,7 @@ def _permitted_catalog(
         text = material["text"]
         if citation.permitted_text_sha256 != material["sha256"] or text_sha256(text) != citation.permitted_text_sha256:
             raise ReleaseAdapterError("CITATION_PERMITTED_TEXT_HASH_MISMATCH")
-        if not 0 <= citation.start <= citation.end <= len(text):
+        if not 0 <= citation.start < citation.end <= len(text):
             raise ReleaseAdapterError("CITATION_VISIBLE_COORDINATES_INVALID")
         if text[citation.start:citation.end] != citation.exact_quote:
             raise ReleaseAdapterError("CITATION_VISIBLE_COORDINATES_MISMATCH")
@@ -138,9 +163,10 @@ def compile_release(
     packet_version: str,
     producer: Producer,
     purpose: str = "DOCTOR_REVIEW",
+    evidence_versions: Iterable[EvidenceVersion] = (),
 ) -> ReleaseResult:
     """Compile a target-specific packet without inferring time or semantic permission."""
-    _check_snapshot_bindings(checkpoint, task, snapshot)
+    _check_snapshot_bindings(checkpoint, task, snapshot, purpose)
     _check_target(split_proposal, checkpoint, task)
     citation_map = _citation_map(citations)
     included_sources = set()
@@ -167,6 +193,36 @@ def compile_release(
     except (ContractError, KeyError, TypeError) as exc:
         raise ReleaseAdapterError("EXISTING_PACKET_COMPILER_REJECTED_RELEASE") from exc
     catalog = _permitted_catalog(snapshot, citation_map, packet["materials"])
+    if snapshot.snapshot_sha256 != snapshot_members_sha256(checkpoint.checkpoint_id, checkpoint.checkpoint_revision,
+                                                           snapshot.visibility_policy_version, snapshot.entries):
+        raise ReleaseAdapterError("SNAPSHOT_MEMBER_HASH_MISMATCH")
+    context_hash = review_context_sha256(checkpoint, task, snapshot, questionnaire, purpose)
+    if semantic_audit.get("release_context_sha256") != context_hash:
+        raise ReleaseAdapterError("REVIEW_CONTEXT_CHANGED_OR_MISSING")
+    versions = {}
+    for version in evidence_versions:
+        if version.evidence_version_id in versions:
+            raise ReleaseAdapterError("DUPLICATE_RELEASE_EVIDENCE_VERSION")
+        versions[version.evidence_version_id] = version
+    sources = {(source["source_id"], source["source_version"]): source for source in exact_sources}
+    if not catalog:
+        raise ReleaseAdapterError("EMPTY_PERMITTED_PROJECTION")
+    for citation in catalog:
+        ref = citation.evidence_version_ref
+        version = versions.get(ref.artifact_id)
+        if version is None:
+            raise ReleaseAdapterError("RELEASE_EVIDENCE_VERSION_REQUIRED")
+        verify_sealed(version)
+        anchor = version.source_anchor
+        source = sources[citation.source_id, citation.source_version]
+        if (version.patient_id != checkpoint.patient_id or ref.revision_id != version.revision_id
+                or ref.sha256 != version.content_sha256 or anchor.source_id != citation.source_id
+                or anchor.source_version != citation.source_version or anchor.source_sha256 != text_sha256(source["text"])):
+            raise ReleaseAdapterError("RELEASE_SOURCE_VERSION_MISMATCH")
+        disposition, reason = assess_availability(version, task.time_boundary,
+            policy_version=task.visibility_policy_version, formal=True, boundary_precision=task.time_boundary_precision)
+        if disposition != SnapshotDisposition.INCLUDED:
+            raise ReleaseAdapterError("RELEASE_EVIDENCE_TIME_UNVERIFIED:" + reason)
     packet_ref = _ref(packet_id, packet_version, packet["packet_sha256"])
     release_id = "RELEASE-" + canonical_sha256({
         "checkpoint": checkpoint.content_sha256,
@@ -180,13 +236,13 @@ def compile_release(
         parent_revision_id=None,
         created_at=checkpoint.created_at,
         producer=producer,
-        input_bindings=(),
+        input_bindings=(InputBinding(role="independent_release_review_" + purpose.lower(), artifact_id=semantic_audit["assessment_id"],
+                                     revision_id=QUALIFICATION_VERSION, sha256=canonical_sha256(semantic_audit)),
+                        InputBinding(role="qualified_snapshot_members", artifact_id=snapshot.object_id,
+                                     revision_id=snapshot.revision_id, sha256=snapshot.snapshot_sha256),
+                        episode_membership_binding(checkpoint.patient_id, checkpoint.episode_id, snapshot.checkpoint_ref)),
         patient_id=checkpoint.patient_id,
-        checkpoint_ref=_ref(
-            checkpoint.checkpoint_id,
-            checkpoint.checkpoint_revision,
-            checkpoint.content_sha256,
-        ),
+        checkpoint_ref=snapshot.checkpoint_ref,
         task_ref=checkpoint.task_ref,
         snapshot_ref=_ref(snapshot.object_id, snapshot.revision_id, snapshot.content_sha256),
         packet_ref=packet_ref,
@@ -201,7 +257,10 @@ def compile_release(
         packet_status="RELEASED",
         data_origin=checkpoint.data_origin,
     )
-    return ReleaseResult(seal(release), packet)
+    vote = release.input_bindings[0]
+    subject = InputBinding(role="reviewed_release_projection", artifact_id=release.object_id,
+                           revision_id=QUALIFICATION_VERSION, sha256=release_review_digest(release, vote))
+    return ReleaseResult(seal(release.model_copy(update={"input_bindings": (*release.input_bindings, subject)})), packet)
 
 
 def doctor_bundle(result: ReleaseResult, *, episode_id: str | None = None) -> dict[str, Any]:
@@ -211,7 +270,17 @@ def doctor_bundle(result: ReleaseResult, *, episode_id: str | None = None) -> di
         raise ReleaseAdapterError("DOCTOR_RELEASE_NOT_PERMITTED")
     if result.release.questionnaire_ref is None:
         raise ReleaseAdapterError("DOCTOR_QUESTIONNAIRE_REQUIRED")
-    return doctor_bundle_from_packet(result.packet, episode_id=episode_id)
+    require_current_review(result.release, "DOCTOR_REVIEW")
+    from scripts.cohort_construction.p2_checkpoint_packet.compiler import _verify_packet
+    _verify_packet(result.packet)
+    if (result.packet["packet_sha256"] != result.release.packet_ref.sha256
+            or result.packet["clinical_content_sha256"] != result.release.clinical_content_sha256
+            or result.packet["questionnaire"]["sha256"] != result.release.questionnaire_ref.sha256):
+        raise ReleaseAdapterError("DOCTOR_PROJECTION_BINDING_MISMATCH")
+    bound_episode = release_episode(result.release)
+    if episode_id is not None and episode_id != bound_episode:
+        raise ReleaseAdapterError("DOCTOR_EPISODE_MEMBERSHIP_MISMATCH")
+    return doctor_bundle_from_packet(result.packet, episode_id=bound_episode)
 
 
 def reviewer_html(result: ReleaseResult, *, assignment_id: str, episode_id: str | None = None) -> str:

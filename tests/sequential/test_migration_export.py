@@ -64,7 +64,7 @@ def synthetic_case(case_id="SYNTH-01"):
         "format": DELIVERY_FORMAT,
         "case_id": case_id,
         "not_doctor_release": True,
-        "packets": [{"checkpoint_id": "CP-SYNTH-1"}],
+        "packets": [{"checkpoint_id": "CP-SYNTH-1", "content_sha256": packet["content_sha256"]}],
         "management_episodes": [episode],
         "input_provenance": {},
     }
@@ -105,7 +105,7 @@ def test_identical_evidence_sets_share_one_patient_level_ledger():
     second["checkpoint_id"] = "CP-SYNTH-2"
     second["content_sha256"] = canonical_sha256({k: v for k, v in second.items() if k != "content_sha256"})
     run["checkpoint_materials"].append(second)
-    run["material_manifest"]["packets"].append({"checkpoint_id": "CP-SYNTH-2"})
+    run["material_manifest"]["packets"].append({"checkpoint_id": "CP-SYNTH-2", "content_sha256": second["content_sha256"]})
     run["material_manifest"]["management_episodes"][0]["checkpoint_ids"].append("CP-SYNTH-2")
     run["material_manifest"]["manifest_sha256"] = canonical_sha256({
         k: v for k, v in run["material_manifest"].items() if k != "manifest_sha256"
@@ -143,7 +143,7 @@ def two_checkpoint_case():
     }
     second["content_sha256"] = canonical_sha256({k: v for k, v in second.items() if k != "content_sha256"})
     run["checkpoint_materials"].append(second)
-    run["material_manifest"]["packets"].append({"checkpoint_id": "CP-SYNTH-2"})
+    run["material_manifest"]["packets"].append({"checkpoint_id": "CP-SYNTH-2", "content_sha256": second["content_sha256"]})
     run["material_manifest"]["management_episodes"][0]["checkpoint_ids"].append("CP-SYNTH-2")
     run["material_manifest"]["manifest_sha256"] = canonical_sha256({
         k: v for k, v in run["material_manifest"].items() if k != "manifest_sha256"
@@ -172,6 +172,7 @@ def test_cp_specific_masks_are_processing_copies_not_clinical_revisions():
     second["direct_identifier_deidentification"] = {
         "delivery_clinician_name_supplement": "LENGTH_PRESERVING_LITERAL_REPLACEMENT"}
     second["content_sha256"] = canonical_sha256({k: v for k, v in second.items() if k != "content_sha256"})
+    run["material_manifest"]["packets"][1]["content_sha256"] = second["content_sha256"]
     run["material_manifest"]["direct_identifier_deidentification"] = {
         "delivery_clinician_name_supplement": "LENGTH_PRESERVING_LITERAL_REPLACEMENT"}
     run["material_manifest"]["manifest_sha256"] = canonical_sha256({
@@ -219,6 +220,9 @@ def test_documented_delivery_supplement_uses_separate_coordinate_hash():
         "delivery_clinician_name_supplement": "LENGTH_PRESERVING_LITERAL_REPLACEMENT"
     }
     packet["content_sha256"] = canonical_sha256({k: v for k, v in packet.items() if k != "content_sha256"})
+    manifest = run["material_manifest"]
+    manifest["packets"][0]["content_sha256"] = packet["content_sha256"]
+    manifest["manifest_sha256"] = canonical_sha256({k: v for k, v in manifest.items() if k != "manifest_sha256"})
     with pytest.raises(MigrationInputError, match="OLD_SOURCE_HASH_MISMATCH"):
         adapt_frozen_run(run, None, POLICIES)
     run["material_manifest"]["direct_identifier_deidentification"] = {

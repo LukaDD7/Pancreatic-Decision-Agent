@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from pancreatic_agent.sequential.belief_state import BELIEF_STATE_POLICY
@@ -60,7 +60,10 @@ def live_settings(provider, run_id, case_id, episode_id, args, provenance, *, co
         code_commit=provenance['execution']['git_head'], provider_thinking=provider.thinking,
         provider_fresh_client_per_request=True, max_output_tokens=args.max_output_tokens,
         inter_request_delay_seconds=args.delay, timeout_seconds=args.timeout,
-        max_model_requests=max_calls or args.max_calls, execution_provenance=provenance, condition=condition)
+        max_model_requests=max_calls or args.max_calls, execution_provenance=provenance, condition=condition,
+        authorization_ref=getattr(args, 'authorization_ref', None),
+        decision_comparison=getattr(args, 'decision_counterfactual', None) is not None,
+        authorization_expires_at=getattr(args, 'authorization_expires_at', None))
 
 
 def main(argv=None):
@@ -74,6 +77,8 @@ def main(argv=None):
     parser.add_argument('--max-output-tokens', type=int, default=10000)
     parser.add_argument('--delay', type=float, default=1)
     parser.add_argument('--timeout', type=float, default=180)
+    parser.add_argument('--authorization-ref', help='Approved clinical development run authorization reference')
+    parser.add_argument('--authorization-expires-at', type=float, help='Approval expiry as Unix time')
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--resume', type=Path, help='Patient directory of an interrupted episode replay')
     parser.add_argument('--memory-method', choices=('operations', 'operations-history', 'operations-v1', 'snapshot', 'legacy-snapshot'))
@@ -91,7 +96,7 @@ def main(argv=None):
         parser.error('episode requires at least one --case')
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     provenance = _execution_provenance(args.migration, report)
-    provider = None if args.preflight else load_boyu_settings()
+    provider = None
     failed = False
     for case_id in args.case:
         root = args.output / case_id
@@ -100,7 +105,8 @@ def main(argv=None):
         repo = None
         try:
             harness, episode_id = load_case(args.migration, case_id, args.delivery_root)
-            schedule = episode_schedule(harness, case_id, episode_id)
+            plan = episode_schedule(harness, case_id, episode_id)
+            schedule = plan.executable_steps(args.checkpoint_limit)
             source_manifest = {}
             if args.resume:
                 manifest = args.resume / 'episode_receipt.json'
@@ -120,12 +126,29 @@ def main(argv=None):
             preflight = {'case_id': case_id, 'episode_id': episode_id, 'run_id': run_id, 'cognitive_memory_policy': policy,
                 **({'historical_retrieval': HISTORICAL_PROFILE} if historical else {}), 'schedule': [
                 {'cp': cp, 'parent': prior, 'edge': edge.relation_type if edge else None}
-                for cp, prior, edge in schedule], 'execution_provenance': provenance}
+                for cp, prior, edge in schedule], 'execution_provenance': provenance,
+                'checkpoint_limit': args.checkpoint_limit, 'schedule_status': plan.status,
+                'frontier': [asdict(block) for block in plan.frontier]}
             _write_private(root / 'preflight.json', preflight)
+            if not schedule:
+                failed = True
+                print(canonical_json({'case': case_id, 'event': 'PREFLIGHT_BLOCKED', 'checkpoints': 0}), flush=True)
+                continue
+            if args.decision_counterfactual is not None and not 1 <= args.decision_counterfactual <= len(schedule):
+                raise ValueError('COUNTERFACTUAL_INDEX_OUTSIDE_REPLAY_PREFIX')
             print(canonical_json({'case': case_id, 'event': 'PREFLIGHT_PASSED', 'checkpoints': len(schedule)}), flush=True)
             if args.preflight:
                 continue
-            repo = RunRepository(root / 'runs.sqlite3', ArtifactRepository(root / 'artifacts'))
+            if provider is None:
+                provider = load_boyu_settings()
+            ledger = root / 'runs.sqlite3'
+            if args.resume:
+                from .resume_cognitive_episode import active_resume_ledger
+                # Share the original live authorization and budget across continuation directories.
+                ledger.symlink_to(active_resume_ledger(args.resume, run_id))
+            repo = RunRepository(ledger, ArtifactRepository(root / 'artifacts'))
+            if args.resume:
+                repo.current_run_authorization(run_id)
             access = args.decision_access.upper()
             settings = live_settings(provider, run_id, case_id, episode_id, args, provenance)
 
@@ -154,9 +177,6 @@ def main(argv=None):
                     if not (args.resume / 'artifacts' / name).exists():
                         break
                     resume[cp_id] = load_frame(harness, args.resume, run_id, cp_id)
-            if args.decision_counterfactual is not None and not 1 <= args.decision_counterfactual <= (
-                    args.checkpoint_limit or len(schedule)):
-                raise ValueError('COUNTERFACTUAL_INDEX_OUTSIDE_REPLAY_PREFIX')
             result = runner.execute_episode(resume=resume, resume_from=str(args.resume) if args.resume else None,
                                             checkpoint_limit=args.checkpoint_limit)
             _write_private(root / 'episode_receipt.json', result.receipt)
@@ -165,7 +185,8 @@ def main(argv=None):
                 compared = runner.decision_counterfactual(result.checkpoints.get(parent), result.checkpoints[cp], edge)
                 _write_private(root / 'decision_comparison.json', compared)
 
-            print(canonical_json({'case': case_id, 'event': 'EPISODE_COMPLETED',
+            failed |= result.receipt['status'] == 'BLOCKED'
+            print(canonical_json({'case': case_id, 'event': 'EPISODE_' + result.receipt['status'],
                                   'resource_use': result.receipt['resource_use']}), flush=True)
         except Exception as exc:  # Boundary retains provider/contract errors privately, including incomplete replay.
             failed = True

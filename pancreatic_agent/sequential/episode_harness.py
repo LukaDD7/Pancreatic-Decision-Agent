@@ -10,9 +10,10 @@ from pancreatic_agent.contracts.pdac_v21.environment import (
 from scripts.cohort_construction.p2_checkpoint_harness.stages.evidence_delta import (
     DeltaResult,
 )
+from scripts.cohort_construction.p2_checkpoint_harness.stages.evidence_ledger import snapshot_members_sha256
 
 from .contracts import canonical_sha256, seal
-from .replay import object_ref
+from .replay import episode_membership_binding, object_ref
 
 
 class EpisodeHarnessError(ValueError):
@@ -141,10 +142,25 @@ class EpisodeHarness:
         checkpoint = self._checkpoints.get(cp_id)
         if checkpoint is None:
             raise EpisodeHarnessError("UNKNOWN_CHECKPOINT:" + cp_id)
+        episode = self._episodes.get(checkpoint.episode_id)
+        if (episode is None or episode.patient_id != checkpoint.patient_id
+                or object_ref(checkpoint) not in episode.member_checkpoint_refs):
+            raise EpisodeHarnessError("CHECKPOINT_EPISODE_MEMBERSHIP_MISMATCH")
         snapshot_view = self.get_snapshot(cp_id)
         snapshot = snapshot_view["snapshot"]
         citations = snapshot_view["permitted_citations"]
         task = self._tasks[checkpoint.task_ref.sha256]
+        if (snapshot.patient_id != checkpoint.patient_id or snapshot.checkpoint_ref != object_ref(checkpoint)
+                or snapshot.task_ref != object_ref(task) or snapshot.task_ref != checkpoint.task_ref
+                or snapshot.visibility_policy_version != task.visibility_policy_version):
+            raise EpisodeHarnessError("DEVELOPMENT_SNAPSHOT_BINDING_MISMATCH")
+        if any(entry.disposition == SnapshotDisposition.REVIEW_REQUIRED for entry in snapshot.entries):
+            raise EpisodeHarnessError("DEVELOPMENT_SNAPSHOT_HAS_UNRESOLVED_MEMBERS")
+        if snapshot.snapshot_sha256 != snapshot_members_sha256(cp_id, checkpoint.checkpoint_revision,
+                                                              snapshot.visibility_policy_version, snapshot.entries):
+            raise EpisodeHarnessError("SNAPSHOT_MEMBER_HASH_MISMATCH")
+        if not citations or any(not item.exact_quote for item in citations):
+            raise EpisodeHarnessError("EMPTY_PERMITTED_PROJECTION")
         packet = {
             "format": "pdac-episode-harness-development-packet-1.0.0",
             "patient_id": checkpoint.patient_id,
@@ -170,7 +186,8 @@ class EpisodeHarness:
             parent_revision_id=None,
             created_at=checkpoint.created_at,
             producer=checkpoint.producer,
-            input_bindings=checkpoint.input_bindings,
+            input_bindings=(*checkpoint.input_bindings, episode_membership_binding(
+                checkpoint.patient_id, checkpoint.episode_id, object_ref(checkpoint))),
             patient_id=checkpoint.patient_id,
             checkpoint_ref=object_ref(checkpoint),
             task_ref=checkpoint.task_ref,

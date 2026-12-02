@@ -48,7 +48,7 @@ def _three_checkpoints():
     third['content_sha256'] = canonical_sha256(third)
     run['checkpoint_materials'].append(third)
     manifest = run['material_manifest']
-    manifest['packets'].append({'checkpoint_id': 'CP-SYNTH-3'})
+    manifest['packets'].append({'checkpoint_id': 'CP-SYNTH-3', 'content_sha256': third['content_sha256']})
     manifest['management_episodes'][0]['checkpoint_ids'].append('CP-SYNTH-3')
     manifest.pop('manifest_sha256')
     manifest['manifest_sha256'] = canonical_sha256(manifest)

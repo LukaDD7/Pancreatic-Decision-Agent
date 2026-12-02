@@ -37,6 +37,8 @@ class SourceIndex:
         self.adjudication_context = None
         self.adjudication_source_reads = {}
         self.full_read_receipts = {}
+        self.context_deliveries = {}
+        self.direct_context_reads = set()
         self.spilled_read_ranges = {}
         self.spilled_read_lengths = {}
         # A source may appear in several units only if the unit grouping put it
@@ -202,6 +204,8 @@ class SourceIndex:
                 key = (current["checkpoint_id"],
                        (comparator or {}).get("checkpoint_id"))
                 self.adjudication_source_reads.setdefault(key, set()).add(source_id)
+                if start == 0 and end == len(text):
+                    self.direct_context_reads.add((*key, source_id))
             return dict(source_id=source_id, title=source.get("title"),
                         kind=source.get("kind"),
                         source_sha256=source.get("source_sha256"),
@@ -266,6 +270,13 @@ class SourceIndex:
         if receipts is None:
             return (0, len(source.get("text") or "")) in self.read_source_ranges.get(
                 source_id, [])
+        return self._fully_delivered(receipts)
+
+    def context_fully_delivered(self, current, comparator, source_id):
+        key = (current, comparator, source_id)
+        return key in self.direct_context_reads or self._fully_delivered(self.context_deliveries.get(key, ()))
+
+    def _fully_delivered(self, receipts):
         if None in receipts:
             return True
         for locator in receipts:
@@ -279,7 +290,7 @@ class SourceIndex:
                 return True
         return False
 
-    def observe_tool_result(self, call, result):
+    def observe_tool_result(self, call, result, delivered=None):
         if result.is_error:
             return
         name = call.get("name")
@@ -289,20 +300,24 @@ class SourceIndex:
                 arguments = json.loads(arguments)
             except ValueError:
                 return
-        if name == "read_source":
-            source = self.by_id.get(arguments.get("source_id"))
-            if source is None or int(arguments.get("start", 0)) != 0:
-                return
-            end = arguments.get("end")
-            if end is not None and int(end) < len(source.get("text") or ""):
-                return
-            locator = (result.metadata or {}).get("locator") \
-                if (result.metadata or {}).get("spilled") else None
-            self.full_read_receipts.setdefault(source["source_id"], []).append(locator)
+        if name in {"read_source", "read_checkpoint_adjudication_context"} and isinstance(delivered, dict):
+            reports = [delivered] if name == "read_source" else delivered.get("required_reports", ())
+            handle = (result.metadata or {}).get("handle") if (result.metadata or {}).get("spilled") else None
+            for report in reports:
+                source = self.by_id.get(report["source_id"])
+                if not source or not source.get("text") or report.get("text") != source["text"]:
+                    continue
+                sid = source["source_id"]
+                self.full_read_receipts.setdefault(sid, []).append(handle)
+                binding = report.get("adjudication_visibility")
+                if binding:
+                    key = (binding["checkpoint_id"], binding["comparator_checkpoint_id"], sid)
+                    self.direct_context_reads.discard(key)
+                    self.context_deliveries.setdefault(key, []).append(handle)
         elif name == "read_spilled" and not (result.metadata or {}).get("spilled"):
             try:
                 payload = json.loads(result.content)
-                locator = payload["path"]
+                locator = payload["handle"]
                 start, end = int(payload["start"]), int(payload["end"])
                 total = int(payload["total_characters"])
             except (ValueError, KeyError, TypeError):

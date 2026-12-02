@@ -61,10 +61,10 @@ ACTION_DISPOSITIONS = {REMOVE_ACTION_CP, RETAIN_ACTION_CP}
 ADJUDICATION_SYSTEM_PROMPT = """你在完整Discovery和离线候选投影之后，先复审程序标记的检查执行—报告时间代理—手术边界及候选任务冲突，再审核一个病例的全部候选Checkpoint（CP）是否体现患者证据演化。
 这些CP、动作和裁决都只是研究候选，不是临床真值、专家Reference或已确认的独立临床决策点。不要重新发现候选，不要修改CP或原文。
 
-先加载checkpoint-adjudication技能，并按其中的最小必要读取流程工作。先用list_candidate_checkpoints逐页查看全部candidate_checkpoints及其review_flags。凡review_flags含ACTION_TASK_MISMATCH_REVIEW_REQUIRED的CP，先read_checkpoint_action_review_context，read_source从start=0完整读取至少一份当前来源及至少一份手术记录原文；若结果被spill为头尾预览，必须用read_spilled分页读完locator，再调用一次review_checkpoint_action。复审只能REMOVE_INDEPENDENT_CP撤销无独立评价任务的诊断CP，或RETAIN_CP_WITH_ACTION保留CP；后者可留空动作，也可自由描述字典外动作，动作不是必答题。管理CP不能由本工具删除。已撤销诊断CP立即退出后续comparator，程序自动重接最近保留状态。
+先加载checkpoint-adjudication技能，并按其中的最小必要读取流程工作。先用list_candidate_checkpoints逐页查看全部candidate_checkpoints及其review_flags。凡review_flags含ACTION_TASK_MISMATCH_REVIEW_REQUIRED的CP，先read_checkpoint_action_review_context，read_source从start=0完整读取至少一份当前来源及至少一份手术记录原文；若结果被spill为头尾预览，必须用read_spilled分页读完handle，再调用一次review_checkpoint_action。复审只能REMOVE_INDEPENDENT_CP撤销无独立评价任务的诊断CP，或RETAIN_CP_WITH_ACTION保留CP；后者可留空动作，也可自由描述字典外动作，动作不是必答题。管理CP不能由本工具删除。已撤销诊断CP立即退出后续comparator，程序自动重接最近保留状态。
 动作复审全部完成后，每个MANAGEMENT_REASSESSMENT必须恰好调用一次adjudicate_checkpoint，其他诊断CP不需要证据演化裁决，全部完成后finish。
 
-程序自动确定唯一最近保留、证据上下文或待核comparator，不允许Agent自行选择。每个管理CP先read_checkpoint_adjudication_context，再用read_source从start=0完整读取至少一份当前来源原文（end省略），不得以局部片段代替全文判断。管理comparator也必须至少完整读取一份原文，横向判断不能只看候选详情。same_time_candidate_states列出全部同刻候选及其来源；同刻不能决定先后，但不阻止语义归并，可横向比较后判SUPPORT_ONLY，或由新证据支持独立CP/证据上下文，只有语义关系也不明时才REVIEW。若上下文返回timed_interval_report_groups，必须逐组read_source其representative_source_id，核对程序已确定落在当前区间的原始报告；区间内检验已合并为一个批次，只需读取一个最新异常代表项，不代表已阅读所有检验项目，不得声称未看到新报告。SUPPORT_ONLY不需要证据引文，也不强制读取诊断comparator报告正文。只有准备声明NEW_EVIDENCE_ROUND或证据关系不清时，才用search_checkpoint_sources限定范围检索并按需读取原始证据；RETAIN或CONTEXT_ONLY的NEW_EVIDENCE_ROUND均须在当前上下文中读取诊断comparator目标报告，REVIEW无需为此补读诊断报告。
+程序自动确定唯一最近保留、证据上下文或待核comparator，不允许Agent自行选择。每个管理CP先read_checkpoint_adjudication_context，再用read_source从start=0完整读取至少一份当前来源原文（end省略），不得以局部片段代替全文判断。管理comparator也必须至少完整读取一份原文，横向判断不能只看候选详情。same_time_candidate_states列出全部同刻候选及其来源；同刻不能决定先后，但不阻止语义归并，可横向比较后判SUPPORT_ONLY，或由新证据支持独立CP/证据上下文，只有语义关系也不明时才REVIEW。上下文的required_reports直接交付本次可读的必需报告。逐组核对timed_interval_report_groups；仅对未完整交付的代表项调用read_source，若上下文被分页则用handle读全或直接读取相应报告，核对程序已确定落在当前区间的原始报告；区间内检验已合并为一个批次，只需读取一个最新异常代表项，不代表已阅读所有检验项目，不得声称未看到新报告。SUPPORT_ONLY不需要证据引文，也不强制读取诊断comparator报告正文。只有准备声明NEW_EVIDENCE_ROUND或证据关系不清时，才用search_checkpoint_sources限定范围检索并按需读取原始证据；RETAIN或CONTEXT_ONLY的NEW_EVIDENCE_ROUND均须在当前上下文中读取诊断comparator目标报告，REVIEW无需为此补读诊断报告。
 
 证据演化与独立管理CP是两个门槛。RETAIN_CP或CONTEXT_ONLY的NEW_EVIDENCE_ROUND都要求当前CP相对comparator出现新的或发生变化的患者信息，且承载该信息的当前来源不晚于当前CP。证据演化的底线是新增，不要求异常、阳性、具有专科特异性或实际改变管理方向。常规检验、术前监测、阴性结果和正常结果只要是在comparator之后新回报，仍构成证据演化，不得据此判无新增的SUPPORT_ONLY。证据演化与原始来源是否交付是两个维度：可以来自本院原始报告、外院证据，或当前文书对新增检查的复述。当前文书明确记载comparator之后的新检查、治疗经过或疗效变化时，即使原报告未交付，也可引用该复述并设置evidence_source_status=EXTERNAL_RESTATEMENT或UNATTRIBUTED_RESTATEMENT；程序自动生成来源及时间待核标签，不因原报告缺失否定证据演化。
 
@@ -677,6 +677,22 @@ class CheckpointAdjudicationStore:
                 if comparator:
                     self.checkpoints.read_checkpoint_ids.add(
                         comparator["checkpoint_id"])
+            required = [group["representative_source_id"] for group in context["timed_interval_report_groups"]]
+            comparator = context["comparator"] or context.get("review_comparator") or context.get("same_time_comparator")
+            if comparator:
+                targets = comparator.get("diagnostic_target_source_ids") or []
+                if len(targets) == 1 and comparator["kind"] != "BEFORE_ACQUISITION":
+                    required.append(targets[0])
+            reports = []
+            for sid in dict.fromkeys(required):
+                source = self.source_index.require(sid)
+                visibility = self.source_index._adjudication_source_status(source)
+                if (not source.get("text") or visibility["report_time_relation_to_current"] != "before"
+                        or visibility["source_clock_relation_to_current"] == "after"):
+                    continue
+                reports.append(dict(source_id=sid, source_sha256=source.get("source_sha256"),
+                                    adjudication_visibility=visibility, text=source["text"]))
+            context["required_reports"] = reports
             return context
 
         return Tool(
@@ -1094,7 +1110,7 @@ class CheckpointAdjudicationStore:
         if not fully_read:
             raise ToolError(
                 "CURRENT_CHECKPOINT_SOURCE_NOT_FULLY_READ: 至少一份当前CP来源必须实际完整返回给模型；"
-                "若read_source结果spilled，必须用read_spilled分页读完该locator全部内容，"
+                "若read_source结果spilled，必须用read_spilled分页读完该handle全部内容，"
                 "不能只请求全文或阅读头尾预览：" + ",".join(sorted(source_ids)))
 
     def _require_interval_review(self, checkpoint, comparator, disposition,
@@ -1150,8 +1166,8 @@ class CheckpointAdjudicationStore:
             checkpoint, comparator, exclude_comparators=exclude_comparators,
             exclude_source_ids=exclude_source_ids, pending_evidence=pending_evidence)
         missing = [group["representative_source_id"] for group in groups
-                   if group["representative_source_id"]
-                   not in self.source_index.read_source_ids]
+                   if not self.source_index.context_fully_delivered(checkpoint["checkpoint_id"],
+                       comparator["checkpoint_id"], group["representative_source_id"])]
         if missing:
             raise ToolError(
                 "TIMED_INTERVAL_REPORT_NOT_READ: 程序发现时间明确落在当前区间的原始报告；"
@@ -1195,9 +1211,8 @@ class CheckpointAdjudicationStore:
         if not target_ids:
             raise ToolError(
                 "DIAGNOSTIC_COMPARATOR_TARGET_UNAVAILABLE: 诊断比较对象没有可核验的目标报告来源。")
-        contextual_reads = self.source_index.adjudication_read_source_ids(
-            checkpoint["checkpoint_id"], checkpoint_id)
-        if not contextual_reads.intersection(target_ids):
+        if not any(self.source_index.context_fully_delivered(
+                checkpoint["checkpoint_id"], checkpoint_id, sid) for sid in target_ids):
             raise ToolError(
                 "COMPARATOR_DIAGNOSTIC_SOURCE_NOT_READ_IN_CURRENT_CONTEXT: 必须先调用"
                 "read_checkpoint_adjudication_context建立当前CP/comparator上下文，再read_source"
@@ -1468,7 +1483,7 @@ class CheckpointAdjudicationStore:
         if not fully_read:
             raise ToolError(
                 "OPERATION_RECORD_NOT_FULLY_READ: 至少一份手术记录必须实际完整返回给模型；"
-                "若结果spilled，必须用read_spilled分页读完locator全部内容：" + ",".join(source_ids))
+                "若结果spilled，必须用read_spilled分页读完handle全部内容：" + ",".join(source_ids))
 
     def review_action(self, checkpoint_id, disposition, rationale, action_id=None,
                       action_type=None, target=None):

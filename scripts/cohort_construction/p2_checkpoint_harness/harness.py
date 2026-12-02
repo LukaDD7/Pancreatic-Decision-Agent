@@ -198,11 +198,11 @@ class Harness:
             approve=approve or self.approve_writes(session=session),
             max_batch=max_batch, parallel_reads=4, spill=self.spill)
 
-        def read_spilled(path, start=0, end=None):
+        def read_spilled(handle, start=0, end=None):
             from .spill import read_spilled as read
             try:
-                return read(path, start, end, allowed_root=self.spill.directory)
-            except (OSError, PermissionError, ValueError) as exc:
+                return read(handle, start, end, allowed_root=self.spill.directory)
+            except ValueError as exc:
                 raise ToolError(str(exc)) from exc
 
         # Every locator produced by SpillStore must have a corresponding reader.
@@ -210,10 +210,10 @@ class Harness:
         # unavailable tool, as happened in SCALE-01 relations-r1.
         registry.register(Tool(
             name="read_spilled",
-            description="按字符区间读取本运行 spill 目录中的工具结果；path必须来自工具返回的locator。",
+            description="按字符区间读取本次运行的工具结果，使用上一次结果提供的 handle。",
             input_schema=dict(type="object", additionalProperties=False,
-                              required=["path"], properties=dict(
-                                  path=dict(type="string"),
+                              required=["handle"], properties=dict(
+                                  handle=dict(type="string"),
                                   start=dict(type="integer", minimum=0),
                                   end=dict(type="integer", minimum=0))),
             run=read_spilled))

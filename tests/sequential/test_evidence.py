@@ -20,8 +20,9 @@ from scripts.cohort_construction.p2_checkpoint_harness.stages.evidence_ledger im
 from scripts.cohort_construction.p2_checkpoint_harness.stages.transitions import (
     validate_transition,
 )
-from tests.sequential.helpers import artifact, producer
+from tests.sequential.helpers import artifact, producer, reseal
 from tests.sequential.synthetic import checkpoint, evidence, snapshot, task, transition
+from tests.sequential.test_release import formal_endpoint
 
 
 def citation(version, text):
@@ -167,13 +168,14 @@ def test_two_bilirubin_observations_remain_distinct_but_clinically_linked():
 
 
 def test_snapshot_update_invalidates_existing_transition_release():
-    old = evidence()
-    before = snapshot("B", versions=[old])
-    after = snapshot("A", cp=checkpoint("CP-2"), versions=[old])
-    trans = transition(before, after)
+    source, first_task, before, first = formal_endpoint(1, "2026-01-02T00:01:00Z")
+    target, last_task, after, last = formal_endpoint(2, "2026-01-03T01:00:00Z")
+    trans = transition(before, after, source, target)
     review = {"independent_review_ref": trans.independent_review_ref,
               "review_input_sha256": trans.comparability_assessment.review_input_sha256}
-    cps = [checkpoint("CP-1"), checkpoint("CP-2")]
-    assert validate_transition(trans, cps, [before, after], review).analysis_eligibility == "ELIGIBLE"
-    changed_after = snapshot("A2", cp=cps[1], versions=[old, evidence(evidence_id="NEW", version_id="NEW-1")])
-    assert validate_transition(trans, cps, [before, changed_after], review).analysis_eligibility == "REVIEW_REQUIRED"
+    cps = [source, target]
+    endpoints = dict(endpoint_releases=(first.release, last.release), endpoint_tasks=(first_task, last_task))
+    assert validate_transition(trans, cps, [before, after], review, **endpoints).analysis_eligibility == "ELIGIBLE"
+    changed_after = snapshot("A2", cp=target, versions=[evidence(), evidence(evidence_id="NEW", version_id="NEW-1")])
+    for stale in (changed_after, reseal(after, revision_id="reissued")):
+        assert validate_transition(trans, cps, [before, stale], review, **endpoints).analysis_eligibility == "REVIEW_REQUIRED"

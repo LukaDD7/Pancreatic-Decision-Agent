@@ -67,6 +67,9 @@ class DevelopmentReplaySettings:
     condition: str = "DEVELOPMENT_TRANSITION"
     enabled_memory_components: tuple[str, ...] = ("E", "B", "U")
     repetition: int = 0
+    decision_comparison: bool = False
+    authorization_ref: str | None = None
+    authorization_expires_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +147,23 @@ class DevelopmentTransitionRunner:
             "development_contract": "PDAC21_DEVELOPMENT_TRANSITION_V1",
         })
         self.config_hash = canonical_sha256(settings.__dict__)
+        self._request_releases = ()
+
+    def _model_contracts(self):
+        return {"PDAC21_MEMORY_CANDIDATE_V1", "PDAC21_DECISION_CANDIDATE_V1",
+                "PDAC21_MEMORY_QUOTE_REPAIR_V2", "PDAC21_MEMORY_LOG_BINDING_REPAIR_V1"}
+
+    def _authorize_run(self, checkpoints, *, resume=False, extra_contracts=()):
+        releases = [self.harness.development_release(cp)[0] for cp in checkpoints]
+        comparison = None
+        if self.settings.decision_comparison:
+            alternate = 'AUGMENTED' if self.decision_access == 'MEDIATED' else 'MEDIATED'
+            comparison = self.context.model_copy(update={'condition': self.context.condition + '-DECISION-' + alternate})
+            comparison = comparison.model_copy(update={'cache_namespace': expected_cache_namespace(comparison)})
+        self._request_releases = tuple(releases)
+        self.gateway.start_run(self.context, self.settings.episode_id, releases, self.settings.model,
+            self._model_contracts() | set(extra_contracts), canonical_sha256([self.prompt_hash, self.config_hash]), resume=resume,
+            authorized_by=self.settings.authorization_ref, expires_at=self.settings.authorization_expires_at, comparison_context=comparison)
 
     def _producer(self, actor_type: ActorType, actor_id: str) -> Producer:
         return Producer(
@@ -194,6 +214,7 @@ class DevelopmentTransitionRunner:
             replay, release, packet_sha256=packet["packet_sha256"],
             previous_memory=previous_memory, previous_decision=previous_decision,
             commitments=commitments, transition=transition)
+        self._request_releases = (previous.release, release) if previous else (release,)
         return release, packet, bundle
 
     def _request(self, stage: Literal["MEMORY", "DECISION"], cp_id: str,
@@ -296,10 +317,16 @@ class DevelopmentTransitionRunner:
         )
 
     def _call(self, request: ModelRequest, *, allow_tool_calls: bool = False) -> ModelCallResult:
+        if not self._request_releases:
+            raise DevelopmentReplayError("MODEL_REQUEST_REQUIRES_SCOPED_RELEASES")
         if self._call_count and self.settings.inter_request_delay_seconds > 0:
             time.sleep(self.settings.inter_request_delay_seconds)
         self._call_count += 1
         self._store(request, request.request_id)
+        current = tuple(self.harness.development_release(r.checkpoint_ref.artifact_id)[0] for r in self._request_releases)
+        if current != self._request_releases:
+            raise DevelopmentReplayError("REQUEST_SOURCE_RELEASE_CHANGED")
+        self.gateway.bind_request(request, self.context, self.settings.episode_id, current)
         result = _invoke_sync(self.gateway, request, self.context)
         self._store(result, result.invocation_id, revision_id="model-result")
         self._record_call(result)
@@ -690,6 +717,7 @@ class DevelopmentTransitionRunner:
             max_model_requests=self.settings.max_model_requests)
         from_id = transition.from_checkpoint_ref.artifact_id
         to_id = transition.to_checkpoint_ref.artifact_id
+        self._authorize_run((from_id, to_id))
         before = self._execute_checkpoint(from_id, None, None, None)
         delta_result = self.harness.get_evidence_delta(transition_id)
         delta = {

@@ -24,6 +24,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .spill import RESULT_HANDLE
+
 FORMAT = "p2-harness-session-0.1.0"
 
 # Durable event kinds. Anything not in this set is a programming error.
@@ -65,6 +67,23 @@ def _wire_call(call):
     history the model sees back is well formed either way.
     """
     arguments = call.get("arguments")
+    if call.get("name") == "read_spilled":
+        # Preserve the original attempt in the log. Only the public paging
+        # vocabulary may be echoed into the next provider request.
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                arguments = {}
+        public = {}
+        if isinstance(arguments, dict):
+            handle = arguments.get("handle")
+            if isinstance(handle, str) and RESULT_HANDLE.fullmatch(handle):
+                public["handle"] = handle
+            for bound in ("start", "end"):
+                if type(arguments.get(bound)) is int:
+                    public[bound] = arguments[bound]
+        arguments = public
     if not isinstance(arguments, str):
         arguments = json.dumps(arguments if arguments is not None else {},
                                ensure_ascii=False)
@@ -105,7 +124,7 @@ class Session:
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             header = dict(
-                format=FORMAT, session_id=session_id, created_at=_now(),
+                format=FORMAT, session_id=session_id, created_at=_now(), pagination="result-handle-v1",
                 metadata=dict(metadata or {}),
             )
             # Truncating an existing session is a destructive act; refuse it.
@@ -136,6 +155,13 @@ class Session:
             record = json.loads(line)
             if record.get("type") not in _ALLOWED:
                 raise ValueError("SESSION_EVENT_TYPE_UNKNOWN:" + str(record.get("type")))
+            if record["type"] == TOOL_RESULT and header.get("pagination") != "result-handle-v1":
+                payload = record["payload"]
+                # Old previews, page results and errors could contain absolute
+                # paths. Compaction may have copied them into later messages.
+                if ("locator" in (payload.get("metadata") or {}) or payload.get("name") == "read_spilled"
+                        or "read_spilled(path, start, end)" in payload.get("content", "")):
+                    raise ValueError("SESSION_LEGACY_PAGINATION_REQUIRES_FRESH_CONTEXT")
             self._events.append(record)
 
     def close(self):

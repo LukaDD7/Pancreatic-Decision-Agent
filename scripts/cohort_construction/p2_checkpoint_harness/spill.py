@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
+import secrets
 from pathlib import Path
 
 HEAD_CHARS = 600
 TAIL_CHARS = 300
 PREVIEW_MARKER = "[spilled-result]"
+RESULT_HANDLE = re.compile(r"result-[0-9a-f]{32}-[0-9a-f]{64}")
 
 
 class SpillStore:
@@ -36,19 +39,16 @@ class SpillStore:
             return self.meter.measure_text(text)
         return len(text) // 2
 
-    def _path_for(self, text):
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
-        return self.directory / (digest + ".txt")
-
     def _write(self, text):
-        path = self._path_for(text)
-        if not path.exists():
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                stream.write(text)
-                stream.flush()
-                os.fsync(stream.fileno())
-        return path
+        data = text.encode("utf-8")
+        handle = "result-" + secrets.token_hex(16) + "-" + hashlib.sha256(data).hexdigest()
+        path = self.directory / (handle + ".txt")
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return handle
 
     def apply(self, result):
         """Return ``result`` unchanged, or a preview carrying a locator."""
@@ -58,38 +58,44 @@ class SpillStore:
         if self._tokens(content) <= self.max_inline_tokens:
             return result
         try:
-            path = self._write(content)
+            handle = self._write(content)
         except OSError:
             # Keeping the payload visible is better than losing it.
             return result
-        self.written.append(dict(tool=result.name, path=str(path),
+        self.written.append(dict(tool=result.name, handle=handle,
                                  characters=len(content)))
         preview = (
             "%s output was %d characters and has been stored outside this "
-            "conversation.\nlocator: %s\ntotal_characters: %d\n\n"
-            "Read it back with read_spilled(path, start, end). Read only the "
+            "conversation.\nhandle: %s\ntotal_characters: %d\n\n"
+            "Read it back with read_spilled(handle, start, end). Read only the "
             "range you need; the full text is not repeated here.\n\n"
             "--- head ---\n%s\n\n--- tail ---\n%s"
-            % (result.name, len(content), path, len(content),
+            % (result.name, len(content), handle, len(content),
                content[:HEAD_CHARS], content[-TAIL_CHARS:]))
         result.content = preview
         result.metadata = dict(result.metadata or {}, spilled=True,
-                               characters=len(content), locator=str(path))
+                               characters=len(content), handle=handle)
         return result
 
 
-def read_spilled(path, start=0, end=None, *, allowed_root=None):
-    """Read a stored span back. Refuses paths outside the spill directory."""
-    target = Path(path)
-    if not target.is_file():
-        raise FileNotFoundError("SPILLED_PATH_MISSING:" + str(path))
-    if allowed_root is not None:
-        root = Path(allowed_root).resolve()
-        resolved = target.resolve()
-        if root != resolved and root not in resolved.parents:
-            raise PermissionError("SPILLED_PATH_OUTSIDE_STORE")
-    text = target.read_text(encoding="utf-8")
-    start = max(0, int(start))
-    end = len(text) if end is None else min(len(text), int(end))
-    return dict(path=str(target), total_characters=len(text), start=start,
-                end=end, text=text[start:end])
+def read_spilled(handle, start=0, end=None, *, allowed_root):
+    """Resolve a receipt only inside its owning store; verify bytes on every read."""
+    if not isinstance(handle, str) or not RESULT_HANDLE.fullmatch(handle):
+        raise ValueError("INVALID_RESULT_HANDLE")
+    target = Path(allowed_root) / (handle + ".txt")
+    try:
+        with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            data = stream.read()
+    except OSError:
+        raise ValueError("RESULT_HANDLE_UNAVAILABLE") from None
+    if hashlib.sha256(data).hexdigest() != handle.rsplit("-", 1)[1]:
+        raise ValueError("RESULT_CONTENT_CHANGED")
+    text = data.decode("utf-8")
+    if type(start) is not int or not 0 <= start <= len(text):
+        raise ValueError("INVALID_RESULT_RANGE")
+    if end is None:
+        end = len(text)
+    if type(end) is not int or end < start:
+        raise ValueError("INVALID_RESULT_RANGE")
+    end = min(end, len(text))
+    return dict(handle=handle, total_characters=len(text), start=start, end=end, text=text[start:end])

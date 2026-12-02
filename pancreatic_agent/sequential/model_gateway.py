@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
+import time
+from contextvars import ContextVar
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -19,7 +21,7 @@ from pancreatic_agent.contracts.pdac_v21.common import (
 )
 
 from .contracts import canonical_json, canonical_sha256, parse_json_bytes
-from .persistence import RunRepository
+from .persistence import BindingMismatch, RunRepository
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,17 @@ def _parse_provider_json(content: str | None) -> tuple[dict[str, Any] | None, st
     return value, None
 
 
+# Only the gateway can dispatch the request reserved against the current run.
+_dispatch = ContextVar("pdac_dispatch", default=None)
+
+
+def _require_dispatch(adapter, request):
+    ticket = _dispatch.get()
+    if ticket is None or ticket[0] is not adapter or ticket[1] != canonical_sha256(_request_payload(request)):
+        raise BindingMismatch("LICENSED_GATEWAY_DISPATCH_REQUIRED")
+    ticket[2]()
+
+
 class UnifiedModelGateway:
     def __init__(self, adapter: ProviderAdapter, *, repository: RunRepository | None = None,
                  max_attempts: int = 2, sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep):
@@ -80,38 +93,81 @@ class UnifiedModelGateway:
         self.sleeper = sleeper
         self._memory_cache: dict[tuple[str, str], ModelCallResult] = {}
 
+    @property
+    def provider_profile(self):
+        adapter = getattr(self.adapter, "adapter", self.adapter)
+        return canonical_sha256({"adapter": type(adapter).__module__ + "." + type(adapter).__qualname__,
+                                 "endpoint": str(getattr(adapter, "base_url", None) or
+                                                 getattr(getattr(adapter, "client", None), "base_url", "")),
+                                 "thinking": getattr(adapter, "thinking", None),
+                                 "fresh_client": getattr(adapter, "fresh_client_per_request", None)})
+
+    def start_run(self, context, episode_id, releases, model, contracts, config_hash, *, resume=False,
+                  authorized_by=None, expires_at=None, comparison_context=None):
+        """Only offline synthetic fixtures can run without an explicit coordinator grant."""
+        if self.repository is None:
+            raise BindingMismatch("MODEL_AUTHORIZATION_LEDGER_REQUIRED")
+        releases, contracts = tuple(releases), tuple(contracts)
+        if not self.repository.has_run_authorization(context.run_id):
+            if resume:
+                raise BindingMismatch("ORIGINAL_RUN_AUTHORIZATION_REQUIRED_FOR_RESUME")
+            if (authorized_by is None and getattr(self.adapter, "offline_fixture", False) is True
+                    and releases and all(r.data_origin == "SYNTHETIC" for r in releases)):
+                authorized_by, expires_at = "synthetic-fixture-coordinator", time.time() + 86400
+            if not authorized_by or expires_at is None:
+                raise BindingMismatch("EXPLICIT_RUN_AUTHORIZATION_REQUIRED")
+            self.repository.grant_model_run(context, episode_id=episode_id, releases=releases, model=model,
+                output_contracts=contracts, expires_at=expires_at, authorized_by=authorized_by,
+                provider_profile=self.provider_profile, config_hash=config_hash, comparison_context=comparison_context)
+        _, scope = self.repository.check_release_scope(context, episode_id, releases, model, self.provider_profile)
+        if scope["config_hash"] != config_hash or not set(contracts) <= set(scope["contracts"]):
+            raise BindingMismatch("RUN_CONFIGURATION_OR_CONTRACT_CHANGED")
+
+    def bind_request(self, request, context, episode_id, releases):
+        self.repository.bind_model_request(request, context, episode_id, releases, self.provider_profile)
+
     async def invoke(self, request: ModelRequest, context: InvocationContext) -> ModelCallResult:
         if context.cache_namespace != expected_cache_namespace(context):
             raise ValueError("CACHE_NAMESPACE_BINDING_MISMATCH")
-        if self.repository is not None:
-            self.repository.authorize_model_invocation(
-                context.run_id, context.patient_id, context.purpose)
+        if self.repository is None:
+            raise BindingMismatch("MODEL_AUTHORIZATION_LEDGER_REQUIRED")
+        self.repository.authorize_model_invocation(context.run_id, context.patient_id, context.purpose)
+        grant, scope = self.repository.current_run_authorization(context.run_id)
+        if (context.model_dump(mode="json") not in (scope["context"], scope.get("comparison")) or scope["provider_profile"] != self.provider_profile
+                or scope["model"] != request.model or request.output_contract not in scope["contracts"]):
+            raise BindingMismatch("RUN_AUTHORIZATION_SCOPE_MISMATCH")
+        namespace = context.cache_namespace + "-" + grant
         request_json = canonical_json(_request_payload(request))
         request_hash = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
-        cache_key = (context.cache_namespace, request_hash)
+        def validate():
+            self.repository.validate_request_use(context.run_id, request_hash, namespace)
+        validate()
+        cache_key = (namespace, request_hash)
         cached = self._memory_cache.get(cache_key)
         if cached is None and self.repository is not None:
-            persisted = self.repository.successful_model_result(context.run_id, request_hash, context.cache_namespace)
+            persisted = self.repository.successful_model_result(context.run_id, request_hash, namespace)
             if persisted is not None:
                 persisted["cache_hit"] = True
                 persisted["provider_invocation_occurred"] = False
                 cached = ModelCallResult.model_validate_json(canonical_json(persisted), strict=True)
         if cached is not None:
+            validate()
             cached = cached.model_copy(update={"cache_hit": True, "provider_invocation_occurred": False})
             self._memory_cache[cache_key] = cached
             return cached
         invocation_id = "INV-" + secrets.token_hex(16)
         if self.repository is not None:
             reservation = self.repository.begin_model_invocation(
-                context.run_id, invocation_id, request_hash, context.cache_namespace)
+                context.run_id, invocation_id, request_hash, namespace)
             if reservation == "SUCCESS":
                 persisted = self.repository.successful_model_result(
-                    context.run_id, request_hash, context.cache_namespace)
+                    context.run_id, request_hash, namespace)
                 if persisted is None:
                     raise RuntimeError("MODEL_INVOCATION_SUCCESS_RECONCILIATION_FAILED")
                 persisted["cache_hit"] = True
                 persisted["provider_invocation_occurred"] = False
                 cached = ModelCallResult.model_validate_json(canonical_json(persisted), strict=True)
+                validate()
                 self._memory_cache[cache_key] = cached
                 return cached
         attempts: list[HTTPAttempt] = []
@@ -122,7 +178,14 @@ class UnifiedModelGateway:
                 if reserved != attempt_number:
                     raise RuntimeError("HTTP_ATTEMPT_LEDGER_SEQUENCE_MISMATCH")
             try:
-                observation = await self.adapter.send_once(request)
+                active_adapter = getattr(self.adapter, "adapter", self.adapter)
+                ticket = _dispatch.set((active_adapter, request_hash, validate))
+                try:
+                    observation = await self.adapter.send_once(request)
+                finally:
+                    _dispatch.reset(ticket)
+            except BindingMismatch:
+                raise
             except asyncio.CancelledError:
                 observation = ProviderObservation(
                     status="EXTERNAL_OUTCOME_UNKNOWN",
@@ -187,6 +250,7 @@ class UnifiedModelGateway:
         if self.repository is not None:
             self.repository.finish_model_invocation(invocation_id, final.status,
                                                     final.model_dump(mode="json"), final.usage.model_dump(mode="json"))
+        validate()
         if final.status == "SUCCESS":
             self._memory_cache[cache_key] = final
         return final
@@ -233,6 +297,7 @@ class OpenAISDKAdapter:
         self.thinking = thinking
 
     async def send_once(self, request: ModelRequest) -> ProviderObservation:
+        _require_dispatch(self, request)
         kwargs: dict[str, Any] = {
             "model": request.model,
             "messages": [message.model_dump(mode="json", exclude_none=True) for message in request.messages],
@@ -293,6 +358,12 @@ class LegacyTransportAdapter:
         self.transport = transport
 
     async def send_once(self, request: ModelRequest) -> ProviderObservation:
+        _require_dispatch(self, request)
+        # The old HTTP transport owns a separate cache and rewrites the wire configuration.
+        # Licensed network runs use the request-preserving SDK adapter.
+        from scripts.cohort_construction.p2_checkpoint_harness.transport import Transport
+        if isinstance(self.transport, Transport):
+            raise BindingMismatch("CACHED_LEGACY_TRANSPORT_NOT_LICENSED")
         messages = [message.model_dump(mode="json", exclude_none=True) for message in request.messages]
         try:
             result, receipt = await asyncio.to_thread(self.transport.complete, messages,
@@ -324,6 +395,8 @@ class LegacyTransportAdapter:
 
 
 class StaticProviderAdapter:
+    offline_fixture = True
+
     def __init__(self, observations: list[ProviderObservation | Exception]):
         self.observations = list(observations)
         self.calls: list[ModelRequest] = []

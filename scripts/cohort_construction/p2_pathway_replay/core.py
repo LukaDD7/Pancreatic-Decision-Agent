@@ -88,9 +88,11 @@ def _compare_clocks(left,right):
     interval_ns={'date':86_400_000_000_000,'minute':60_000_000_000}
     end_a=exact_a[0],exact_a[1]+interval_ns.get(a['precision'],0)
     end_b=exact_b[0],exact_b[1]+interval_ns.get(b['precision'],0)
-    if end_a<=exact_b:
+    # A minute/date ends at an exclusive bound. An exact instant at the
+    # lower bound of the other interval belongs to it.
+    if end_a<exact_b or (end_a==exact_b and a['precision'] in interval_ns):
         return 'BEFORE'
-    if end_b<=exact_a:
+    if end_b<exact_a or (end_b==exact_a and b['precision'] in interval_ns):
         return 'AFTER'
     return 'SAME_DAY_UNORDERED' if 'date' in (a['precision'],b['precision']) else 'SAME_MINUTE_UNORDERED'
 
@@ -186,6 +188,16 @@ def clock(raw):
         return {'value':base,'precision':parsed['precision'],'raw':raw}
     except (ValueError,OverflowError):
         return {'value':None,'precision':'invalid','raw':raw}
+
+
+def clock_at_precision(value, precision):
+    """Read a contract clock with its declared precision, including zero-padded minutes."""
+    if precision == 'minute' and isinstance(value, str):
+        value = re.sub(r'([ T]\d{2}:\d{2}):00(?=Z$|[+-]\d{2}:\d{2}$|$)', r'\1', value)
+    parsed = clock(value)
+    if parsed['precision'] == precision or (precision == 'second' and parsed['precision'] == 'fractional_second'):
+        return parsed
+    return clock(None)
 
 
 def relation_to_cutoff(c,cutoff):

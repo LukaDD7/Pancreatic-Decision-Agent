@@ -25,7 +25,7 @@ DRAFT_PROTOCOL = 'checkpoint-material-review-draft-0.2.0'
 
 def create_review_draft(compiled, manifest, preparation_audit, *, reviewer_id,
                         focus_source_id=None, proposed_mask_spans=(), issue_records=(),
-                        time_boundary=None, protocol_version=DRAFT_PROTOCOL):
+                        time_boundary=None, protocol_version=DRAFT_PROTOCOL, release_context_sha256=None):
     validate_contract('CompiledPartition', compiled)
     validate_contract('SourceManifest', manifest)
     manifest_sources = {source['source_id']: source for source in manifest['sources']}
@@ -91,6 +91,8 @@ def create_review_draft(compiled, manifest, preparation_audit, *, reviewer_id,
                  required_actions=['由实际独立审核者阅读原文，逐段确认或修订，并填写真实审核时间及独立性声明。',
                                    '审核跨文书同次决策回述、当时可见性、必要来源范围及本登记问题。',
                                    '在临床任务、Mode/action字典和表单锚点冻结前，不生正式医生包。'])
+    if release_context_sha256 is not None:
+        audit['release_context_sha256'] = release_context_sha256
     validate_semantic_audit(compiled, audit)
     return audit
 
@@ -103,6 +105,8 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--reviewer-id', default='AI-DRAFT-NOT-AN-INDEPENDENT-HUMAN-AUDIT')
     parser.add_argument('--focus-source-id')
+    parser.add_argument('--release-context-sha256',
+                        help='Sealed subject digest from the target-specific release coordinator at assignment.')
     parser.add_argument('--proposal-json', type=Path,
                         help='Researcher-only proposed_mask_spans, issue_records and decision_time_boundary.')
     args = parser.parse_args(argv)
@@ -114,6 +118,7 @@ def main(argv=None):
             json.loads(args.compiled.read_text(encoding='utf-8')),
             json.loads(args.manifest.read_text(encoding='utf-8')),
             json.loads(args.preparation_audit.read_text(encoding='utf-8')),
+            release_context_sha256=args.release_context_sha256,
             reviewer_id=args.reviewer_id, focus_source_id=args.focus_source_id,
             proposed_mask_spans=proposal.get('proposed_mask_spans', []),
             issue_records=proposal.get('issue_records', []),

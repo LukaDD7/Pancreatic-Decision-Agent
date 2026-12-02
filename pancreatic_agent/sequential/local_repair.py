@@ -107,6 +107,8 @@ def run_repair_arm(runner, case, arm):
                                  max_model_requests=runner.settings.max_model_requests)
     runner._prior_result = case.previous_result
     cp_id = case.release.checkpoint_ref.artifact_id
+    checkpoints = ([case.previous_result.release.checkpoint_ref.artifact_id] if case.previous_result else []) + [cp_id]
+    runner._authorize_run(checkpoints, extra_contracts={"PDAC21_MEMORY_" + arm})
     finding = case.finding
     previous = case.bundle.previous_memory
     before = scan(case.memory, case.release, previous=previous)

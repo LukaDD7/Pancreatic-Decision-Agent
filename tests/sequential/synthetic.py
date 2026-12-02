@@ -58,8 +58,9 @@ def evidence(evidence_id="E-R", version_id="E-R-1", text="R1", *, available="202
 def checkpoint(cp_id="CP-1", task_obj=None, *, boundary="2026-01-02T00:00:00Z", valid=VerificationStatus.VALID):
     task_obj = task_obj or task(boundary=boundary)
     return make_object(CheckpointRecord, cp_id, patient_id="P", checkpoint_id=cp_id,
-        checkpoint_revision="1", episode_id="EP-1", task_ref=artifact("TASK", task_obj.model_dump(mode="json"),
-            sha256=task_obj.content_sha256), historical_event_status=VerificationStatus.SOURCE_SUPPORTED,
+        checkpoint_revision="1", episode_id="EP-1", task_ref=artifact(task_obj.object_id,
+            revision_id=task_obj.revision_id, sha256=task_obj.content_sha256),
+        historical_event_status=VerificationStatus.SOURCE_SUPPORTED,
         cp_origin="RESEARCH_OPPORTUNITY", opportunity_type="AFTER_EVIDENCE_ARRIVAL",
         mechanical_status="PASS", independent_validity=valid, packet_status="RELEASED",
         evaluation_scope="PRIMARY", evaluation_scope_basis="synthetic independently supplied scope",
@@ -88,15 +89,17 @@ def snapshot(snapshot_id="SNAP-1", cp=None, versions=(), dispositions=None):
 def transition(before, after, before_cp=None, after_cp=None, eligible="ELIGIBLE"):
     before_cp = before_cp or checkpoint("CP-1")
     after_cp = after_cp or checkpoint("CP-2")
+    from_ref = artifact(before_cp.checkpoint_id, revision_id=before_cp.revision_id, sha256=before_cp.content_sha256)
+    to_ref = artifact(after_cp.checkpoint_id, revision_id=after_cp.revision_id, sha256=after_cp.content_sha256)
     assessment = ComparabilityAssessment(status=VerificationStatus.VALID, reviewer_ref=artifact("REVIEW"),
         basis="synthetic independent review", review_input_sha256=canonical_sha256({
-            "from": before_cp.content_sha256, "to": after_cp.content_sha256,
-            "before": before.snapshot_sha256, "after": after.snapshot_sha256}))
+            "from": from_ref.model_dump(mode="json"), "to": to_ref.model_dump(mode="json"),
+            "management_question_id": "Q-SAME", "from_snapshot_hash": before.snapshot_sha256,
+            "to_snapshot_hash": after.snapshot_sha256}))
     from pancreatic_agent.contracts.pdac_v21.common import ValidationReceipt
     receipt = ValidationReceipt(status="PASS", issues=(), input_sha256=ZERO_HASH, output_sha256=None)
     return make_object(CheckpointTransition, "TRANS-1", patient_id="P", episode_id="EP-1", transition_id="TRANS-1",
-        from_checkpoint_ref=artifact(before_cp.checkpoint_id, before_cp.model_dump(mode="json"), sha256=before_cp.content_sha256),
-        to_checkpoint_ref=artifact(after_cp.checkpoint_id, after_cp.model_dump(mode="json"), sha256=after_cp.content_sha256),
+        from_checkpoint_ref=from_ref, to_checkpoint_ref=to_ref,
         management_question_id="Q-SAME", relation_type="MANAGEMENT_REASSESSMENT",
         ordering_evidence=(artifact("ORDER"),), dependency_evidence=(), comparability_assessment=assessment,
         mechanical_receipt=receipt, independent_review_ref=artifact("REVIEW"),

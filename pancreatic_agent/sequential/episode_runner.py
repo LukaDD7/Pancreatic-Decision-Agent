@@ -15,7 +15,7 @@ from pancreatic_agent.contracts.pdac_v21.environment import (
     ComparabilityAssessment,
     VerificationStatus,
 )
-from scripts.cohort_construction.p2_pathway_replay.core import _compare_clocks
+from scripts.cohort_construction.p2_pathway_replay.core import clock_at_precision, relation_to_cutoff
 
 from .contracts import ContractValidationError, canonical_json, canonical_sha256, seal
 from .decision import DecisionValidationError, build_decision
@@ -25,6 +25,7 @@ from .development import (
     DevelopmentTransitionRunner,
 )
 from .memory import MemoryUpdateError, update_memory
+from .persistence import AccessContext
 from .replay import object_ref
 from .semantic_alignment import COMMITMENT_FIELDS, action_alignment, memory_alignment
 from .transitions import derive_decision_transition, derive_model_transition
@@ -34,17 +35,46 @@ def _task_clock(task):
     value = task.time_boundary_raw or task.time_boundary
     precision = {'DAY': 'date', 'MINUTE': 'minute', 'SECOND': 'second'}.get(task.time_boundary_precision)
     if not value or not precision:
-        raise DevelopmentReplayError('EPISODE_CHECKPOINT_CLOCK_UNKNOWN')
+        return None
     # r61 stores the normalized minute with trailing :00. Retain the original
     # minute interval in the existing clock comparator.
-    raw = value
-    if precision == 'minute' and len(value) == 19 and value.endswith(':00'):
-        raw = value[:-3]
-    return {'value': value, 'raw': raw, 'precision': precision}
+    parsed = clock_at_precision(value, precision)
+    return parsed if parsed['value'] else None
 
 
 def _compare(left, right):
-    return _compare_clocks(_task_clock(left), _task_clock(right))
+    """Historical retrieval uses the same interval order as episode scheduling."""
+    return relation_to_cutoff(_task_clock(left), _task_clock(right))
+
+
+@dataclass(frozen=True)
+class ScheduleBlock:
+    checkpoint_id: str
+    reason: str
+    predecessors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class EpisodeSchedule:
+    steps: tuple[tuple[str, str | None, CheckpointTransition | None], ...]
+    frontier: tuple[ScheduleBlock, ...]
+
+    @property
+    def status(self):
+        return 'COMPLETE' if not self.frontier else 'PARTIAL' if self.steps else 'BLOCKED'
+
+    def executable_steps(self, checkpoint_limit=None):
+        if checkpoint_limit is None:
+            return self.steps
+        if type(checkpoint_limit) is not int or not 1 <= checkpoint_limit <= len(self.steps) + len(self.frontier):
+            raise DevelopmentReplayError('INVALID_EPISODE_PREFIX_LENGTH')
+        return self.steps[:checkpoint_limit]
+
+    def require_complete(self):
+        if self.frontier:
+            block = self.frontier[0]
+            raise DevelopmentReplayError(block.reason + ':' + block.checkpoint_id)
+        return self.steps
 
 
 def episode_schedule(harness, patient_id, episode_id):
@@ -56,14 +86,42 @@ def episode_schedule(harness, patient_id, episode_id):
     if set(checkpoints) != expected or not checkpoints:
         raise DevelopmentReplayError('EPISODE_HAS_UNREPLAYABLE_OR_MISSING_CHECKPOINTS')
     tasks = {cp_id: harness.get_task(cp_id)['task'] for cp_id in checkpoints}
-    precedes = {cp_id: {other for other in checkpoints if other != cp_id
-                        and _compare(tasks[other], tasks[cp_id]) == 'BEFORE'} for cp_id in checkpoints}
-    edges = {(edge.from_checkpoint_ref.artifact_id, edge.to_checkpoint_ref.artifact_id): edge
-             for edge in harness.get_transitions(episode_id) if edge.mechanical_receipt.status == 'PASS'}
+    for ref in episode.member_checkpoint_refs:
+        cp = checkpoints[ref.artifact_id]
+        if (cp.patient_id != patient_id or cp.episode_id != episode_id or object_ref(cp) != ref
+                or cp.task_ref != object_ref(tasks[cp.checkpoint_id])):
+            raise DevelopmentReplayError('EPISODE_CHECKPOINT_BINDING_MISMATCH')
+    clocks = {cp: _task_clock(task) for cp, task in tasks.items()}
+    unknown = tuple(cp for cp, value in clocks.items() if value is None)
+    if unknown:
+        # The unplaced node could precede the proposed initial state.
+        return EpisodeSchedule((), tuple(ScheduleBlock(cp, 'EPISODE_CHECKPOINT_CLOCK_UNKNOWN'
+            if cp in unknown else 'EPISODE_ORDER_UNESTABLISHED', ()) for cp in checkpoints))
+    precedes = {cp: {other for other in checkpoints if other != cp
+                     and relation_to_cutoff(clocks[other], clocks[cp]) == 'BEFORE'} for cp in checkpoints}
+    edges = {}
+    for edge in harness.get_transitions(episode_id):
+        if edge.mechanical_receipt.status != 'PASS':
+            continue
+        left, right = edge.from_checkpoint_ref.artifact_id, edge.to_checkpoint_ref.artifact_id
+        if (edge.patient_id != patient_id or edge.episode_id != episode_id or
+                left not in checkpoints or right not in checkpoints or
+                edge.from_checkpoint_ref != object_ref(checkpoints[left]) or
+                edge.to_checkpoint_ref != object_ref(checkpoints[right]) or left not in precedes[right]):
+            raise DevelopmentReplayError('EPISODE_EDGE_BINDING_MISMATCH')
+        if (left, right) in edges:
+            raise DevelopmentReplayError('EPISODE_DUPLICATE_COMPARATOR_EDGE')
+        edges[left, right] = edge
 
     # Count of strict ancestors yields a topological order. Equal counts can
     # affect execution order only, since the state parent is selected below.
+    roots = [cp for cp, parents in precedes.items() if not parents]
+    if len(roots) != 1:
+        return EpisodeSchedule((), tuple(ScheduleBlock(cp, 'EPISODE_INITIAL_CLOCK_AMBIGUOUS'
+            if cp in roots else 'EPISODE_PREDECESSOR_BLOCKED', tuple(sorted(precedes[cp])))
+            for cp in sorted(checkpoints)))
     rows = []
+    blocked = {}
     for cp_id in sorted(checkpoints, key=lambda item: (len(precedes[item]), item)):
         parents = precedes[cp_id]
         frontier = {prior for prior in parents if not any(prior in precedes[item] for item in parents)}
@@ -72,8 +130,12 @@ def episode_schedule(harness, patient_id, episode_id):
             if len(comparator) == 1:
                 frontier = comparator
             else:
-                raise DevelopmentReplayError('EPISODE_STATE_PARENT_AMBIGUOUS:' + cp_id)
+                blocked[cp_id] = ScheduleBlock(cp_id, 'EPISODE_STATE_PARENT_AMBIGUOUS', tuple(sorted(frontier)))
+                continue
         prior = next(iter(frontier), None)
+        if prior in blocked:
+            blocked[cp_id] = ScheduleBlock(cp_id, 'EPISODE_PREDECESSOR_BLOCKED', (prior,))
+            continue
         edge = edges.get((prior, cp_id))
         if prior is not None and edge is None:
             left, right = checkpoints[prior], checkpoints[cp_id]
@@ -97,13 +159,24 @@ def episode_schedule(harness, patient_id, episode_id):
                 to_snapshot_hash=after.snapshot_sha256, analysis_eligibility='INELIGIBLE',
                 data_origin=right.data_origin))
         rows.append((cp_id, prior, edge))
-    if sum(prior is None for _, prior, _ in rows) != 1:
-        raise DevelopmentReplayError('EPISODE_INITIAL_CLOCK_AMBIGUOUS')
-    return tuple(rows)
+    return EpisodeSchedule(tuple(rows), tuple(blocked.values()))
 
 
 def _dump_ref(ref):
     return ref.model_dump(mode="json") if ref is not None else None
+
+
+def _resume_state_digest(frame, parent_id, edge):
+    return canonical_sha256({
+        'parent': parent_id, 'edge': _dump_ref(object_ref(edge)) if edge else None,
+        'replay': _dump_ref(object_ref(frame.replay)), 'memory': _dump_ref(object_ref(frame.memory)),
+        'decision': _dump_ref(object_ref(frame.plan)), 'completeness': frame.decision.completeness_receipt.model_dump(mode='json'),
+        'commitments': [_dump_ref(object_ref(item)) for item in frame.commitments],
+        'invocations': [(call.invocation_id, call.request_sha256) for call in frame.calls],
+        'operation_execution': frame.operation_execution, 'condition_assessments': frame.condition_assessments,
+        'update_type_repairs': frame.update_type_repairs,
+        'decision_context': _dump_ref(object_ref(frame.decision_context_memory)) if frame.decision_context_memory else None,
+    })
 
 
 def model_usage(calls):
@@ -430,11 +503,9 @@ class EpisodeRunner(DevelopmentTransitionRunner):
 
     def execute_episode(self, *, resume=None, resume_from=None, checkpoint_limit=None, observe=None) -> EpisodeRun:
         settings = self.settings
-        schedule = episode_schedule(self.harness, settings.patient_id, settings.episode_id)
-        if checkpoint_limit is not None:
-            if not 1 <= checkpoint_limit <= len(schedule):
-                raise DevelopmentReplayError('INVALID_EPISODE_PREFIX_LENGTH')
-            schedule = schedule[:checkpoint_limit]
+        plan = episode_schedule(self.harness, settings.patient_id, settings.episode_id)
+        schedule = plan.executable_steps(checkpoint_limit)
+        calls_at_start = len(self._all_calls)
         results = {}
         rows = []
         resumed = resume or {}
@@ -442,7 +513,10 @@ class EpisodeRunner(DevelopmentTransitionRunner):
             raise DevelopmentReplayError('EPISODE_RESUME_MUST_BE_A_CONTIGUOUS_PREFIX')
         self.repository.ensure_run(settings.run_id, settings.patient_id, self.context.purpose,
                                    max_model_requests=self._episode_call_budget(resumed))
+        if schedule:
+            self._authorize_run([cp for cp, _, _ in plan.steps], resume=bool(resumed or resume_from))
         for cp_id, prior_id, edge in schedule:
+            step_id = 'EPISODE-STEP-' + settings.run_id + '-' + cp_id
             prior = results.get(prior_id)
             self._prior_result = prior
             self.progress({'stage': 'CHECKPOINT_STARTED', 'checkpoint_id': cp_id, 'parent': prior_id})
@@ -464,15 +538,33 @@ class EpisodeRunner(DevelopmentTransitionRunner):
                             or not self._resume_model_matches(result)
                             or result.memory.memory_policy_version != settings.memory_policy_version):
                         raise DevelopmentReplayError('EPISODE_RESUME_FIXED_BINDING_MISMATCH')
+                    for request, call in zip(result.requests, result.calls, strict=True):
+                        self.repository.verify_model_result(request, call, self.context)
+                    if not result.calls:
+                        raise DevelopmentReplayError("RESUME_MODEL_PROVENANCE_REQUIRED")
+                    access = AccessContext(settings.patient_id, self.context.purpose, frozenset({step_id}), settings.run_id)
+                    row = self.repository.read_registered_json_revision(access, step_id, '1')
+                    if row.get('resume_state_sha256') != _resume_state_digest(result, prior_id, edge):
+                        raise DevelopmentReplayError('RESUME_STEP_BINDING_MISMATCH')
                     self._persist_checkpoint_inputs(result)
                 else:
                     result = self._execute_checkpoint(cp_id, prior, edge, delta)
             except Exception:
                 self._store({'checkpoint_id': cp_id, 'completed_checkpoints': list(results),
-                             'resources': model_usage(self._all_calls)}, 'EPISODE-INTERRUPTED-' + settings.run_id)
+                             'resources': model_usage(self._all_calls[calls_at_start:])}, 'EPISODE-INTERRUPTED-' + settings.run_id)
                 raise
+            self.repository.current_run_authorization(settings.run_id)
             results[cp_id] = result
+            if cp_id in resumed:
+                # Reuse the original comparison artifacts and their original creation times.
+                rows.append(row)
+                if observe is not None:
+                    observe(result, prior, edge)
+                self.progress({'stage': 'CHECKPOINT_COMPLETED', 'checkpoint_id': cp_id,
+                               'completeness': row['decision_completeness']})
+                continue
             row = {'checkpoint_id': cp_id, 'parent_checkpoint_id': prior_id,
+                   'resume_state_sha256': _resume_state_digest(result, prior_id, edge),
                    'parent_replay_memory': _dump_ref(result.replay.previous_memory_ref),
                    'parent_replay_decision': _dump_ref(result.replay.previous_decision_ref),
                    'parent_replay_commitments': [_dump_ref(ref) for ref in result.replay.condition_commitment_refs],
@@ -504,16 +596,19 @@ class EpisodeRunner(DevelopmentTransitionRunner):
                 row['cognitive_transition_ref'] = _dump_ref(self._store(cognitive, cognitive.object_id, cognitive.revision_id))
                 row['decision_transition_ref'] = _dump_ref(self._store(decision, decision.object_id, decision.revision_id))
             rows.append(row)
-            self._store(rows[-1], 'EPISODE-STEP-' + settings.run_id + '-' + cp_id)
+            self.repository.register_artifact(settings.run_id, self._store(row, step_id), unique_revision=True)
             if observe is not None:
                 observe(result, prior, edge)
             self.progress({'stage': 'CHECKPOINT_COMPLETED', 'checkpoint_id': cp_id,
                            'completeness': row['decision_completeness']})
-        receipt = {'status': 'COMPLETED', 'patient_id': settings.patient_id, 'episode_id': settings.episode_id,
+        status = 'BLOCKED' if not schedule else 'PARTIAL' if plan.frontier or len(schedule) < len(plan.steps) else 'COMPLETED'
+        receipt = {'status': status, 'schedule_status': plan.status,
+                   'frontier': [asdict(block) for block in plan.frontier], 'patient_id': settings.patient_id, 'episode_id': settings.episode_id,
                    'run_id': settings.run_id, 'checkpoints': rows, 'evidence_time_status': 'DEVELOPMENT_PACKET',
                    'strategy_sha256': canonical_sha256(self.memory_strategy), 'formal_research_status': 'NOT_REVIEWED',
-                   'resource_use': model_usage((*[call for frame in resumed.values() for call in frame.calls], *self._all_calls)),
-                   'new_resource_use': model_usage(self._all_calls), 'resumed_checkpoint_count': len(resumed),
+                   'resource_use': model_usage((*[call for frame in resumed.values() for call in frame.calls],
+                                                *self._all_calls[calls_at_start:])),
+                   'new_resource_use': model_usage(self._all_calls[calls_at_start:]), 'resumed_checkpoint_count': len(resumed),
                    'resume_from': resume_from, **self._run_metadata()}
         self._store(receipt, 'EPISODE-RECEIPT-' + settings.run_id)
         return EpisodeRun(results, schedule, receipt)

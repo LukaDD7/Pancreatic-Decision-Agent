@@ -45,6 +45,8 @@ def first_ops(body):
 
 
 class Provider:
+    offline_fixture = True
+
     def __init__(self):
         self.requests = []
         self.memory_number = 0
@@ -94,7 +96,7 @@ class Provider:
 def episode(tmp_path):
     with_repo = repository(tmp_path)
     provider = Provider()
-    runner = CognitiveEpisodeRunner(_three_checkpoints(), replace(settings(), memory_policy_version=OPERATION_POLICY, max_model_requests=16),
+    runner = CognitiveEpisodeRunner(_three_checkpoints(), replace(settings(), memory_policy_version=OPERATION_POLICY, max_model_requests=16, decision_comparison=True),
                                     with_repo, provider)
     try:
         yield runner, runner.execute_episode(), provider
@@ -153,6 +155,24 @@ def test_pdac_op_002_illegal_replacement_is_atomic(episode):
                                    expected_revision='stale')]}
     with pytest.raises(OperationError, match='STALE_OBJECT_REVISION'):
         apply_operations(first.memory, revisions, candidate, scope=scope, aliases=aliases, run_id=first.memory.run_id)
+
+
+def test_i06_visible_retain_derives_revision_but_withheld_refresh_requires_one(episode):
+    runner, run, _ = episode
+    first, second, _ = run.checkpoints.values()
+    evidence_id = first.memory.evidence[0].model_evidence_id
+    revisions = runner._object_revisions(first.memory)
+    kwargs = dict(scope=runner._scope(second.release), aliases=runner._citation_aliases(second.release),
+                  run_id=first.memory.run_id)
+    def apply(action):
+        return apply_operations(first.memory, revisions, {"operations": [action]}, **kwargs)
+    derived = apply(op("RETAIN", "E", evidence_id))
+    explicit = apply(op("RETAIN", "E", evidence_id, expected_revision=revisions[evidence_id].revision_id))
+    assert derived == explicit
+    previous = json.loads(second.requests[0].messages[1].content)["previous_memory"]
+    withheld = next(b["belief_id"] for b in previous["beliefs"] if b.get("visibility") == "WITHHELD")
+    with pytest.raises(OperationError, match="STALE_OBJECT_REVISION"):
+        apply(op("REASSESS", "B", withheld))
 
 
 def test_pdac_op_003_mask_gaps_and_ambiguous_locator_are_source_bound(episode):

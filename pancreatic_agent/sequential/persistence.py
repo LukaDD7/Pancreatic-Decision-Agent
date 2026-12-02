@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -18,6 +19,7 @@ from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef
 
 from .contracts import canonical_json, canonical_sha256, validate_stage_result
 from .graphs import RUNTIME_GRAPH_VERSION
+from .replay import QUALIFICATION_VERSION, object_ref, release_episode, require_current_review
 
 
 class PersistenceError(RuntimeError):
@@ -78,6 +80,7 @@ class AccessContext:
     patient_id: str
     purpose: str
     allowed_artifact_ids: frozenset[str]
+    run_id: str | None = None
 
 
 SCHEMA = """
@@ -94,6 +97,20 @@ CREATE TABLE IF NOT EXISTS runs (
     lease_expires_at REAL,
     max_model_requests INTEGER NOT NULL,
     created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_authorizations (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+    grant_id TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS authorized_requests (
+    run_id TEXT NOT NULL REFERENCES run_authorizations(run_id),
+    request_sha256 TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    releases TEXT NOT NULL,
+    PRIMARY KEY(run_id, request_sha256, namespace)
 );
 CREATE TABLE IF NOT EXISTS stage_attempts (
     attempt_key TEXT PRIMARY KEY,
@@ -134,6 +151,11 @@ CREATE TABLE IF NOT EXISTS artifact_index (
     purpose TEXT NOT NULL,
     registered_at TEXT NOT NULL,
     PRIMARY KEY(artifact_id, revision_id, sha256)
+);
+CREATE TABLE IF NOT EXISTS artifact_run_bindings (
+    artifact_id TEXT NOT NULL, revision_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    PRIMARY KEY(artifact_id, revision_id, sha256, run_id)
 );
 CREATE TABLE IF NOT EXISTS review_assignments (
     assignment_id TEXT PRIMARY KEY,
@@ -337,6 +359,7 @@ class RunRepository:
             return AttemptLease(lease_id, key, expected_revision, executor_token)
 
     def committed_for_attempt(self, key: AttemptKey) -> dict[str, Any] | None:
+        self.check_result_use(key.run_id)
         row = self.connection.execute("SELECT result_json,result_sha256,commit_id FROM stage_attempts WHERE attempt_key=? AND status='COMMITTED'",
                                       (key.stable_key,)).fetchone()
         if row is None:
@@ -354,6 +377,7 @@ class RunRepository:
         result_json = _json(result)
         result_hash = hashlib.sha256(result_json.encode("utf-8")).hexdigest()
         with self._transaction():
+            self.check_result_use(lease.key.run_id)
             previous = self.connection.execute("SELECT payload_json,payload_sha256 FROM audit_events WHERE event_id=? AND event_type='STAGE_COMMITTED'",
                                                (idempotency_key,)).fetchone()
             if previous is not None:
@@ -386,7 +410,7 @@ class RunRepository:
                 patient_id, purpose = (artifact_metadata or {}).get(ref.artifact_id, (run["patient_id"], run["purpose"]))
                 if patient_id != run["patient_id"] or purpose != run["purpose"]:
                     raise BindingMismatch("ARTIFACT_PATIENT_OR_PURPOSE_MISMATCH")
-                self._register_artifact_locked(ref, patient_id, purpose)
+                self._register_artifact_locked(ref, patient_id, purpose, lease.key.run_id)
             committed_receipt = CommitReceipt(idempotency_key, lease.key.run_id, lease.key.unit_id,
                                               lease.key.attempt_id, result_hash, new_revision, False)
             self.connection.execute("UPDATE stage_attempts SET status='COMMITTED',result_json=?,result_sha256=?,commit_id=? WHERE lease_id=?",
@@ -405,25 +429,52 @@ class RunRepository:
         if key.runtime_graph_version != attempt["runtime_graph_version"] or key.schema_version != attempt["schema_version"]:
             raise BindingMismatch("ATTEMPT_VERSION_BINDING_MISMATCH")
 
-    def _register_artifact_locked(self, ref: ArtifactRef, patient_id: str, purpose: str) -> None:
+    def _register_artifact_locked(self, ref: ArtifactRef, patient_id: str, purpose: str, run_id: str) -> None:
         path = self.artifacts._path(ref)
         self.connection.execute("INSERT OR IGNORE INTO artifact_index(artifact_id,revision_id,sha256,hash_domain,media_type,relative_path,patient_id,purpose,registered_at) VALUES(?,?,?,?,?,?,?,?,?)",
                                 (ref.artifact_id, ref.revision_id, ref.sha256, ref.hash_domain, ref.media_type,
                                  str(path.relative_to(self.artifacts.root)), patient_id, purpose, utc_now()))
 
-    def register_artifact(self, run_id: str, ref: ArtifactRef) -> None:
+        self.connection.execute("INSERT OR IGNORE INTO artifact_run_bindings VALUES(?,?,?,?)",
+            (ref.artifact_id, ref.revision_id, ref.sha256, run_id))
+
+    def register_artifact(self, run_id: str, ref: ArtifactRef, *, unique_revision=False) -> None:
         with self._transaction():
             run = self._run_locked(run_id)
+            if unique_revision:
+                self.current_run_authorization(run_id)
+                if self.connection.execute(
+                    "SELECT 1 FROM artifact_run_bindings WHERE run_id=? AND artifact_id=? AND revision_id=? AND sha256<>?",
+                    (run_id, ref.artifact_id, ref.revision_id, ref.sha256)).fetchone():
+                    raise RevisionConflict("RUN_ARTIFACT_REVISION_ALREADY_COMMITTED")
             if not self.artifacts.exists(ref):
                 raise BindingMismatch("ARTIFACT_NOT_DURABLE")
-            self._register_artifact_locked(ref, run["patient_id"], run["purpose"])
+            self._register_artifact_locked(ref, run["patient_id"], run["purpose"], run_id)
             self._audit_locked(run_id, "ARTIFACT_REGISTERED", ref.model_dump(mode="json"), secrets.token_hex(16))
+
+    def read_registered_json_revision(self, access: AccessContext, artifact_id: str, revision_id: str):
+        """Resolve an immutable completed step from the original run ledger."""
+        rows = self.connection.execute(
+            "SELECT sha256 FROM artifact_run_bindings WHERE run_id=? AND artifact_id=? AND revision_id=?",
+            (access.run_id, artifact_id, revision_id)).fetchall()
+        if len(rows) != 1:
+            raise BindingMismatch("UNIQUE_REGISTERED_RUN_ARTIFACT_REQUIRED")
+        ref = ArtifactRef(artifact_id=artifact_id, revision_id=revision_id, sha256=rows[0]["sha256"],
+                          hash_domain="CANONICAL_JSON_SHA256", media_type="application/json")
+        return json.loads(self.artifacts.read(ref, access, self))
 
     def authorize_artifact(self, ref: ArtifactRef, access: AccessContext) -> None:
         row = self.connection.execute("SELECT patient_id,purpose FROM artifact_index WHERE artifact_id=? AND revision_id=? AND sha256=?",
                                       (ref.artifact_id, ref.revision_id, ref.sha256)).fetchone()
         if row is None or row["patient_id"] != access.patient_id or row["purpose"] != access.purpose:
             raise PermissionError("ARTIFACT_ACCESS_DENIED")
+        owners = {item[0] for item in self.connection.execute(
+            "SELECT run_id FROM artifact_run_bindings WHERE artifact_id=? AND revision_id=? AND sha256=?",
+            (ref.artifact_id, ref.revision_id, ref.sha256))}
+        if not owners or (access.run_id is not None and access.run_id not in owners):
+            raise PermissionError("ARTIFACT_RUN_PROVENANCE_REQUIRED")
+        for owner in ({access.run_id} if access.run_id is not None else owners):
+            self.check_result_use(owner)
         self._audit(None, "ARTIFACT_READ", {"patient_id": access.patient_id, "artifact_id": ref.artifact_id, "sha256": ref.sha256, "purpose": access.purpose})
 
     def authorize_model_invocation(self, run_id: str, patient_id: str, purpose: str) -> None:
@@ -431,9 +482,145 @@ class RunRepository:
         if run["patient_id"] != patient_id or run["purpose"] != purpose:
             raise BindingMismatch("MODEL_CONTEXT_PATIENT_OR_PURPOSE_MISMATCH")
 
+    def grant_model_run(self, context, *, episode_id, releases, model, output_contracts, expires_at,
+                        authorized_by, provider_profile, config_hash, comparison_context=None):
+        """Coordinator entry point. A run has one immutable scope and cannot be re-granted."""
+        refs = list(releases)
+        if (not refs or not output_contracts or not authorized_by or not episode_id or not model
+                or not provider_profile or not math.isfinite(expires_at) or expires_at <= time.time()):
+            raise BindingMismatch("INVALID_RUN_AUTHORIZATION")
+        purposes = {r.purpose for r in refs}
+        if len(purposes) != 1 or any(r.patient_id != context.patient_id for r in refs):
+            raise BindingMismatch("RUN_RELEASE_PATIENT_OR_PURPOSE_MISMATCH")
+        if any(release_episode(r) != episode_id for r in refs):
+            raise BindingMismatch("RUN_RELEASE_EPISODE_MISMATCH")
+        purpose = refs[0].purpose
+        if purpose == "MODEL_FORMAL":
+            if context.purpose == "D_evo":
+                raise BindingMismatch("RUN_RELEASE_PURPOSE_NOT_PERMITTED")
+            for release in refs:
+                require_current_review(release, purpose)
+        elif purpose != "MODEL_DEVELOPMENT" or context.purpose not in ("D_evo", "D_accept"):
+            raise BindingMismatch("RUN_RELEASE_PURPOSE_NOT_PERMITTED")
+        if any(r.packet_status not in {"DRAFT", "REVIEW_REQUIRED", "RELEASED"} for r in refs):
+            raise BindingMismatch("RUN_RELEASE_STATUS_NOT_PERMITTED")
+        releases_by_cp = {r.checkpoint_ref.artifact_id: object_ref(r).sha256 for r in refs}
+        if len(releases_by_cp) != len(refs):
+            raise BindingMismatch("AMBIGUOUS_RUN_CHECKPOINT_RELEASE")
+        if comparison_context is not None:
+            original = context.model_dump(exclude={"condition", "cache_namespace"})
+            if (comparison_context.model_dump(exclude={"condition", "cache_namespace"}) != original
+                    or comparison_context.condition not in {context.condition + "-DECISION-MEDIATED",
+                                                            context.condition + "-DECISION-AUGMENTED"}
+                    or purpose != "MODEL_DEVELOPMENT"):
+                raise BindingMismatch("INVALID_DECISION_COMPARISON_SCOPE")
+        scope = {"comparison": comparison_context.model_dump(mode="json") if comparison_context else None,
+                 "context": context.model_dump(mode="json"), "episode_id": episode_id, "model": model,
+                 "provider_profile": provider_profile, "purpose": purpose, "policy": QUALIFICATION_VERSION,
+                 "contracts": sorted(set(output_contracts)), "releases": releases_by_cp,
+                 "authorized_by": authorized_by, "config_hash": config_hash,
+                 "ledger": canonical_sha256(str(self.database.resolve()))}
+        with self._transaction():
+            self.authorize_model_invocation(context.run_id, context.patient_id, context.purpose)
+            if (self.connection.execute("SELECT 1 FROM model_invocations WHERE run_id=?", (context.run_id,)).fetchone()
+                    or self.connection.execute("SELECT 1 FROM stage_attempts WHERE run_id=?", (context.run_id,)).fetchone()):
+                raise BindingMismatch("CANNOT_AUTHORIZE_HISTORICAL_RUN")
+            if self.has_run_authorization(context.run_id):
+                raise BindingMismatch("RUN_AUTHORIZATION_ALREADY_ISSUED")
+            grant = secrets.token_hex(24)
+            self.connection.execute("INSERT INTO run_authorizations VALUES(?,?,?,?,0)",
+                                    (context.run_id, grant, _json(scope), expires_at))
+            self._audit_locked(context.run_id, "RUN_AUTHORIZED", {"grant": grant, "scope_sha256": canonical_sha256(scope),
+                                "expires_at": expires_at}, grant)
+        return grant
+
+    def has_run_authorization(self, run_id):
+        return self.connection.execute("SELECT 1 FROM run_authorizations WHERE run_id=?", (run_id,)).fetchone() is not None
+
+    def revoke_model_run(self, run_id, grant_id):
+        with self._transaction():
+            changed = self.connection.execute("UPDATE run_authorizations SET revoked=1 WHERE run_id=? AND grant_id=? AND revoked=0",
+                                              (run_id, grant_id)).rowcount
+            if changed != 1:
+                raise BindingMismatch("ACTIVE_RUN_AUTHORIZATION_NOT_FOUND")
+            self._audit_locked(run_id, "RUN_AUTHORIZATION_REVOKED", {"grant": grant_id}, grant_id + ":revoke")
+
+    def current_run_authorization(self, run_id):
+        row = self.connection.execute("SELECT * FROM run_authorizations WHERE run_id=?", (run_id,)).fetchone()
+        if row is None or row["revoked"] or row["expires_at"] <= time.time():
+            raise BindingMismatch("RUN_AUTHORIZATION_MISSING_EXPIRED_OR_REVOKED")
+        scope = json.loads(row["scope"])
+        if scope.get("ledger") != canonical_sha256(str(self.database.resolve())):
+            raise BindingMismatch("ORIGINAL_AUTHORIZATION_LEDGER_REQUIRED")
+        if scope["policy"] != QUALIFICATION_VERSION:
+            raise BindingMismatch("RUN_AUTHORIZATION_POLICY_CHANGED")
+        self.authorize_model_invocation(run_id, scope["context"]["patient_id"], scope["context"]["purpose"])
+        return row["grant_id"], scope
+
+    def check_result_use(self, run_id):
+        """Historical artifacts remain readable offline. Live use of model runs requires a grant."""
+        if self.has_run_authorization(run_id) or self.connection.execute(
+                "SELECT 1 FROM model_invocations WHERE run_id=? LIMIT 1", (run_id,)).fetchone():
+            self.current_run_authorization(run_id)
+
+    def verify_model_result(self, request, result, context):
+        grant, _ = self.current_run_authorization(context.run_id)
+        digest = canonical_sha256(request.model_dump(mode="json"))
+        namespace = context.cache_namespace + "-" + grant
+        self.validate_request_use(context.run_id, digest, namespace)
+        row = self.connection.execute(
+            "SELECT result_json FROM model_invocations WHERE run_id=? AND invocation_id=? AND request_sha256=? AND cache_namespace=?",
+            (context.run_id, result.invocation_id, digest, namespace)).fetchone()
+        if row is None or not row["result_json"]:
+            raise BindingMismatch("MODEL_RESULT_PROVENANCE_MISSING")
+        saved = json.loads(row["result_json"])
+        actual = result.model_dump(mode="json")
+        for flag in ("cache_hit", "provider_invocation_occurred"):
+            actual.pop(flag)
+            saved.pop(flag)
+        if actual != saved:
+            raise BindingMismatch("MODEL_RESULT_PROVENANCE_CHANGED")
+
+    def check_release_scope(self, context, episode_id, releases, model, provider_profile):
+        grant, scope = self.current_run_authorization(context.run_id)
+        if (context.model_dump(mode="json") not in (scope["context"], scope.get("comparison")) or scope["model"] != model
+                or scope["provider_profile"] != provider_profile or scope["episode_id"] != episode_id or not releases):
+            raise BindingMismatch("RUN_AUTHORIZATION_SCOPE_MISMATCH")
+        for release in releases:
+            if (release.patient_id != context.patient_id or release.purpose != scope["purpose"]
+                    or scope["releases"].get(release.checkpoint_ref.artifact_id) != object_ref(release).sha256):
+                raise BindingMismatch("RUN_AUTHORIZATION_RELEASE_CHANGED")
+        return grant, scope
+
+    def bind_model_request(self, request, context, episode_id, releases, provider_profile):
+        """Called only by trusted prompt builders after projection, including every repair/tool turn."""
+        with self._transaction():
+            grant, scope = self.check_release_scope(context, episode_id, releases, request.model, provider_profile)
+            if (request.output_contract not in scope["contracts"] or
+                    (context.model_dump(mode="json") == scope.get("comparison") and
+                     request.output_contract not in {"PDAC21_DECISION_CANDIDATE_V1", "PDAC21_DECISION_CANDIDATE_V2"})):
+                raise BindingMismatch("RUN_REQUEST_CONTRACT_OUTSIDE_SCOPE")
+            digest = canonical_sha256(request.model_dump(mode="json"))
+            namespace = context.cache_namespace + "-" + grant
+            members = _json(sorted(r.content_sha256 for r in releases))
+            self.connection.execute("INSERT OR IGNORE INTO authorized_requests VALUES(?,?,?,?)",
+                                    (context.run_id, digest, namespace, members))
+            stored = self.connection.execute("SELECT releases FROM authorized_requests WHERE run_id=? AND request_sha256=? AND namespace=?",
+                                             (context.run_id, digest, namespace)).fetchone()
+            if stored["releases"] != members:
+                raise BindingMismatch("REQUEST_RELEASE_BINDING_CHANGED")
+
+    def validate_request_use(self, run_id, digest, namespace):
+        grant, scope = self.current_run_authorization(run_id)
+        namespaces = {ctx["cache_namespace"] + "-" + grant for ctx in (scope["context"], scope.get("comparison")) if ctx}
+        if namespace not in namespaces or not self.connection.execute(
+                "SELECT 1 FROM authorized_requests WHERE run_id=? AND request_sha256=? AND namespace=?",
+                (run_id, digest, namespace)).fetchone():
+            raise BindingMismatch("FINAL_REQUEST_NOT_BOUND_TO_RUN")
+
     def begin_model_invocation(self, run_id: str, invocation_id: str, request_sha256: str, cache_namespace: str) -> str:
         with self._transaction():
-            self._run_locked(run_id)
+            self.validate_request_use(run_id, request_sha256, cache_namespace)
             existing = self.connection.execute(
                 "SELECT status FROM model_invocations WHERE run_id=? AND request_sha256=? AND cache_namespace=?",
                 (run_id, request_sha256, cache_namespace)).fetchall()
@@ -450,6 +637,7 @@ class RunRepository:
             return "STARTED"
 
     def successful_model_result(self, run_id: str, request_sha256: str, cache_namespace: str) -> dict[str, Any] | None:
+        self.validate_request_use(run_id, request_sha256, cache_namespace)
         row = self.connection.execute("SELECT result_json FROM model_invocations WHERE run_id=? AND request_sha256=? AND cache_namespace=? AND status='SUCCESS' ORDER BY created_at LIMIT 1",
                                       (run_id, request_sha256, cache_namespace)).fetchone()
         return json.loads(row["result_json"]) if row is not None else None
@@ -460,15 +648,25 @@ class RunRepository:
             if invocation is None or invocation["status"] != "IN_FLIGHT":
                 raise BindingMismatch("MODEL_INVOCATION_NOT_ACTIVE")
             run = self._run_locked(invocation["run_id"])
+            try:
+                self.validate_request_use(invocation["run_id"], invocation["request_sha256"], invocation["cache_namespace"])
+            except BindingMismatch as exc:
+                refusal = exc
+            else:
+                refusal = None
             used = self.connection.execute("SELECT COALESCE(SUM(http_attempt_count),0) AS used FROM model_invocations WHERE run_id=?",
                                            (invocation["run_id"],)).fetchone()["used"]
-            if used >= run["max_model_requests"]:
-                self.connection.execute("UPDATE model_invocations SET status='BUDGET_EXHAUSTED',updated_at=? WHERE invocation_id=?", (utc_now(), invocation_id))
-                raise PersistenceError("MODEL_BUDGET_EXHAUSTED")
-            number = invocation["http_attempt_count"] + 1
-            self.connection.execute("UPDATE model_invocations SET http_attempt_count=?,updated_at=? WHERE invocation_id=?",
-                                    (number, utc_now(), invocation_id))
-            return number
+            if refusal is None and used < run["max_model_requests"]:
+                number = invocation["http_attempt_count"] + 1
+                self.connection.execute("UPDATE model_invocations SET http_attempt_count=?,updated_at=? WHERE invocation_id=?",
+                                        (number, utc_now(), invocation_id))
+                return number
+            status = "AUTHORIZATION_REFUSED" if refusal else "BUDGET_EXHAUSTED"
+            self.connection.execute("UPDATE model_invocations SET status=?,updated_at=? WHERE invocation_id=?",
+                                    (status, utc_now(), invocation_id))
+        if refusal:
+            raise refusal
+        raise PersistenceError("MODEL_BUDGET_EXHAUSTED")
 
     def finish_model_invocation(self, invocation_id: str, status: str, result: dict[str, Any], usage: dict[str, Any]) -> None:
         if status == "EXTERNAL_OUTCOME_UNKNOWN" and usage.get("status") != "UNKNOWN":

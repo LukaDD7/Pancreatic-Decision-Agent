@@ -98,7 +98,7 @@ def execute(args):
             or any(claim.patient_id != source_id for claim, _, _ in signals)):
         raise ValueError('EVOLUTION_SOURCE_AND_HELDOUT_PATIENT_SCOPE_MISMATCH')
     heldout, episode_id = load_case(args.migration, args.heldout_case)
-    schedule = episode_schedule(heldout, args.heldout_case, episode_id)
+    schedule = episode_schedule(heldout, args.heldout_case, episode_id).require_complete()
     if not 2 <= args.heldout_checkpoints <= len(schedule) or heldout.evidence_ledger(args.heldout_case).patient_id == source_id:
         raise ValueError('HELDOUT_SCHEDULE_MUST_BE_DISJOINT_AND_LONGITUDINAL')
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)

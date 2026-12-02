@@ -16,6 +16,8 @@ from .cognitive_operations import (
     ambiguous_quote_choices,
     apply_operations,
     bind_quote_occurrences,
+    bind_operation_repair,
+    operation_repair_scope,
     prior_memory_body,
     read_revisions,
     source_handle,
@@ -105,6 +107,9 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
                  'time_boundary_status', 'time_boundary_precision', 'task_scope', 'task_next_key_step'}
     task = {key: packet['task'][key] for key in task_keys}
     memory_requests, decision_requests, locator_calls = [], [], {}
+    field_calls = {}
+    tentative = None
+    permitted_context = None
     history_call_count = skill_call_count = 0
     _require(len(after.calls) == len(after.requests), 'AUDIT_PROVIDER_REQUEST_RECEIPTS_MISSING')
     for request, call in zip(after.requests, after.calls, strict=True):
@@ -127,6 +132,31 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
             choices = ambiguous_quote_choices(legacy_proposal(memory_requests[-1].parsed_json), locator_aliases(), typed=typed)
             _require(choices and visible == {'ambiguous_quotes': choices}, 'AUDIT_LOCATOR_SCOPE_CHANGED')
             locator_calls[request.request_id] = call
+            try:
+                tentative = bind_quote_occurrences(tentative, call.parsed_json, choices)
+            except OperationError:
+                pass  # Rejected responses are checked against their own immutable receipt below.
+            continue
+        if request.output_contract == 'PDAC21_OPERATION_FIELD_REPAIR_V1':
+            try:
+                apply_operations(previous, old_revisions, legacy_proposal(tentative), scope=scope, aliases=aliases,
+                                 historical_aliases=history.citations if history else None, run_id=after.memory.run_id, policy=policy)
+            except OperationError as error:
+                repair_scope = operation_repair_scope(tentative, error, old_revisions)
+                _require(repair_scope is not None, 'AUDIT_NONLOCAL_REPAIR')
+                ops = tentative['operations']
+                expected = {'operation': ops[repair_scope['operation_index']], 'reason': error.code, **repair_scope,
+                            'dependents': [ops[i] for i in repair_scope['dependent_indices']],
+                            'evidence_proposals': [op for op in ops if op['component'] == 'E'],
+                            'permitted_context': permitted_context}
+                _require(visible == expected, 'AUDIT_FIELD_REPAIR_INPUT_CHANGED')
+            else:
+                raise CognitiveAuditError('AUDIT_UNNECESSARY_FIELD_REPAIR')
+            field_calls[request.request_id] = call, repair_scope
+            try:
+                tentative = bind_operation_repair(tentative, call.parsed_json, repair_scope)
+            except OperationError:
+                pass
             continue
         _require(visible.get('task') == task, 'AUDIT_UNEXPECTED_TASK_INPUT')
         if request.output_contract == memory_contract:
@@ -136,6 +166,8 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
             _require(visible == expected, 'AUDIT_MEMORY_REQUEST_HAS_UNAUTHORIZED_CONTENT')
             _require(not decision_requests, 'AUDIT_MEMORY_REQUEST_AFTER_DECISION')
             memory_requests.append(call)
+            tentative = call.parsed_json
+            permitted_context = visible
             if history and call.status == 'TOOL_CALLS':
                 try:
                     results = history.receive(request, call)
@@ -176,8 +208,17 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
              and memory_requests[-1].raw_content_sha256 == proposal_ref.sha256
              and decision_requests[-1].raw_content_sha256 == after.plan.raw_output_ref.sha256,
              'AUDIT_LOCKED_OUTPUT_DOES_NOT_MATCH_PROVIDER_RESPONSE')
-    locator = execution.get('locator_repair')
+    field_repair = execution.get('field_repair', {})
+    locator = execution.get('locator_repair') or field_repair.get('preceding_locator')
     effective = locator['effective_proposal'] if locator else execution['proposal']
+    for patch in field_repair.get('patches', ()):
+        call, authorized = field_calls[patch['request_id']]
+        ref = ArtifactRef.model_validate(patch['response_ref'])
+        _require(patch['scope'] == authorized and ref.sha256 == call.raw_content_sha256
+                 and json.loads(artifacts.read(ref)) == call.parsed_json, 'AUDIT_FIELD_REPAIR_BINDING_CHANGED')
+        effective = bind_operation_repair(effective, call.parsed_json, authorized)
+    _require(effective == tentative and effective == field_repair.get('effective_proposal', effective),
+             'AUDIT_REPAIR_CHAIN_MISMATCH')
     core, assessments, application = separate_assessments(effective) if skills is not None else (effective, {}, None)
     rebuild = apply_operations(previous, old_revisions, core, scope=scope, aliases=aliases,
                                historical_aliases=history.citations if history else None, run_id=after.memory.run_id, policy=policy)
@@ -208,12 +249,12 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
         _require(locator_call.raw_content_sha256 == locator_ref.sha256
                  and json.loads(artifacts.read(locator_ref)) == locator_call.parsed_json
                  and bind_quote_occurrences(execution['proposal'], locator_call.parsed_json,
-                     ambiguous_quote_choices(legacy_proposal(execution['proposal']), locator_aliases(), typed=typed)) == effective,
+                     ambiguous_quote_choices(legacy_proposal(execution['proposal']), locator_aliases(), typed=typed)) == locator['effective_proposal'],
                  'AUDIT_LOCATOR_CHANGED_CLINICAL_OPERATION')
     for failure in execution['operation_attempts']:
         ref = ArtifactRef.model_validate(failure['ref'])
         _require(json.loads(artifacts.read(ref)) == {key: val for key, val in failure.items() if key != 'ref'}
-                 and any(call.request_id == failure['request_id'] for call in (*memory_requests, *locator_calls.values())),
+                 and any(call.request_id == failure['request_id'] for call in (*memory_requests, *locator_calls.values(), *(pair[0] for pair in field_calls.values()))),
                  'AUDIT_OPERATION_REJECTION_MISSING')
     _require(len(after.condition_assessments) == len(after.commitments), 'AUDIT_COMMITMENT_ASSESSMENT_INCOMPLETE')
     commitments = {object_ref(item).sha256: item for item in after.commitments}

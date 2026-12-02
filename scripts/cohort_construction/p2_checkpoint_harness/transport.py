@@ -69,6 +69,10 @@ class Transport:
 
     # -- public --------------------------------------------------------
     def complete(self, messages, *, tools=None, task="agent_step", purpose=None):
+        if (task not in {"agent_step", "compaction_summary"}
+                or (task == "agent_step" and purpose is not None)
+                or purpose in {"MODEL_FORMAL", "MODEL_DEVELOPMENT", "DOCTOR_REVIEW", "PDAC_V21"}):
+            raise PermissionError("LEGACY_TRANSPORT_FOR_SOURCE_CONSTRUCTION_ONLY")
         body = dict(model=self.settings.model, temperature=self.temperature,
                     max_tokens=self.max_output_tokens,
                     response_format={"type": "json_object"},

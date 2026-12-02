@@ -9,12 +9,14 @@ from pancreatic_agent.contracts.pdac_v21.environment import (
     SnapshotDisposition,
 )
 from pancreatic_agent.sequential.contracts import canonical_sha256, seal
+from pancreatic_agent.sequential.replay import object_ref
 from scripts.cohort_construction.p2_checkpoint_fhir import (
     packet_from_doctor_bundle,
 )
 from scripts.cohort_construction.p2_checkpoint_harness.release_adapter import (
     ReleaseAdapterError,
     compile_release,
+    review_context_sha256,
     doctor_bundle,
     reviewer_html,
 )
@@ -23,7 +25,8 @@ from scripts.cohort_construction.p2_checkpoint_packet import (
     compile_partition,
 )
 from scripts.cohort_construction.p2_checkpoint_packet.compiler import PLACEHOLDER
-from tests.sequential.helpers import artifact, producer
+from scripts.cohort_construction.p2_checkpoint_harness.stages.evidence_ledger import snapshot_members_sha256
+from tests.sequential.helpers import artifact, producer, reseal
 from tests.sequential.synthetic import checkpoint, evidence, snapshot, task
 
 HIDDEN = "SYNTHETIC_FUTURE_CONTENT_9f42"
@@ -161,7 +164,8 @@ def inputs():
             citation.model_dump(mode="json"),
         ),
     })
-    snap = seal(snap.model_copy(update={"entries": (entry,), "content_sha256": None}))
+    members = snapshot_members_sha256(cp.checkpoint_id, cp.checkpoint_revision, snap.visibility_policy_version, (entry,))
+    snap = seal(snap.model_copy(update={"entries": (entry,), "snapshot_sha256": members, "content_sha256": None}))
     return cp, task_obj, snap, citation
 
 
@@ -184,7 +188,35 @@ def compile_it(**overrides):
     compiled = compile_partition(build_source_manifest(plan["manifest_id"], values["exact_sources"]), plan)
     values["semantic_audit"] = semantic_audit(compiled)
     values.update(overrides)
+    values.setdefault("evidence_versions", [evidence(text=RAW)])
+    if "semantic_audit" not in overrides:
+        values["semantic_audit"]["release_context_sha256"] = review_context_sha256(
+            values["checkpoint"], values["task"], values["snapshot"], values["questionnaire"],
+            values.get("purpose", "DOCTOR_REVIEW"))
     return compile_release(**values)
+
+
+def bound_cp(task, cp, snap):
+    cp = reseal(cp, task_ref=object_ref(task))
+    cp_ref = object_ref(cp).model_copy(update={"revision_id": cp.checkpoint_revision})
+    members = snapshot_members_sha256(cp.checkpoint_id, cp.checkpoint_revision, task.visibility_policy_version, snap.entries)
+    return cp, reseal(snap, checkpoint_ref=cp_ref, task_ref=object_ref(task), snapshot_sha256=members)
+
+
+def formal_endpoint(index, boundary):
+    task_obj = task(f"TASK-{index}", boundary=boundary)
+    cp = checkpoint(f"CP-{index}", task_obj=task_obj)
+    cp, snap = bound_cp(task_obj, reseal(cp, revision_id=cp.checkpoint_revision),
+                         reseal(inputs()[2], object_id=f"SNAP-{index}"))
+    split = proposal()
+    split["target"].update(checkpoint_id=cp.checkpoint_id, decision_task_id=task_obj.task_id)
+    manifest = build_source_manifest(split["manifest_id"], [{"source_id": "S-1", "source_version": "1", "text": RAW}])
+    audit = semantic_audit(compile_partition(manifest, split))
+    audit["target"] = split["target"]
+    audit["release_context_sha256"] = review_context_sha256(cp, task_obj, snap, questionnaire(), "MODEL_FORMAL")
+    result = compile_it(checkpoint=cp, task=task_obj, snapshot=snap, split_proposal=split, semantic_audit=audit,
+                        purpose="MODEL_FORMAL")
+    return cp, task_obj, snap, result
 
 
 def test_release_binds_visible_coordinates_and_roundtrips_doctor_fhir_and_html():

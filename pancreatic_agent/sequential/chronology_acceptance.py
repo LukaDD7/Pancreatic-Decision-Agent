@@ -56,7 +56,7 @@ def checkpoint_observation(harness, before, after, artifacts, transition):
     matched_handles = {item['citation_id'] for tool in tool_events
                        if tool['tool_call']['function']['name'] == HISTORY_TOOL_NAME
                        for item in tool['response']['matches']}
-    proposal = execution.get('locator_repair', {}).get('effective_proposal', execution['proposal'])
+    proposal = (execution.get('field_repair') or execution.get('locator_repair') or {}).get('effective_proposal', execution['proposal'])
     used_tool_anchors = [row['index'] for row in changes.values() if row['component'] == 'E'
                         and row['status'] in {'APPLIED', 'EXACT_EXISTING_REFERENCE'}
                         and proposal['operations'][row['index']]['changes'].get('citation_id') in matched_handles]

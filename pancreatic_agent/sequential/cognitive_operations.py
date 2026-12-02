@@ -521,14 +521,14 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
     exact_references: dict[str, str] = {}
     logs, rows = {}, {}
 
-    def evidence_ids(ids):
+    def evidence_ids(ids, field):
         if not isinstance(ids, (tuple, list)) or any(not isinstance(item, str) for item in ids):
             raise OperationError('INVALID_OPERATION_EVIDENCE_REFERENCE')
         resolved = tuple(created.get(item, exact_references.get(item, item)) for item in ids)
         if any((identity not in view.ids and identity not in created.values())
                or identity not in revisions or revisions[identity].component != 'E'
                or not all(scope.permits(span) for span in revisions[identity].basis) for identity in resolved):
-            raise OperationError('UNKNOWN_OR_WITHHELD_EVIDENCE_REFERENCE', detail='Use a visible E or an applied E ADD.')
+            raise OperationError('UNKNOWN_OR_WITHHELD_EVIDENCE_REFERENCE', detail=field)
         return tuple(dict.fromkeys(resolved))
 
     def belief_refs(ids):
@@ -598,7 +598,9 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                 before = previous_revisions.get(target)
                 if not before or before.component != component:
                     raise OperationError('OPERATION_TARGET_UNKNOWN')
-                if before.revision_id != op.expected_revision:
+                # The request pins the visible working snapshot and its revisions.
+                # An explicitly supplied revision, or a withheld refresh, still needs an exact match.
+                if (op.expected_revision is not None or target not in view.ids) and before.revision_id != op.expected_revision:
                     raise OperationError('STALE_OBJECT_REVISION')
                 identity, previous_value = target, old[target][1]
                 if target not in view.ids:
@@ -613,10 +615,10 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
             payload[id_field] = identity
             if component == 'B':
                 payload['dictionary_version'] = BELIEF_STATE_DICTIONARY if typed else BELIEF_DICTIONARY
-            basis_ids = evidence_ids(op.basis_evidence_ids)
+            basis_ids = evidence_ids(op.basis_evidence_ids, "basis_evidence_ids")
             for field in ('support_evidence_ids', 'conflict_evidence_ids'):
                 if field in payload and (add or field in op.changes or operation not in {'RETAIN', 'REASSESS'}):
-                    payload[field] = evidence_ids(payload[field])
+                    payload[field] = evidence_ids(payload[field], "changes." + field)
             value = _parse(model, payload, 'INVALID_' + component + '_CHANGES')
             if typed and component == 'B' and value.belief_type not in BELIEF_TYPES[value.dimension.value]:
                 raise OperationError('BELIEF_TYPE_OUTSIDE_S0_DOMAIN')
@@ -740,6 +742,96 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
 def _basis(revisions, refs, source):
     return tuple(dict.fromkeys((*(span for key in refs for span in revisions[key].basis),
                                 *((source,) if source else ()))))
+
+
+def operation_repair_scope(proposal, error, previous_revisions=None):
+    """Follow the affected premises in this proposal, including carried provenance."""
+    if error.index is None:
+        return None
+    fields = {
+        'UNKNOWN_OR_WITHHELD_EVIDENCE_REFERENCE': (error.detail,),
+        'UNKNOWN_OR_WITHHELD_BELIEF_REFERENCE': ('depends_on_belief_ids',),
+        'QUOTE_NOT_VERBATIM': ('changes.exact_quote',),
+        'QUOTE_OCCURRENCE_OUT_OF_RANGE': ('changes.occurrence',),
+    }.get(error.code)
+    if not fields or not all(fields):
+        return None
+    operations = proposal['operations']
+    affected = {error.index}
+    while True:
+        targets = {operations[i]['target'] for i in affected}
+        previous = len(affected)
+        for i, op in enumerate(operations):
+            changes = op.get('changes', {})
+            refs = {op.get('possible_same_as'), op.get('refines')}
+            for values in (op.get('basis_evidence_ids'), op.get('depends_on_belief_ids'),
+                           changes.get('support_evidence_ids'), changes.get('conflict_evidence_ids')):
+                if values is None:
+                    continue
+                if not isinstance(values, (list, tuple)) or not all(isinstance(v, str) for v in values):
+                    return None  # Malformed dependencies cannot safely delimit a patch.
+                refs.update(values)
+            old = (previous_revisions or {}).get(op['target'])
+            if old is not None:
+                if op.get('depends_on_belief_ids') is None:
+                    refs.update(ref.artifact_id for ref in old.belief_dependency_refs)
+                if not {'support_evidence_ids', 'conflict_evidence_ids'} <= changes.keys():
+                    refs.update(ref.artifact_id for ref in old.evidence_revision_refs)
+            if targets.intersection(refs):
+                affected.add(i)
+        if len(affected) == previous:
+            break
+    dependents = sorted(affected - {error.index})
+    editable = {}
+    for index in dependents:
+        op = operations[index]
+        names = {'reason', 'basis_evidence_ids'}
+        if op['operation'] != 'RETAIN':
+            if op['component'] == 'B':
+                names.update(('changes.state_value', 'changes.status', 'changes.reason',
+                              'changes.support_evidence_ids', 'changes.conflict_evidence_ids'))
+            elif op['component'] == 'U':
+                names.update(('changes.blocking', 'changes.status', 'changes.support_evidence_ids',
+                              'changes.potentially_decisive_evidence', 'changes.next_key_step'))
+        editable[str(index)] = sorted(names)
+    return {'operation_index': error.index, 'fields': list(fields),
+            'dependent_indices': dependents, 'dependent_editable_fields': editable}
+
+
+def bind_operation_repair(proposal, response, scope):
+    """Apply bounded changes to a private copy. The executor must validate the whole batch."""
+    from copy import deepcopy
+    index = scope['operation_index']
+    if (not isinstance(response, dict) or not {'set', 'reconfirmed'} <= response.keys()
+            or response.keys() - {'operation_index', 'set', 'reconfirmed', 'dependent_edits'}
+            or type(response.get('operation_index', index)) is not int or response.get('operation_index', index) != index
+            or not isinstance(response['set'], dict) or set(response['set']) != set(scope['fields'])
+            or not isinstance(response['reconfirmed'], list)
+            or any(type(i) is not int for i in response['reconfirmed'])
+            or not isinstance(response.get('dependent_edits', []), list)):
+        raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
+    accounted = list(response['reconfirmed'])
+    edits = [(index, response['set'])]
+    for change in response.get('dependent_edits', ()):
+        if not isinstance(change, dict) or set(change) != {'operation_index', 'set'}:
+            raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
+        position, patch = change['operation_index'], change['set']
+        allowed = scope['dependent_editable_fields'].get(str(position), ())
+        if type(position) is not int or not isinstance(patch, dict) or not patch or not set(patch) <= set(allowed):
+            raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
+        accounted.append(position)
+        edits.append((position, patch))
+    if sorted(accounted) != scope['dependent_indices']:
+        raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
+    corrected = deepcopy(proposal)
+    for position, patch in edits:
+        operation = corrected['operations'][position]
+        for field, value in patch.items():
+            if field.startswith('changes.'):
+                operation.setdefault('changes', {})[field.split('.', 1)[1]] = value
+            else:
+                operation[field] = value
+    return corrected
 
 
 def ambiguous_quote_choices(candidate, aliases, *, typed=False):

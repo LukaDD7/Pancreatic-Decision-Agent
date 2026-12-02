@@ -5,13 +5,15 @@ from collections import Counter
 from copy import deepcopy
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from .materials import digest
 from .privacy import deidentify_value
 
 
-FORMAT = "p2-candidate-checkpoint-material-0.6.1"
+PROJECTION_FORMAT_V2 = "p2-candidate-checkpoint-material-0.6.2"
+FORMAT = "p2-candidate-checkpoint-material-0.6.3"
 BEFORE_KINDS = {"pre_exam_evaluation", "BEFORE_ACQUISITION"}
 ARRIVAL_KINDS = {"evidence_arrival_reassessment", "AFTER_EVIDENCE_ARRIVAL"}
 MANAGEMENT_KINDS = {"management_decision", "MANAGEMENT_REASSESSMENT"}
@@ -65,6 +67,8 @@ def _source_card(source, visibility_clock):
 def _apply_spans(text, spans):
     pieces, cursor = [], 0
     for span in sorted(spans, key=lambda item: (item["start"], item["end"])):
+        if not 0 <= span["start"] < span["end"] <= len(text):
+            raise ValueError("MASK_INTERVAL_OUTSIDE_SOURCE")
         if span["start"] < cursor:
             raise ValueError("OVERLAPPING_MASK_SPANS_REQUIRE_MERGE")
         replacement = ("[晚于评价时点的时间已遮蔽]"
@@ -74,6 +78,58 @@ def _apply_spans(text, spans):
         cursor = span["end"]
     pieces.append(text[cursor:])
     return "".join(pieces)
+
+
+def verify_candidate_projection(packet, source_by_id):
+    """Rebuild visible source cards. Record surviving literal matches for CP-specific review."""
+    by_source = {}
+    for span in packet["masked_projection"]["masked_spans"]:
+        original = source_by_id.get(span["source_id"])
+        if original is None or not 0 <= span["start"] < span["end"] <= len(original["text"]):
+            raise ValueError("MASK_INTERVAL_OUTSIDE_SOURCE")
+        if packet["format"] == FORMAT and not (
+            span.get("source_sha256") == original["source_sha256"] == original["deidentified_text_sha256"]
+        ):
+            raise ValueError("MASK_COORDINATE_SOURCE_VERSION_MISMATCH")
+        by_source.setdefault(span["source_id"], []).append(span)
+    whole = set(packet["masked_projection"]["whole_source_ids"])
+    targets = set(packet["target"]["source_ids"])
+    card_ids = [card["source_id"] for card in packet["included_sources"]]
+    if len(set(card_ids)) != len(card_ids) or not (targets | whole | set(card_ids)) <= source_by_id.keys():
+        raise ValueError("CANDIDATE_PROJECTION_SOURCE_SET_MISMATCH")
+    origins = {}
+    for sid in sorted(targets.intersection(by_source)):
+        original = source_by_id[sid]["text"]
+        for span in by_source[sid]:
+            quote = original[span["start"]:span["end"]]
+            if len(quote.strip()) >= 12 and any(character.isalpha() for character in quote):
+                origins.setdefault(quote, []).append((sid, span["start"], span["end"]))
+    candidates = []
+    for card in packet["included_sources"]:
+        sid = card["source_id"]
+        source = source_by_id[sid]
+        original = source["text"]
+        spans = by_source.get(sid, ())
+        expected = "[目标检查组全部内容已遮蔽]" if sid in whole else _apply_spans(original, spans)
+        if (not (card["source_sha256"] == source["source_sha256"] == source["deidentified_text_sha256"])
+                or card["text"] != deidentify_value(expected)
+                or card.get("projection_sha256") != hashlib.sha256(card["text"].encode("utf-8")).hexdigest()):
+            raise ValueError("CANDIDATE_PERMITTED_PROJECTION_MISMATCH")
+        if sid in whole:
+            continue
+        for quote, anchors in origins.items():
+            if quote not in card["text"]:
+                continue
+            start = original.find(quote)
+            while start >= 0:
+                end = start + len(quote)
+                if all(end <= span["start"] or span["end"] <= start for span in spans):
+                    candidates.append(dict(origins=[dict(source_id=key, source_sha256=source_by_id[key]["source_sha256"],
+                                                          start=l, end=r) for key, l, r in sorted(anchors)],
+                        source_id=sid, source_sha256=card["source_sha256"], start=start, end=end,
+                        text_sha256=hashlib.sha256(quote.encode()).hexdigest(), status="REVIEW_REQUIRED"))
+                start = original.find(quote, start + 1)
+    return candidates
 
 
 def _merge_spans(spans):
@@ -276,6 +332,21 @@ def _task_header(checkpoint, cycle, included_sources):
         knowledge_version=upstream.get("knowledge_version"),
         included_source_ids=[source["source_id"] for source in included_sources],
     )
+
+
+def _redact_material(value, source_by_id, generated_ids, field=""):
+    """Only generator-bound references and verified digests use the identity domain."""
+    if isinstance(value, dict):
+        return {key: _redact_material(item, source_by_id, generated_ids, key)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_material(item, source_by_id, generated_ids, field) for item in value]
+    if isinstance(value, str) and field.endswith(("_id", "_ids")):
+        if value in source_by_id and re.fullmatch(r"[a-f0-9]{24}", value):
+            return value
+        if value in generated_ids and re.fullmatch(r"[A-Z][A-Z0-9-]*-[0-9a-f]{16,24}", value):
+            return value
+    return deidentify_value(value)
 
 
 def project_candidate_materials(*, case_id, sources, candidates, projection,
@@ -643,8 +714,6 @@ def project_candidate_materials(*, case_id, sources, candidates, projection,
                 if item.get("to_checkpoint_id") == checkpoint["checkpoint_id"]],
             clinical_reference_created=False, doctor_answer_prefilled=False,
             not_doctor_release=True)
-        packet = deidentify_value(packet)
-        packet["content_sha256"] = digest(packet)
         packets.append(packet)
     no_context_ids = {
         packet["checkpoint_id"] for packet in packets
@@ -741,8 +810,6 @@ def project_candidate_materials(*, case_id, sources, candidates, projection,
                     + (" action cycle 发生变化。" if other.get("action_cycle_id")
                        != packet.get("action_cycle_id") else " 属于同一 action cycle 的时间投影。")),
                 evidence_use_claimed=False))
-        packet["content_sha256"] = digest({key: value for key, value in packet.items()
-                                          if key != "content_sha256"})
     material = dict(format=FORMAT + "-set", case_id=case_id,
                     packets=packets, migrations=material_migrations,
                     support_records=material_support_records,
@@ -759,7 +826,29 @@ def project_candidate_materials(*, case_id, sources, candidates, projection,
                         temporal_masking_is_separate=True,
                         hipaa_safe_harbor_claimed=False),
                     note="候选CP私有研究预览；已做保守直接标识符去标识化，保留精确日期；研究原文和未来节点均嵌入HTML，不能作为医生盲评包。")
-    return deidentify_value(material)
+    # Redact clinical/free-form values once, before sealing the final navigable
+    # representation. Source card hashes bind the validated ingress bytes, even
+    # when a permitted projection contains only part of those bytes.
+    generated_ids = {row[key] for rows, key in (
+        (packets, "checkpoint_id"), (material_episodes, "episode_id"),
+        (material_cycles, "action_cycle_id"), (material_states, "evidence_state_id"),
+        (material_migrations, "migration_id"), (material_support_records, "support_id"),
+        (material_diagnostic_events, "event_id"), (candidates, "event_id"))
+        for row in rows if row.get(key)}
+    material = _redact_material(material, source_by_id, generated_ids)
+    for packet in material["packets"]:
+        for card in (*packet["included_sources"], *packet["researcher_target_originals"]):
+            source = source_by_id.get(card["source_id"])
+            if source is None:
+                raise ValueError("SOURCE_ID_CHANGED_DURING_DEIDENTIFICATION")
+            card["source_sha256"] = source["deidentified_text_sha256"]
+        for card in packet["included_sources"]:
+            card["projection_sha256"] = hashlib.sha256(card["text"].encode("utf-8")).hexdigest()
+        for span in packet["masked_projection"]["masked_spans"]:
+            span["source_sha256"] = source_by_id[span["source_id"]]["deidentified_text_sha256"]
+        packet["masked_projection"]["repeated_span_candidates"] = verify_candidate_projection(packet, source_by_id)
+        packet["content_sha256"] = digest(packet)
+    return material
 
 
 def candidate_material_manifest(material):

@@ -77,6 +77,10 @@ class AblationTransitionRunner(DevelopmentTransitionRunner):
             'decision_rules': DECISION_RULES, 'definition': definition.model_dump(mode='json'),
         })
 
+    def _model_contracts(self):
+        return super()._model_contracts() | {'PDAC21_Z_DECISION_WITH_SOURCE_BINDINGS_V1',
+                                            'PDAC21_DECISION_COMMITMENT_BINDING_REPAIR_V1'}
+
     def _call(self, request):
         event = {'condition': self.settings.condition, 'run_id': self.settings.run_id,
                  'request_id': request.request_id, 'output_contract': request.output_contract}

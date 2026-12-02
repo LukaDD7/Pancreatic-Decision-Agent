@@ -5,7 +5,6 @@ from pydantic import ValidationError
 
 from pancreatic_agent.contracts.pdac_v21.common import ActorType
 from pancreatic_agent.contracts.pdac_v21.environment import ReplayInput
-from pancreatic_agent.contracts.pdac_v21.memory_decision import DecisionMode
 from pancreatic_agent.contracts.pdac_v21.review import (
     AnswerStatus,
     AnswerValue,
@@ -23,11 +22,13 @@ from pancreatic_agent.sequential.decision import (
 from pancreatic_agent.sequential.memory import MemoryUpdateError, update_memory
 from pancreatic_agent.sequential.replay import (
     ReplayPermissionError,
+    episode_membership_binding,
     exact_replay_input_hash,
     object_ref,
     prepare_replay,
 )
 from pancreatic_agent.sequential.transitions import (
+    TransitionDerivationError,
     derive_decision_transition,
     derive_model_transition,
     evaluate_decision_update,
@@ -43,11 +44,13 @@ def release_at(cp=None):
     result = compile_it()
     release = result.release.model_copy(update={"purpose": "MODEL_DEVELOPMENT"})
     if cp is not None:
-        release = release.model_copy(update={"checkpoint_ref": object_ref(cp)})
+        release = release.model_copy(update={"patient_id": cp.patient_id, "checkpoint_ref": object_ref(cp),
+            "input_bindings": (episode_membership_binding(cp.patient_id, cp.episode_id, object_ref(cp)),)})
     return seal(release.model_copy(update={"content_sha256": None})), result.packet
 
 
-def replay_at(release, packet, *, previous_memory=None, previous_plan=None, commitments=(), relation=None):
+def replay_at(release, packet, *, previous_memory=None, previous_plan=None, commitments=(), relation=None,
+              previous_release=None, transition_tasks=None):
     previous_memory_ref = object_ref(previous_memory) if previous_memory else None
     previous_plan_ref = object_ref(previous_plan) if previous_plan else None
     commitment_refs = tuple(object_ref(item) for item in commitments)
@@ -70,7 +73,7 @@ def replay_at(release, packet, *, previous_memory=None, previous_plan=None, comm
     return prepare_replay(
         replay, release, packet_sha256=packet["packet_sha256"],
         previous_memory=previous_memory, previous_decision=previous_plan,
-        commitments=commitments, transition=relation)
+        commitments=commitments, transition=relation, previous_release=previous_release, transition_tasks=transition_tasks)
 
 
 def memory_candidate(*, with_uncertainty=True):
@@ -239,8 +242,11 @@ def test_memory_decision_and_transitions_form_a_replayable_synthetic_chain():
     assert memory2.uncertainties[0].status == "UNRESOLVED"
     omitted = next(item for item in memory2.update_log if item.current_object_id == "U-1")
     assert omitted.update_type == "NOT_REASSESSED"
+    with pytest.raises(TransitionDerivationError, match="INDEPENDENT_REVIEW_REQUIRED"):
+        derive_model_transition(relation, memory1, memory2, producer=producer(), created_at="2026-11-29T01:00:00Z")
     cognitive = derive_model_transition(
-        relation, memory1, memory2, producer=producer(), created_at="2026-11-29T01:00:00Z")
+        relation, memory1, memory2, producer=producer(), created_at="2026-11-29T01:00:00Z",
+        require_independent_review=False)
     assert cognitive.perceived_evidence_changes == ()
     second_candidate = decision_candidate("ADVANCE")
     second_candidate["commitments"] = []
@@ -267,7 +273,7 @@ def test_development_replay_uses_candidate_transition_without_formal_eligibility
                        relation=relation)
     assert bundle.replay.previous_memory_ref == object_ref(memory1)
     formal = seal(release2.model_copy(update={"purpose": "MODEL_FORMAL", "content_sha256": None}))
-    with pytest.raises(ReplayPermissionError, match="TRANSITION_NOT_INDEPENDENTLY_ELIGIBLE"):
+    with pytest.raises(ReplayPermissionError, match="CURRENT_PURPOSE_BOUND_RELEASE_REVIEW_REQUIRED"):
         replay_at(formal, packet, previous_memory=memory1,
                   previous_plan=decision1.plan, commitments=decision1.commitments,
                   relation=relation)
@@ -380,28 +386,20 @@ def test_mode_completeness_is_separate_from_schema_and_action_cycles_fail():
                        producer=producer(ActorType.MODEL), created_at="2026-11-29T00:00:00Z")
 
 
-def test_reg016_decision_update_uses_previous_model_mode_and_two_independent_references():
+def test_unregistered_decision_transition_cannot_supply_research_metric():
     cp1, _, _, _, _, decision1 = initial_state()
     cp2 = checkpoint("CP-2", boundary="2026-01-03T00:00:00Z")
     relation = transition(snapshot(cp=cp1), snapshot(snapshot_id="SNAP-2", cp=cp2), cp1, cp2)
-    changed_plan = seal(decision1.plan.model_copy(update={"mode": DecisionMode.ADVANCE, "content_sha256": None}))
-    failed = derive_decision_transition(
+    descriptive = derive_decision_transition(
         object_ref(relation), decision1.plan, decision1.plan,
         rationale_change="虚构模型沿用旧Mode", producer=producer(),
-        created_at="2026-11-29T01:00:00Z")
-    succeeded = derive_decision_transition(
-        object_ref(relation), decision1.plan, changed_plan,
-        rationale_change="虚构模型进入新Mode", producer=producer(),
         created_at="2026-11-29T01:00:00Z")
     references = {
         "previous_reference_acceptable_modes": frozenset({"HOLD_FOR_EVIDENCE"}),
         "current_reference_acceptable_modes": frozenset({"ADVANCE"}),
     }
-    assert evaluate_decision_update(failed, **references) == "FAILURE"
-    assert evaluate_decision_update(succeeded, **references) == "SUCCESS"
-    assert evaluate_decision_update(
-        failed, previous_reference_acceptable_modes=frozenset({"ADVANCE"}),
-        current_reference_acceptable_modes=frozenset({"ADVANCE"})) == "NOT_APPLICABLE"
+    with pytest.raises(TransitionDerivationError, match="FORMAL_COMMITTED_RESULT_REQUIRED"):
+        evaluate_decision_update(descriptive, **references)
 
 
 def test_reg034_legacy_mode_and_old_single_action_shape_are_not_automatically_migrated():

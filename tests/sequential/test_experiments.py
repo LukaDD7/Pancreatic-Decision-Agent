@@ -48,7 +48,7 @@ def test_z0_z3_share_inputs_tools_budget_and_z0_measurement_stays_outside_decisi
     _, release, _, _, _, _ = initial_state()
     bundle = build_condition_decision_input(
         definitions[0], release, enabled_memory_refs=(), measurement_refs=(artifact("MEASUREMENT"),),
-        run_id="RUN-Z", repetition=0, z0_measurement_mode="ISOLATED_MEASUREMENT_STEP")
+        development_only=True, run_id="RUN-Z", repetition=0, z0_measurement_mode="ISOLATED_MEASUREMENT_STEP")
     assert bundle.isolated_measurement_output_sha256 is not None
     assert not hasattr(bundle.decision_input, "measurement_output_sha256")
     assert bundle.isolated_measurement_output_sha256 not in bundle.decision_input.__dict__.values()
@@ -56,13 +56,13 @@ def test_z0_z3_share_inputs_tools_budget_and_z0_measurement_stays_outside_decisi
     z3 = build_condition_decision_input(
         definitions[3], release,
         enabled_memory_refs=(("E", artifact("E")), ("B", artifact("B")), ("U", artifact("U"))),
-        measurement_refs=(), run_id="RUN-Z", repetition=0, z0_measurement_mode=None)
+        measurement_refs=(), development_only=True, run_id="RUN-Z", repetition=0, z0_measurement_mode=None)
     assert {name for name, _ in z3.decision_input.enabled_memory_refs} == {"E", "B", "U"}
     assert z3.decision_input.allowed_tool_names == bundle.decision_input.allowed_tool_names
     with pytest.raises(ExperimentConfigurationError, match="MEASUREMENT_MODE_NOT_FROZEN"):
         build_condition_decision_input(
             definitions[0], release, enabled_memory_refs=(), measurement_refs=(artifact("MEASUREMENT"),),
-            run_id="RUN-Z", repetition=0, z0_measurement_mode=None)
+            development_only=True, run_id="RUN-Z", repetition=0, z0_measurement_mode=None)
     wrong = definition("Z2", memory=("E",))
     with pytest.raises(ExperimentConfigurationError, match="ABLATION_MISMATCH"):
         validate_z_definitions((definitions[0], definitions[1], wrong, definitions[3]),

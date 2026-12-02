@@ -139,8 +139,8 @@ class ActionReviewAdjudicationTests(unittest.TestCase):
             spilled_registry.register(Tool(
                 name="read_spilled", description="分页读取溢出结果",
                 input_schema=dict(type="object"),
-                run=lambda path, start=0, end=None: read_spilled(
-                    path, start, end, allowed_root=directory)))
+                run=lambda handle, start=0, end=None: read_spilled(
+                    handle, start, end, allowed_root=directory)))
             result = spilled_registry.execute([dict(
                 id="read", name="read_source", arguments=dict(source_id="S-CT"))])[0]
             self.assertTrue(result.metadata["spilled"])
@@ -149,9 +149,9 @@ class ActionReviewAdjudicationTests(unittest.TestCase):
                     checkpoint_id="CP-CT", disposition="REMOVE_INDEPENDENT_CP",
                     rationale="头尾预览没有提供全文。")
             spill.max_inline_tokens = 100000
-            locator = result.metadata["locator"]
+            locator = result.metadata["handle"]
             read_result = spilled_registry.execute([dict(
-                id="spill", name="read_spilled", arguments=dict(path=locator))])[0]
+                id="spill", name="read_spilled", arguments=dict(handle=locator))])[0]
             self.assertFalse(read_result.is_error)
             item = store.review_action(
                 checkpoint_id="CP-CT", disposition="REMOVE_INDEPENDENT_CP",

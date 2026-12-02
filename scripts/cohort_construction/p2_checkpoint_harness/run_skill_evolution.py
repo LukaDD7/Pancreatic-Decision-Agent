@@ -244,7 +244,7 @@ def replay_acceptance_s0(root, saved, harness, schedule, patient, episode, polic
     receipt = _load(saved / 'episode_receipt.json')
     provider = receipt['model_config']
     stored = _load(saved / 'provider_accounting.json')['budget']
-    if (receipt['status'] != 'COMPLETED' or receipt['patient_id'] != patient or receipt['episode_id'] != episode
+    if (receipt['status'] not in {'COMPLETED', 'PARTIAL'} or not schedule or receipt['patient_id'] != patient or receipt['episode_id'] != episode
             or receipt['model'] != policy['model'] or provider['provider_thinking'] != policy['thinking']
             or provider['temperature'] != policy['temperature'] or provider['max_output_tokens'] != policy['max_output_tokens']
             or provider['fresh_client_per_request'] != policy['fresh_client_per_request']
@@ -334,7 +334,7 @@ def execute(args):
     heldout = {}
     for patient in args.accept_case:
         h, episode = load_case(args.migration, patient)
-        patient_schedule = episode_schedule(h, patient, episode)
+        patient_schedule = episode_schedule(h, patient, episode).require_complete()
         if args.checkpoints > len(patient_schedule):
             raise ValueError('D_ACCEPT_REQUIRES_FIXED_LONGITUDINAL_SCHEDULE')
         heldout[patient] = (h, episode, patient_schedule[:args.checkpoints])

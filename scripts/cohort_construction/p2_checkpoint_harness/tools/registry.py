@@ -18,7 +18,6 @@ would add a failure mode without removing work.
 from __future__ import annotations
 
 import json
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -164,16 +163,18 @@ class ToolRegistry:
             if tool.writes:
                 self._approve(tool, arguments, call_id)
             output = tool.run(**(arguments or {}))
-        except ToolError as exc:
-            result = ToolCallResult(call_id, name, str(exc), is_error=True)
-        except TypeError as exc:
-            result = ToolCallResult(call_id, name,
-                "TOOL_ARGUMENT_ERROR: %s. Schema: %s"
-                % (exc, json.dumps(tool.input_schema, ensure_ascii=False)), is_error=True)
-        except Exception as exc:  # noqa: BLE001 - surfaced to the model, not swallowed
-            result = ToolCallResult(call_id, name,
-                "TOOL_FAILED: %s: %s" % (type(exc).__name__, exc), is_error=True,
-                metadata=dict(traceback=traceback.format_exc(limit=3)))
+        except (ToolError, ValueError, TypeError, OSError) as exc:
+            if name == "read_spilled":
+                code = str(exc)
+                permitted = {"INVALID_RESULT_HANDLE", "RESULT_HANDLE_UNAVAILABLE", "RESULT_CONTENT_CHANGED", "INVALID_RESULT_RANGE"}
+                message = code if code in permitted else "INVALID_PAGE_REQUEST"
+            elif isinstance(exc, ToolError):
+                message = str(exc)
+            else:
+                message = "TOOL_ARGUMENT_ERROR: " + type(exc).__name__
+            result = ToolCallResult(call_id, name, message, is_error=True)
+        except Exception as exc:
+            result = ToolCallResult(call_id, name, "TOOL_FAILED: " + type(exc).__name__, is_error=True)
         else:
             result = output if isinstance(output, ToolCallResult) else \
                 ToolCallResult(call_id, name, _stringify(output))
@@ -181,9 +182,10 @@ class ToolRegistry:
             # A terminal tool ends the step's turn. The loop reads this flag
             # rather than guessing from the tool's name.
             result.metadata = dict(result.metadata or {}, terminal=True)
+        delivered = output if not result.is_error else None
         result = self._spill(result)
         for observer in self.result_observers:
-            observer(call, result)
+            observer(call, result, delivered)
         self._log(session, call, result, turn=turn, step=step)
         return result
 

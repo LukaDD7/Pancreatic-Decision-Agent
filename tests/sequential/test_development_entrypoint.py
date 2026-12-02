@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from pancreatic_agent.sequential.contracts import canonical_json, canonical_sha256
 from pancreatic_agent.sequential.model_gateway import ProviderObservation
 from scripts.cohort_construction.p2_checkpoint_harness import (
@@ -17,8 +19,9 @@ from tests.sequential.test_development import SyntheticTransitionProvider
 from tests.sequential.test_migration_export import POLICIES, two_checkpoint_case
 
 
-def cli_inputs(tmp_path, monkeypatch):
+def cli_inputs(tmp_path, monkeypatch, *, data_origin='SYNTHETIC'):
     run = two_checkpoint_case()
+    run['data_origin'] = data_origin
     run['code_commit'] = 'FROZEN-MIGRATION-CODE'
     exported = adapt_frozen_run(run, None, POLICIES)
     transition = exported.transitions[0]
@@ -44,6 +47,26 @@ def cli_inputs(tmp_path, monkeypatch):
         '--output-dir', str(tmp_path / 'replay'), '--inter-request-delay-seconds', '0',
     ]
     return args, provider, report
+
+
+@pytest.mark.parametrize('approval,expected', [
+    ([], 'EXPLICIT_RUN_AUTHORIZATION_REQUIRED'),
+    (['--authorization-ref', 'synthetic-coordinator', '--authorization-expires-at', '1'],
+     'INVALID_RUN_AUTHORIZATION'),
+    (['--authorization-ref', 'synthetic-coordinator', '--authorization-expires-at', '4102444800'], 'COMPLETED'),
+])
+def test_single_transition_cli_carries_run_scope(tmp_path, monkeypatch, approval, expected):
+    # Only the origin flag changes. All source text, responses and transport are test fixtures.
+    args, provider, report = cli_inputs(tmp_path, monkeypatch, data_origin='REAL_CLINICAL')
+    monkeypatch.setattr(entrypoint, '_execution_provenance', lambda *args: provenance(report))
+    result = entrypoint.main([*args, *approval])
+    output = tmp_path / 'replay'
+    if expected == 'COMPLETED':
+        assert result == 0 and len(provider.requests) == 4
+        assert json.loads((output / 'run_summary.json').read_text())['status'] == expected
+    else:
+        assert result == 2 and not provider.requests
+        assert expected in json.loads((output / 'failure_receipt.json').read_text())['error']
 
 
 def provenance(report: Path, *, git_head='ACTUAL-EXECUTION-COMMIT'):
@@ -124,6 +147,8 @@ def test_eh_t6_002_failure_retains_execution_origin_and_no_completion_receipt(
     monkeypatch.setattr(entrypoint, '_execution_provenance', lambda *args: expected)
 
     class FailedProvider:
+        offline_fixture = True
+
         async def send_once(self, request):
             return ProviderObservation(status='FAILED', error_code='SYNTHETIC_FAILURE')
 

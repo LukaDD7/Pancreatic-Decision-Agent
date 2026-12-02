@@ -155,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--run-id")
     parser.add_argument("--model")
+    parser.add_argument("--authorization-ref", help="Approved clinical development run authorization reference")
+    parser.add_argument("--authorization-expires-at", type=float, help="Approval expiry as Unix time")
     parser.add_argument("--max-output-tokens", type=int, default=6000)
     parser.add_argument("--timeout-seconds", type=float, default=300)
     parser.add_argument("--inter-request-delay-seconds", type=float, default=5)
@@ -197,6 +199,8 @@ def main(argv: list[str] | None = None) -> int:
             memory_policy_version="PDAC21-development-memory-1.0.0",
             code_commit=execution_provenance["execution"]["git_head"],
             execution_provenance=execution_provenance,
+            authorization_ref=args.authorization_ref,
+            authorization_expires_at=args.authorization_expires_at,
             provider_thinking=provider.thinking,
             provider_fresh_client_per_request=True,
             max_output_tokens=args.max_output_tokens,

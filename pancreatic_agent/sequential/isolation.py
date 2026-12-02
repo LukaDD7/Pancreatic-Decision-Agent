@@ -118,6 +118,7 @@ class PatientIsolation:
             grant.patient_id,
             grant.context.purpose,
             frozenset(ref.artifact_id for ref in grant.permitted_refs),
+            run_id=grant.context.run_id,
         )
 
     def read(self, grant: ReaderGrant, ref: ArtifactRef,

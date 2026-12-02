@@ -63,7 +63,9 @@ function newAudit(ctx){
 }
 function validateAudit(ctx,a){
  const d=ctx.docs.draft;
- exactKeys(a,['schema_version','assessment_id','compiled_sha256','target','status','reviewer_id','reviewer_type','independence_attested','assessed_at','audit_protocol_version','review_scope','decision_time_boundary','checks','segment_assessments','issue_records','source_coverage_assessments','required_actions']);
+ const releaseFields=Object.hasOwn(d,'release_context_sha256')?['release_context_sha256']:[];
+ exactKeys(a,['schema_version','assessment_id','compiled_sha256','target','status','reviewer_id','reviewer_type','independence_attested','assessed_at','audit_protocol_version','review_scope','decision_time_boundary','checks','segment_assessments','issue_records','source_coverage_assessments','required_actions',...releaseFields]);
+ if(a.release_context_sha256!==d.release_context_sha256)fail('MRA_RESPONSE_RELEASE_CONTEXT_MISMATCH');
  if(a.schema_version!=='0.2.0'||a.compiled_sha256!==d.compiled_sha256||canonical(a.target)!==canonical(d.target))fail('MRA_AUDIT_BINDING_MISMATCH');
  for(const key of ['reviewer_id','assessment_id','assessed_at','audit_protocol_version'])string(a[key],'MRA_EXPLICIT_REVIEWER_METADATA_REQUIRED');
  if(a.reviewer_id===d.reviewer_id||a.assessment_id===d.assessment_id||!['human','independent_review_process'].includes(a.reviewer_type))fail('MRA_NEW_ACTUAL_REVIEWER_REQUIRED');

@@ -22,7 +22,7 @@ from .run_longitudinal_development import episode_schedule, load_case, new_adapt
 def load_episode(migration, source):
     receipt = _load(source / 'episode_receipt.json')
     harness, episode_id = load_case(migration, receipt['patient_id'])
-    schedule = episode_schedule(harness, receipt['patient_id'], episode_id)
+    schedule = episode_schedule(harness, receipt['patient_id'], episode_id).require_complete()
     frames = episode_frames(harness, source, receipt)
     if any(frame.replay.checkpoint_ref.artifact_id != row[0] for frame, row in zip(frames, schedule)):
         raise ValueError('COGNITIVE_EPISODE_SCHEDULE_MISMATCH')

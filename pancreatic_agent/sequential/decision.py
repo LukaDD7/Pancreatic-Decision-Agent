@@ -22,7 +22,7 @@ from pancreatic_agent.contracts.pdac_v21.memory_decision import (
 )
 
 from .contracts import canonical_json, canonical_sha256, seal, validate_object, verify_sealed
-from .replay import ReplayBundle, object_ref
+from .replay import ReplayBundle, formal_release_binding, object_ref
 
 COMMITMENT_CANDIDATE_FIELDS = (
     "commitment_id", "depends_on_evidence_ids", "depends_on_uncertainty_ids",
@@ -124,6 +124,12 @@ def build_decision(
     if not set(candidate).issubset(allowed_candidate_fields):
         raise DecisionValidationError("DECISION_CANDIDATE_CONTAINS_UNKNOWN_FIELD")
     verify_sealed(memory)
+    release_bindings = []
+    if replay.release.purpose == "MODEL_FORMAL":
+        binding = formal_release_binding(replay.release)
+        if binding not in memory.input_bindings:
+            raise DecisionValidationError("FORMAL_MEMORY_RELEASE_BINDING_REQUIRED")
+        release_bindings.append(binding.model_dump(mode="json"))
     if (memory.patient_id != replay.replay.patient_id or memory.run_id != replay.replay.run_id
             or memory.checkpoint_ref != replay.replay.checkpoint_ref
             or memory.input_packet_hash != replay.release.packet_ref.sha256):
@@ -227,7 +233,7 @@ def build_decision(
         "parent_revision_id": previous.revision_id if previous else None,
         "created_at": created_at,
         "producer": producer.model_dump(mode="json"),
-        "input_bindings": [],
+        "input_bindings": release_bindings,
         "patient_id": replay.replay.patient_id,
         "run_id": replay.replay.run_id,
         "checkpoint_ref": replay.replay.checkpoint_ref.model_dump(mode="json"),

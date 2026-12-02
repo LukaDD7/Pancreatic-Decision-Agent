@@ -26,7 +26,8 @@ from pancreatic_agent.sequential.model_gateway import (
     ProviderObservation,
     StaticProviderAdapter,
 )
-from pancreatic_agent.sequential.persistence import ArtifactRepository, RunRepository
+from pancreatic_agent.sequential.persistence import ArtifactRepository, AttemptKey, BindingMismatch, RunRepository
+from pancreatic_agent.sequential.transitions import TransitionDerivationError, evaluate_decision_update
 from pancreatic_agent.sequential.repair import (
     IndependentRepairEvaluation,
     patch_json_value,
@@ -45,6 +46,7 @@ from tests.sequential.test_memory_decision import (
     memory_candidate,
     release_at,
 )
+from tests.sequential.test_release import formal_endpoint
 
 
 def success(candidate):
@@ -178,6 +180,43 @@ def executor_at(tmp_path, adapter):
     return executor, repository, runtime
 
 
+def test_reg016_score_uses_committed_formal_trajectory_and_current_run_permission(tmp_path):
+    first, ta, sa, ra = formal_endpoint(1, "2026-01-02T00:01:00Z")
+    second, tb, sb, rb = formal_endpoint(2, "2026-01-03T01:00:00Z")
+    edge = transition(sa, sb, first, second)
+    next_decision = decision_candidate("ADVANCE")
+    next_decision["commitments"] = []
+    adapter = StaticProviderAdapter([success(memory_candidate()), success(decision_candidate()),
+                                     success(kept_memory()), success(next_decision)])
+    executor, repo, runtime = executor_at(tmp_path, adapter)
+    try:
+        config = settings().model_copy(update={"purpose": "D_locked"})
+        run = executor.execute_trajectory(TrajectoryExecutionInput(settings=config, checkpoints=(
+            CheckpointExecutionInput(release=ra.release, task=ta, packet_sha256=ra.packet["packet_sha256"], review=review(1)),
+            CheckpointExecutionInput(release=rb.release, task=tb, packet_sha256=rb.packet["packet_sha256"],
+                                     transition=edge, decision_rationale_change="Synthetic reassessment", review=review(2)),
+        )))
+        assert run.status == "COMPLETED"
+        last = run.checkpoints[-1]
+        attempt = AttemptKey(run.run_id, last.unit_id, last.attempt_id, last.input_sha256)
+        def score(previous, current, result=last.record.decision_transition):
+            return evaluate_decision_update(result, previous_reference_acceptable_modes=frozenset(previous),
+                current_reference_acceptable_modes=frozenset(current), repository=repo, attempt=attempt)
+        assert score(["HOLD_FOR_EVIDENCE"], ["ADVANCE"]) == "SUCCESS"
+        assert score(["HOLD_FOR_EVIDENCE"], ["REDIRECT"]) == "FAILURE"
+        assert score(["ADVANCE"], ["ADVANCE"]) == "NOT_APPLICABLE"
+        changed = seal(last.record.decision_transition.model_copy(update={"revision_id": "different"}))
+        with pytest.raises(TransitionDerivationError, match="COMMITTED_OUTPUT_MISMATCH"):
+            score(["HOLD_FOR_EVIDENCE"], ["ADVANCE"], changed)
+        grant, _ = repo.current_run_authorization(run.run_id)
+        repo.revoke_model_run(run.run_id, grant)
+        with pytest.raises(BindingMismatch, match="REVOKED"):
+            score(["HOLD_FOR_EVIDENCE"], ["ADVANCE"])
+    finally:
+        repo.close()
+        runtime.close()
+
+
 def test_aud001_production_entry_executes_three_cp_repair_review_replay_and_statistics(tmp_path):
     first_memory = memory_candidate()
     first_decision = decision_candidate()
@@ -202,6 +241,12 @@ def test_aud001_production_entry_executes_three_cp_repair_review_replay_and_stat
     assert receipt.model_called
     assert len(adapter.calls) == 7
     assert len(receipt.checkpoints) == 3
+    last = receipt.checkpoints[-1]
+    with pytest.raises(TransitionDerivationError, match="FORMAL_COMMITTED_RESULT_REQUIRED"):
+        evaluate_decision_update(last.record.decision_transition, repository=repository,
+            attempt=AttemptKey(receipt.run_id, last.unit_id, last.attempt_id, last.input_sha256),
+            previous_reference_acceptable_modes=frozenset({"HOLD_FOR_EVIDENCE"}),
+            current_reference_acceptable_modes=frozenset({"ADVANCE"}))
     assert [item.review_submission_id for item in receipt.checkpoints] == [
         "SUBMISSION-1", "SUBMISSION-2", "SUBMISSION-3"]
     first = receipt.checkpoints[0].record
@@ -349,7 +394,9 @@ def test_aud001_external_review_submission_resumes_without_model_recall(tmp_path
         "data_origin": DataOrigin.REAL_CLINICAL, "content_sha256": None}))
     item = CheckpointExecutionInput(release=release, packet_sha256=packet["packet_sha256"])
     value = TrajectoryExecutionInput(
-        settings=settings(requests=2, run_id="RUN-EXTERNAL-REVIEW"), checkpoints=(item,))
+        settings=settings(requests=2, run_id="RUN-EXTERNAL-REVIEW").model_copy(update={
+            "authorization_ref": "synthetic-review-boundary-test", "authorization_expires_at": 4102444800.0}),
+        checkpoints=(item,))
     adapter = StaticProviderAdapter([success(memory_candidate()), success(decision_candidate())])
     executor, repository, runtime = executor_at(tmp_path, adapter)
     waiting = executor.execute_trajectory(value)

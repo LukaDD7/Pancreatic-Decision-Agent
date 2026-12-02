@@ -55,6 +55,9 @@ from pancreatic_agent.sequential.contracts import (
     seal,
 )
 from scripts.cohort_construction.p2_checkpoint_harness.r61_case_audit import build_r61_case_audit
+from scripts.cohort_construction.p2_checkpoint_harness.stages.candidate_materials import (
+    FORMAT as CANDIDATE_FORMAT, PROJECTION_FORMAT_V2, verify_candidate_projection,
+)
 from scripts.cohort_construction.p2_checkpoint_harness.stages.evidence_delta import (
     DeltaResult,
     compile_evidence_delta,
@@ -198,6 +201,7 @@ def _source_view(
     case_id: str,
     *,
     allow_documented_delivery_supplement: bool = False,
+    verified_projection: bool = False,
 ) -> dict[str, Any]:
     text = source.get("text")
     declared = source.get("source_sha256")
@@ -207,7 +211,9 @@ def _source_view(
         raise MigrationInputError("OLD_SOURCE_TEXT_OR_HASH_REQUIRED:" + source["source_id"])
     actual = hashlib.sha256(text.encode("utf-8")).hexdigest()
     supplemented = actual != declared
-    if supplemented and not allow_documented_delivery_supplement:
+    if verified_projection and source.get("projection_sha256") != actual:
+        raise MigrationInputError("CANDIDATE_PROJECTION_HASH_MISMATCH")
+    if supplemented and not (allow_documented_delivery_supplement or verified_projection):
         raise MigrationInputError("OLD_SOURCE_HASH_MISMATCH:" + source["source_id"])
     return {
         "source_id": source["source_id"],
@@ -215,7 +221,9 @@ def _source_view(
         "text": text,
         "sha256": actual,
         "legacy_source_sha256": declared,
-        "delivery_transform": "DELIVERY_CLINICIAN_NAME_LENGTH_PRESERVING_LITERAL_REPLACEMENT" if supplemented else None,
+        "delivery_transform": ("VERIFIED_CP_MASK_PROJECTION" if verified_projection and supplemented
+                               else "DELIVERY_CLINICIAN_NAME_LENGTH_PRESERVING_LITERAL_REPLACEMENT"
+                               if supplemented else None),
         "coordinate_unit": "UNICODE_CODEPOINT",
     }
 
@@ -391,7 +399,8 @@ def adapt_frozen_run(
     case_id = run_manifest.get("case_id")
     if not isinstance(manifest, dict) or not isinstance(packets, list) or not isinstance(case_id, str):
         raise MigrationInputError("R61_DELIVERY_RUN_MANIFEST_REQUIRED")
-    if manifest.get("format") != DELIVERY_FORMAT or manifest.get("case_id") != case_id:
+    projection_formats = {CANDIDATE_FORMAT + "-set", PROJECTION_FORMAT_V2 + "-set"}
+    if manifest.get("format") not in {DELIVERY_FORMAT, *projection_formats} or manifest.get("case_id") != case_id:
         raise MigrationInputError("UNSUPPORTED_OR_CROSS_CASE_DELIVERY_MANIFEST")
     if manifest.get("not_doctor_release") is not True:
         raise MigrationInputError("DELIVERY_DOCTOR_RELEASE_BOUNDARY_MISSING")
@@ -417,12 +426,15 @@ def adapt_frozen_run(
         prompt_sha256=None,
         config_sha256=canonical_sha256(policy_versions),
     )
+    current_projection = manifest["format"] in projection_formats
+    exact_rows = {}
     external = {}
     external_versions: dict[str, EvidenceVersion] = {}
     for source in exact_sources if exact_sources is not None else run_manifest.get("exact_sources") or ():
         view = _source_view(source, case_id)
         if view["source_id"] in external:
             raise MigrationInputError("DUPLICATE_EXACT_SOURCE_ID:" + view["source_id"])
+        exact_rows[view["source_id"]] = source
         external[view["source_id"]] = view
         external_versions[view["source_id"]] = _evidence_version(
             source, case_id=case_id, data_origin=origin, producer=producer, created_at=created_at)
@@ -453,13 +465,29 @@ def adapt_frozen_run(
     actual_ids = {item.get("checkpoint_id") for item in packets if isinstance(item, dict)}
     if expected_ids != actual_ids or len(actual_ids) != len(packets):
         raise MigrationInputError("DELIVERY_MANIFEST_PACKET_SET_MISMATCH:" + case_id)
+    manifest_hashes = {item["checkpoint_id"]: item.get("content_sha256") for item in manifest["packets"]}
+    if len(manifest_hashes) != len(manifest["packets"]):
+        raise MigrationInputError("DUPLICATE_DELIVERY_MANIFEST_PACKET")
     for packet in packets:
         checkpoint_id = packet["checkpoint_id"]
-        if packet.get("format") != PACKET_FORMAT or packet.get("case_id") != case_id:
+        if not manifest_hashes[checkpoint_id] or manifest_hashes[checkpoint_id] != packet.get("content_sha256"):
+            raise MigrationInputError("DELIVERY_MANIFEST_PACKET_HASH_MISMATCH")
+        if packet.get("format") != manifest["format"].removesuffix("-set") or packet.get("case_id") != case_id:
             raise MigrationInputError("UNSUPPORTED_OR_CROSS_CASE_PACKET:" + checkpoint_id)
         if packet.get("not_doctor_release") is not True:
             raise MigrationInputError("PACKET_DOCTOR_RELEASE_BOUNDARY_MISSING:" + checkpoint_id)
         old_refs[checkpoint_id] = _old_ref(packet, checkpoint_id, packet["format"])
+        if current_projection:
+            try:
+                repeats = verify_candidate_projection(packet, exact_rows)
+                recorded = packet["masked_projection"]["repeated_span_candidates"]
+                # v2 used set iteration when enumerating target sources.
+                if packet["format"] == PROJECTION_FORMAT_V2:
+                    repeats, recorded = sorted(repeats, key=canonical_sha256), sorted(recorded, key=canonical_sha256)
+                if repeats != recorded:
+                    raise ValueError("RESIDUAL_MASK_CANDIDATE_SET_MISMATCH")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise MigrationInputError("CANDIDATE_SOURCE_PROJECTION_VERIFICATION_FAILED:" + checkpoint_id) from exc
     delivery_occurrences: dict[str, dict[str, tuple[dict[str, Any], dict[str, Any], bool]]] = {}
     for packet in packets:
         packet_supplement = documented_supplement and packet.get(
@@ -620,6 +648,7 @@ def adapt_frozen_run(
                 source,
                 case_id,
                 allow_documented_delivery_supplement=packet_supplement,
+                verified_projection=current_projection,
             )
             supplied = external.get(view["source_id"])
             delivery_views[view["source_id"]] = view
@@ -649,7 +678,7 @@ def adapt_frozen_run(
                 "change_origin": "PROCESSING_CORRECTION" if view["delivery_transform"] else "UNCHANGED_DELIVERY_COPY",
             }
             source_lineage.append(lineage)
-            if view["delivery_transform"]:
+            if view["delivery_transform"] == "DELIVERY_CLINICIAN_NAME_LENGTH_PRESERVING_LITERAL_REPLACEMENT":
                 supplemented_versions.add(version.evidence_version_id)
         source_views.sort(key=lambda item: item["source_id"])
         versions = [variant for version in versions
@@ -671,11 +700,11 @@ def adapt_frozen_run(
     episodes = []
     for old_episode in manifest.get("management_episodes", []):
         episode_id = old_episode.get("episode_id")
-        old_episode_ref = _old_ref(old_episode, episode_id, DELIVERY_FORMAT)
+        old_episode_ref = _old_ref(old_episode, episode_id, manifest["format"])
         binding = InputBinding(
             role="frozen_r61_candidate_episode",
             artifact_id=episode_id,
-            revision_id=DELIVERY_FORMAT,
+            revision_id=manifest["format"],
             sha256=old_episode_ref.sha256,
         )
         members = tuple(_model_ref(cp_by_id[item], item) for item in old_episode.get("checkpoint_ids", []) if item in cp_by_id)
@@ -710,7 +739,7 @@ def adapt_frozen_run(
     registry_ref = _ref(
         "IDENTITY-R61-" + registry_hash[:24],
         policy_versions["identity_registry_version"], registry_hash)
-    manifest_ref = _ref("MANIFEST-R61-" + case_id, DELIVERY_FORMAT, actual_manifest_hash)
+    manifest_ref = _ref("MANIFEST-R61-" + case_id, manifest["format"], actual_manifest_hash)
     ordered_versions = sorted(all_versions.values(), key=lambda item: item.evidence_version_id)
     ledger = build_evidence_ledger(
         [all_source_views[key] for key in sorted(all_source_views)],

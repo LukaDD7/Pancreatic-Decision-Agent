@@ -125,7 +125,7 @@ def accept_checks(root, heldout, system, args, provider, adapter, provenance):
 
 def reuse_s0_episode(root, runner, source):
     receipt = _load(source / 'episode_receipt.json')
-    schedule = episode_schedule(runner.harness, runner.settings.patient_id, runner.settings.episode_id)
+    schedule = episode_schedule(runner.harness, runner.settings.patient_id, runner.settings.episode_id).require_complete()
     if (receipt['status'] != 'COMPLETED' or receipt['strategy_sha256'] != canonical_sha256('')
             or receipt['patient_id'] != runner.settings.patient_id or receipt['episode_id'] != runner.settings.episode_id
             or [row['checkpoint_id'] for row in receipt['checkpoints']] != [row[0] for row in schedule]):
@@ -212,7 +212,7 @@ def main(argv=None):
     accept = {}
     for case_id in args.accept:
         harness, episode_id = load_case(args.migration, case_id)
-        schedule = episode_schedule(harness, case_id, episode_id)
+        schedule = episode_schedule(harness, case_id, episode_id).require_complete()
         accept[case_id] = (harness, episode_id, schedule[:2])
     initial_id = args.evo[0]
     start = artifact_directory(args.output, 'fixed-contract')

@@ -113,6 +113,7 @@ def run_business_graph(
     resume_submission_id: str | None = None,
     after_commit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
+    repository.check_result_use(run_id)
     graph = build_business_graph(repository, runtime_connection, executor, after_commit=after_commit)
     thread_id = canonical_sha256({"run_id": run_id, "unit_id": unit_id, "attempt_id": attempt_id})
     config = {"configurable": {"thread_id": thread_id}}
@@ -149,6 +150,7 @@ def run_business_graph(
             "assignment_id": review_assignment_id,
             "submission_id": resume_submission_id,
         }), config=config, durability="sync")
+    repository.check_result_use(run_id)
     return _public_result(result)
 
 

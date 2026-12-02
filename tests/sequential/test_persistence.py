@@ -81,7 +81,15 @@ def test_tech007_concurrent_executor_and_review_double_submit_are_controlled(led
 
 def test_tech006_unknown_model_outcome_never_records_zero_usage(ledger):
     repository, _, _ = ledger
-    repository.begin_model_invocation("RUN", "INV-UNKNOWN", "d" * 64, "NS-1")
+    from tests.sequential.test_model_gateway import authorize, context, request
+    from pancreatic_agent.sequential.model_gateway import UnifiedModelGateway, StaticProviderAdapter
+    from pancreatic_agent.sequential.contracts import canonical_sha256
+
+    ctx, req = context(patient="PATIENT"), request()
+    authorize(UnifiedModelGateway(StaticProviderAdapter([]), repository=repository), ctx, req)
+    grant_id, _ = repository.current_run_authorization("RUN")
+    repository.begin_model_invocation("RUN", "INV-UNKNOWN", canonical_sha256(req.model_dump(mode="json")),
+                                      ctx.cache_namespace + "-" + grant_id)
     assert repository.reserve_http_attempt("INV-UNKNOWN") == 1
     with pytest.raises(BindingMismatch, match="UNKNOWN_OUTCOME_USAGE_MUST_BE_UNKNOWN"):
         repository.finish_model_invocation("INV-UNKNOWN", "EXTERNAL_OUTCOME_UNKNOWN", {}, {"status": "REPORTED", "total_tokens": 0})

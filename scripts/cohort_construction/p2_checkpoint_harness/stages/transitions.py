@@ -4,16 +4,17 @@ from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Any
 
-from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, ValidationReceipt
+from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, TaskContract, ValidationReceipt
 from pancreatic_agent.contracts.pdac_v21.environment import (
     CheckpointRecord,
     CheckpointTransition,
     ComparabilityAssessment,
     EpisodeRecord,
     EvidenceSnapshot,
+    ReleasePackage,
     VerificationStatus,
 )
-from pancreatic_agent.sequential.contracts import canonical_sha256, seal
+from pancreatic_agent.sequential.contracts import canonical_sha256, seal, verify_sealed
 
 RESEARCH_RELATIONS = {"EVIDENCE_DEPENDENCY", "MANAGEMENT_REASSESSMENT"}
 DEFAULT_SHARED_EVALUATION_DOMAINS = ("curative_pathway_management",)
@@ -177,45 +178,61 @@ def propose_transitions(candidate_graph: Iterable[dict[str, Any]],
     return tuple(transitions)
 
 
+def transition_review_input(transition, before_hash, after_hash):
+    return canonical_sha256({"from": transition.from_checkpoint_ref.model_dump(mode="json"),
+        "to": transition.to_checkpoint_ref.model_dump(mode="json"),
+        "management_question_id": transition.management_question_id,
+        "from_snapshot_hash": before_hash, "to_snapshot_hash": after_hash})
+
+
 def bind_transition_snapshots(transition: CheckpointTransition, before: EvidenceSnapshot,
                               after: EvidenceSnapshot) -> CheckpointTransition:
     if transition.from_checkpoint_ref.sha256 != before.checkpoint_ref.sha256 or transition.to_checkpoint_ref.sha256 != after.checkpoint_ref.sha256:
         raise ValueError("TRANSITION_SNAPSHOT_ENDPOINT_MISMATCH")
-    endpoints_review_hash = canonical_sha256({"from": transition.from_checkpoint_ref.model_dump(mode="json"),
-        "to": transition.to_checkpoint_ref.model_dump(mode="json"),
-        "management_question_id": transition.management_question_id,
-        "from_snapshot_hash": before.snapshot_sha256, "to_snapshot_hash": after.snapshot_sha256})
-    assessment = transition.comparability_assessment.model_copy(update={"review_input_sha256": endpoints_review_hash})
+    endpoints_review_hash = transition_review_input(transition, before.snapshot_sha256, after.snapshot_sha256)
+    changes = {}
+    assessment = transition.comparability_assessment
+    if endpoints_review_hash != assessment.review_input_sha256:
+        assessment = assessment.model_copy(update={"status": VerificationStatus.NOT_REVIEWED, "reviewer_ref": None,
+            "review_input_sha256": endpoints_review_hash})
+        changes = {"independent_validity": VerificationStatus.NOT_REVIEWED, "independent_review_ref": None}
     return seal(transition.model_copy(update={"from_snapshot_hash": before.snapshot_sha256,
         "to_snapshot_hash": after.snapshot_sha256, "comparability_assessment": assessment,
-        "analysis_eligibility": "REVIEW_REQUIRED", "content_sha256": None}))
+        "analysis_eligibility": "REVIEW_REQUIRED", "content_sha256": None, **changes}))
 
 
 def validate_transition(candidate: CheckpointTransition,
                         checkpoints: Iterable[CheckpointRecord],
                         snapshots: Iterable[EvidenceSnapshot],
-                        review_records: dict[str, Any]) -> CheckpointTransition:
-    cp_map = {cp.content_sha256: cp for cp in checkpoints}
-    snapshot_map = {snapshot.snapshot_sha256: snapshot for snapshot in snapshots}
-    source = cp_map.get(candidate.from_checkpoint_ref.sha256)
-    target = cp_map.get(candidate.to_checkpoint_ref.sha256)
-    before = snapshot_map.get(candidate.from_snapshot_hash)
-    after = snapshot_map.get(candidate.to_snapshot_hash)
-    valid = bool(source and target and before and after)
-    valid = valid and candidate.mechanical_receipt.status == "PASS"
-    valid = valid and candidate.relation_type in RESEARCH_RELATIONS
-    valid = valid and candidate.independent_validity == VerificationStatus.VALID
-    valid = valid and candidate.independent_review_ref is not None
-    valid = valid and candidate.comparability_assessment.status == VerificationStatus.VALID
-    valid = valid and candidate.comparability_assessment.reviewer_ref is not None
-    valid = valid and review_records.get("independent_review_ref") == candidate.independent_review_ref
-    valid = valid and review_records.get("review_input_sha256") == candidate.comparability_assessment.review_input_sha256
-    if source and target:
-        valid = valid and source.independent_validity == VerificationStatus.VALID and target.independent_validity == VerificationStatus.VALID
-        valid = valid and source.packet_status == "RELEASED" and target.packet_status == "RELEASED"
-        valid = valid and source.packet_ref is not None and target.packet_ref is not None
-    if before and after:
-        valid = valid and before.checkpoint_ref.sha256 == candidate.from_checkpoint_ref.sha256
-        valid = valid and after.checkpoint_ref.sha256 == candidate.to_checkpoint_ref.sha256
+                        review_records: dict[str, Any], *,
+                        endpoint_releases: tuple[ReleasePackage, ReleasePackage] | None = None,
+                        endpoint_tasks: tuple[TaskContract, TaskContract] | None = None) -> CheckpointTransition:
+    from pancreatic_agent.sequential.replay import ReplayPermissionError, object_ref, require_formal_transition_endpoints
+
+    verify_sealed(candidate)
+    assessment = candidate.comparability_assessment
+    valid = (endpoint_releases is not None
+             and review_records.get("independent_review_ref") == candidate.independent_review_ref
+             and review_records.get("review_input_sha256") == assessment.review_input_sha256)
+    if valid:
+        try:
+            require_formal_transition_endpoints(candidate, endpoint_releases, endpoint_tasks)
+        except ReplayPermissionError:
+            valid = False
+        else:
+            cp_map = {cp.content_sha256: cp for cp in checkpoints}
+            snapshot_map = {snap.content_sha256: snap for snap in snapshots}
+            for release in endpoint_releases:
+                cp = cp_map.get(release.checkpoint_ref.sha256)
+                snap = snapshot_map.get(release.snapshot_ref.sha256)
+                if cp is None or snap is None:
+                    valid = False
+                    break
+                verify_sealed(cp)
+                if (_cp_ref(cp) != release.checkpoint_ref or object_ref(snap) != release.snapshot_ref
+                        or cp.independent_validity != VerificationStatus.VALID or cp.packet_status != "RELEASED"
+                        or cp.packet_ref is None):
+                    valid = False
+                    break
     return seal(candidate.model_copy(update={"analysis_eligibility": "ELIGIBLE" if valid else "REVIEW_REQUIRED",
                                              "content_sha256": None}))

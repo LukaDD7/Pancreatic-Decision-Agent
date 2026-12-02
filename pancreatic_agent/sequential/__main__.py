@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef
+from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, TaskContract
 from pancreatic_agent.contracts.pdac_v21.environment import (
     CheckpointTransition,
     ReleasePackage,
@@ -122,7 +122,9 @@ def _replay(args) -> dict[str, Any]:
     transition = _load(CheckpointTransition, args.transition) if args.transition else None
     bundle = prepare_replay(
         replay, release, packet_sha256=packet_sha256, previous_memory=previous_memory,
-        previous_decision=previous_decision, commitments=commitments, transition=transition)
+        previous_decision=previous_decision, commitments=commitments, transition=transition,
+        previous_release=_load(ReleasePackage, args.previous_release) if args.previous_release else None,
+        transition_tasks=tuple(_load(TaskContract, path) for path in args.transition_tasks) if args.transition_tasks else None)
     return {
         "status": "REPLAY_INPUT_VALID",
         "model_called": False,
@@ -253,6 +255,9 @@ def build_parser() -> argparse.ArgumentParser:
     packet.add_argument("--packet", type=Path)
     packet.add_argument("--packet-sha256")
     replay.add_argument("--previous-memory", type=Path)
+    replay.add_argument("--previous-release", type=Path, help="Reviewed parent release for formal sequential replay.")
+    replay.add_argument("--transition-tasks", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="Sealed endpoint tasks for formal longitudinal replay.")
     replay.add_argument("--previous-decision", type=Path)
     replay.add_argument("--commitments", type=Path, help="JSON array of sealed ConditionCommitment objects.")
     replay.add_argument("--transition", type=Path)

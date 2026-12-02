@@ -35,6 +35,10 @@ class Budget:
 
 
 class BudgetedAdapter:
+    @property
+    def offline_fixture(self):
+        return getattr(self.adapter, "offline_fixture", False) is True
+
     def __init__(self, adapter, budget):
         self.adapter, self.budget = adapter, budget
         self.used = 0

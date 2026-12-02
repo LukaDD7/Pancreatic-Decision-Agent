@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import closing
 
 from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef
@@ -15,8 +16,25 @@ from .run_development_transition import _load
 from .run_ebu_repair import _one
 
 
+def active_resume_ledger(source, run_id):
+    from pancreatic_agent.sequential.contracts import canonical_sha256
+    from pancreatic_agent.sequential.replay import QUALIFICATION_VERSION
+
+    database = (source / 'runs.sqlite3').resolve(strict=True)
+    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='run_authorizations'").fetchone():
+            row = connection.execute(
+                'SELECT scope,expires_at,revoked FROM run_authorizations WHERE run_id=?', (run_id,)).fetchone()
+            if row and not row[2] and row[1] > time.time():
+                scope = json.loads(row[0])
+                if scope.get('ledger') == canonical_sha256(str(database)) and scope['policy'] == QUALIFICATION_VERSION:
+                    return database
+    raise ValueError('ORIGINAL_ACTIVE_RUN_AUTHORIZATION_REQUIRED')
+
+
 def restore_prefix(harness, source, run_id, schedule, destination, *, decision_access, expected_contract=None):
     """Copy only a verified, contiguous operation prefix into a fresh run directory."""
+    active_resume_ledger(source, run_id)
     state_rows = []
     archive = ArtifactRepository(source / 'artifacts')
     if expected_contract is not None:
@@ -44,7 +62,7 @@ def restore_prefix(harness, source, run_id, schedule, destination, *, decision_a
             raise ValueError('RESUME_PROVIDER_OUTCOME_UNRESOLVED')
         if any(key not in prefix_ids and count for key, _, count in invocations):
             raise ValueError('RESUME_PROVIDER_CALL_OUTSIDE_SEALED_PREFIX')
-    for frame, (cp, parent, edge) in zip(frames, schedule):
+    for frame, row, (cp, parent, edge) in zip(frames, state_rows, schedule):
         if frame.replay.checkpoint_ref.artifact_id != cp:
             raise ValueError('RESUME_OPERATION_PREFIX_OUT_OF_ORDER')
         verify_operation_checkpoint(harness, by_cp.get(parent), frame, archive, decision_access, transition=edge)
@@ -72,14 +90,23 @@ def restore_prefix(harness, source, run_id, schedule, destination, *, decision_a
         refs.extend(ArtifactRef.model_validate(ref) for ref in tools.get('call_refs', ()))
         if 'skill_bank_ref' in tools:
             refs.append(ArtifactRef.model_validate(tools['skill_bank_ref']))
-        if execution.get('locator_repair'):
-            refs.append(ArtifactRef.model_validate(execution['locator_repair']['raw_locator_ref']))
+        fields = execution.get('field_repair', {})
+        locator = execution.get('locator_repair') or fields.get('preceding_locator')
+        if locator:
+            refs.append(ArtifactRef.model_validate(locator['raw_locator_ref']))
+        refs.extend(ArtifactRef.model_validate(patch['response_ref']) for patch in fields.get('patches', ()))
         for attempt in execution['operation_attempts']:
             refs.append(ArtifactRef.model_validate(attempt['ref']))
             if attempt['raw_proposal_ref']:
                 refs.append(ArtifactRef.model_validate(attempt['raw_proposal_ref']))
         for ref in refs:
             copy_ref(ref)
+        if edge is not None:
+            destination.put_immutable(edge, artifact_id=edge.object_id, revision_id=edge.revision_id)
+        for key in ('cognitive_transition_ref', 'decision_transition_ref'):
+            if row.get(key):
+                copy_ref(ArtifactRef.model_validate(row[key]))
+        destination.put_immutable(row, artifact_id='EPISODE-STEP-' + run_id + '-' + cp, revision_id='1')
         for request, call in zip(frame.requests, frame.calls, strict=True):
             destination.put_immutable(request, artifact_id=request.request_id, revision_id='1')
             destination.put_immutable(call, artifact_id=call.invocation_id, revision_id='model-result')

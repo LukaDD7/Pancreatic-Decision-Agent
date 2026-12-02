@@ -14,6 +14,7 @@ from scripts.cohort_construction.p2_checkpoint_harness.stages.transitions import
 )
 from tests.sequential.helpers import artifact, make_object
 from tests.sequential.synthetic import checkpoint, evidence, snapshot, task, transition
+from tests.sequential.test_release import RAW, formal_endpoint
 
 
 def episode():
@@ -128,16 +129,17 @@ def test_reg002_reg012_structural_candidate_does_not_gain_independent_validity()
 
 
 def test_reg013_empty_delta_does_not_delete_independently_reviewed_management_reassessment():
-    old = evidence()
-    before = snapshot("B", versions=[old])
-    after = snapshot("A", cp=checkpoint("CP-2"), versions=[old])
-    trans = transition(before, after)
+    old = evidence(text=RAW)
+    source, first_task, before, first = formal_endpoint(1, "2026-01-02T00:01:00Z")
+    target, last_task, after, last = formal_endpoint(2, "2026-01-03T01:00:00Z")
+    trans = transition(before, after, source, target)
     delta = compile_evidence_delta(trans, before, after, {"E-R": artifact("MATCH")}, [old], [old])
     assert delta.deltas == ()
     review = {"independent_review_ref": trans.independent_review_ref,
               "review_input_sha256": trans.comparability_assessment.review_input_sha256}
-    validated = validate_transition(trans, [checkpoint("CP-1"), checkpoint("CP-2")],
-                                    [before, after], review)
+    validated = validate_transition(trans, [source, target], [before, after], review,
+                                    endpoint_releases=(first.release, last.release),
+                                    endpoint_tasks=(first_task, last_task))
     assert validated.relation_type == "MANAGEMENT_REASSESSMENT"
     assert validated.analysis_eligibility == "ELIGIBLE"
 

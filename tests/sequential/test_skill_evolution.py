@@ -35,6 +35,8 @@ def _skill():
 
 
 class ChronologyProvider:
+    offline_fixture = True
+
     def __init__(self, behavior, *, select_version=1):
         self.behavior = behavior
         self.select_version = select_version
@@ -172,6 +174,8 @@ def test_pdac_skill_003_frozen_target_keeps_source_truth_independent_and_retains
 
 
 class ModifierProvider:
+    offline_fixture = True
+
     def __init__(self):
         self.contexts = []
 
@@ -206,6 +210,8 @@ def test_pdac_skill_004_one_verified_unit_feeds_two_typed_patches(tmp_path):
                                      historical_retrieval=True, skill_bank=SkillBank())
     try:
         repo.ensure_run(runner.settings.run_id, runner.settings.patient_id, 'D_evo', max_model_requests=3)
+        runner._authorize_run([CURRENT], extra_contracts={"PDAC21_CHRONOLOGY_LEARNING_UNIT_V1",
+            "PDAC21_CHRONOLOGY_PROMPT_PATCH_V1", "PDAC21_CHRONOLOGY_SKILL_PATCH_V1"})
         fixed = learner._store(METRIC, 'SYNTH-FROZEN-DEFINITION')
         signals = program_feedback(learner, ep.checkpoints[CURRENT], rows[CURRENT], fixed)
         claim, record, _ = signals[0]
