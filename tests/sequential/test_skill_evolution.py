@@ -263,3 +263,41 @@ def test_pdac_skill_006_recovers_sealed_provider_outputs_without_invocation(tmp_
     strategy.ref = strategy.ref.model_copy(update={'sha256': 'f' * 64})
     with pytest.raises(ValueError, match='RECOVERY_FROZEN_D_EVO_INPUT_MISMATCH'):
         recover_checkpoint(tmp_path, runner.harness, ep.schedule, 1, (prior,), ep.receipt, strategy)
+
+
+def test_pdac_skill_007_reuse_requires_same_baseline_and_provider_wire(tmp_path):
+    from scripts.cohort_construction.p2_checkpoint_harness.run_development_transition import _write_private
+    from scripts.cohort_construction.p2_checkpoint_harness.run_skill_evolution import replay_acceptance_s0
+
+    root = tmp_path / 'source'
+    runner, episode, observations, requests = _run(root, 'statuses')
+    receipt = episode.receipt
+    _write_private(root / 'episode_receipt.json', receipt)
+    budget = Budget(provider_calls=12).__dict__
+    _write_private(root / 'provider_accounting.json', {'budget': {
+        'contract': budget, 'provider_attempts': len(requests), 'token_capacity_reserved': 120_000,
+    }})
+    provider = receipt['model_config']
+    policy = {'per_arm_budget': budget, 'model': receipt['model'], 'thinking': provider['provider_thinking'],
+              **{key: provider[key] for key in ('max_output_tokens', 'temperature', 'fresh_client_per_request',
+                                               'timeout_seconds')}}
+    parent = strategy_version(runner, '', 'S0', skill_bank=SkillBank())
+    args = (root, runner.harness, episode.schedule, receipt['patient_id'], receipt['episode_id'])
+    rows, status = replay_acceptance_s0(tmp_path / 'reused', *args, policy, parent)
+    assert rows == observations and status['reused_audited_baseline'] and len(requests) == 4
+    with pytest.raises(ValueError, match='REUSED_BASELINE_NOT_MATCHED_TO_FROZEN_SCOPE'):
+        replay_acceptance_s0(tmp_path / 'rejected', *args, {**policy, 'temperature': 1}, parent)
+
+
+def test_pdac_skill_008_private_projection_preserves_method_and_elides_clinical_text():
+    from scripts.cohort_construction.p2_checkpoint_harness.export_skill_evolution import (
+        PROTECTED, _claim_text, _usage,
+    )
+
+    claim = {'defect_type': 'SOURCE_ALREADY_PERMITTED', 'claim':
+        'This E ADD is tagged NEW_OBSERVATION, but the identical sample quote (DO_NOT_EXPORT) already appears in '
+        'the prior permitted source BEFORE-SOURCE-aaaa, the same anchored span as AFTER-SOURCE-aaaa.'}
+    projected = _claim_text(claim, 'claim')
+    assert 'prior permitted source' in projected and 'DO_NOT_EXPORT' not in projected and 'aaaa' not in projected
+    assert not PROTECTED.search(projected)
+    assert _usage({'logical_calls': 1, 'usage': {'total_tokens': 17}})['known_usage'] is None

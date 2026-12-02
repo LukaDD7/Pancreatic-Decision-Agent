@@ -280,7 +280,23 @@ def _private_comparison(root, evaluation, policy):
     return runs
 
 
-def write_archive(root, output, receipt, *, previous_runs=()):
+def _discovery_diagnostic(root):
+    run = root / 'evo-catalog-first-diagnostic'
+    manifest = run / 'fixed_diagnostic.json'
+    if not manifest.is_file():
+        return None
+    scope = {key: value for key, value in _load(manifest).items() if key != 'scope'}
+    label = lambda ignored: 'Prior development CP'
+    results = []
+    for path in sorted((run / 'artifacts').glob('INV-*-historical-tool-*/1/*.json')):
+        results.append(_tool_event(_load(path), label))
+    observation = run / 'observation.json'
+    return {'definition': scope, 'failure': _failure_summary(run), 'tool_events': results,
+            'operation_rejections': _operation_failures(run),
+            'checkpoint': _checkpoint(_load(observation), label) if observation.is_file() else None}
+
+
+def write_archive(root, output, receipt, *, previous_runs=(), protocol_doc=None):
     policy = _load(root / 'frozen_evaluation.json')
     gate = _load(root / 'acceptance.json')
     generation = _candidate_generation(root, _load(root / 'generation.json'))
@@ -293,6 +309,9 @@ def write_archive(root, output, receipt, *, previous_runs=()):
              'checkpoint': _checkpoint(_load(path), lambda ignored: 'Prior development CP') if path.is_file() else None,
              'provider_outputs_replayed': (arm / 'recovery.json').is_file(),
              'rejected_operations': _operation_failures(arm), 'failure': _failure_summary(arm)}
+    diagnostic = _discovery_diagnostic(root)
+    if diagnostic is not None:
+        evo['catalog_order_diagnostic'] = diagnostic
     resources = _budget_accounting(root)
     earlier = []
     for previous in previous_runs:
@@ -326,6 +345,8 @@ def write_archive(root, output, receipt, *, previous_runs=()):
             'strategy_candidates_returned_to_evolution': False}),
         '08-model-resource-accounting.json': _json_bytes(resources),
     }
+    if protocol_doc is not None:
+        contents['evidence-chronology-and-skill-contract.md'] = protocol_doc.read_bytes()
     manifest = {name: hashlib.sha256(payload).hexdigest() for name, payload in contents.items()}
     for name, payload in contents.items():
         if PROTECTED.search(payload.decode('utf-8')):
@@ -356,9 +377,11 @@ def main():
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--previous-run', type=Path, action='append', default=[])
+    parser.add_argument('--protocol-doc', type=Path)
     args = parser.parse_args()
     os.umask(0o077)
-    print(json.dumps(write_archive(args.run, args.output, args.receipt, previous_runs=args.previous_run)))
+    print(json.dumps(write_archive(args.run, args.output, args.receipt,
+                                   previous_runs=args.previous_run, protocol_doc=args.protocol_doc)))
 
 
 if __name__ == '__main__':
