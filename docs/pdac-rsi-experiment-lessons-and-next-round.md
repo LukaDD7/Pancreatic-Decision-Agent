@@ -92,3 +92,8 @@ Mode 保持一致时也可以存在动作顺序收益。技术试验继续执行
 - [固定机会与保留检查](../pancreatic_agent/sequential/chronology_acceptance.py)
 - [Skill 目录与加载](../pancreatic_agent/sequential/memory_skills.py)
 - [技术验收与版本生命周期](../pancreatic_agent/sequential/technical_rsi.py)
+
+
+## 代码与报告参考包
+
+原关键代码、通用经验版本与去标识实验报告见 [外部开发实验参考包](../research/rsi-demo-reference-20261113/README.md)。该目录按原代码hash保留机制与测试；研究结果以公开摘要和结构化聚合形式提供。

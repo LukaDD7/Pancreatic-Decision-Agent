@@ -1,0 +1,111 @@
+{
+  "code": [
+    {
+      "path": "code/pdac_rsi_code/__init__.py",
+      "sha256": "76894cf82b12371c93c7b58a5862e74f9d8107541ceec168c55db86aabfdbb57",
+      "projection": "verbatim_source_code",
+      "export_sha256": "76894cf82b12371c93c7b58a5862e74f9d8107541ceec168c55db86aabfdbb57"
+    },
+    {
+      "path": "code/pdac_rsi_code/__main__.py",
+      "sha256": "00e48347a50bc33c9216e9ea079a6b3743671f7c2d768925619f090fbb1c0379",
+      "projection": "verbatim_source_code",
+      "export_sha256": "00e48347a50bc33c9216e9ea079a6b3743671f7c2d768925619f090fbb1c0379"
+    },
+    {
+      "path": "code/pdac_rsi_code/cycle.py",
+      "sha256": "ead694cdbb412cae14118144522cd9907446bbaa4adf710cf2d9cb7d9cc09e04",
+      "projection": "verbatim_source_code",
+      "export_sha256": "ead694cdbb412cae14118144522cd9907446bbaa4adf710cf2d9cb7d9cc09e04"
+    },
+    {
+      "path": "code/pdac_rsi_code/validate_pair.py",
+      "sha256": "78a5a70b16cc402ca27d8700068390518b9e6ab444b37ceb4ba29fc88cad981b",
+      "projection": "verbatim_source_code",
+      "export_sha256": "78a5a70b16cc402ca27d8700068390518b9e6ab444b37ceb4ba29fc88cad981b"
+    },
+    {
+      "path": "code/pdac_rsi_code/verification.py",
+      "sha256": "662a84bc3b5e7a54fe6cd1b00d5c39211ca058309249cd00d4b3e748620bd49b",
+      "projection": "verbatim_source_code",
+      "export_sha256": "662a84bc3b5e7a54fe6cd1b00d5c39211ca058309249cd00d4b3e748620bd49b"
+    },
+    {
+      "path": "code/pdac_rsi_code/core.py",
+      "sha256": "f5f37fe33ad628afc49ec5f7b56b1dae27ae98b22537d82375808c0f30aaa5e7",
+      "projection": "verbatim_source_code",
+      "export_sha256": "f5f37fe33ad628afc49ec5f7b56b1dae27ae98b22537d82375808c0f30aaa5e7"
+    },
+    {
+      "path": "code/pdac_rsi_code/actor.py",
+      "sha256": "e654158205bbbe2dfc2db00d8586639530998f7d1b7a1d18a8c6d70f602389ad",
+      "projection": "verbatim_source_code",
+      "export_sha256": "e654158205bbbe2dfc2db00d8586639530998f7d1b7a1d18a8c6d70f602389ad"
+    },
+    {
+      "path": "code/pdac_rsi_code/evolution.py",
+      "sha256": "f2268c47beda06d2575bda2f5ba3050d382dd1a2cdceca88196a984374206426",
+      "projection": "verbatim_source_code",
+      "export_sha256": "f2268c47beda06d2575bda2f5ba3050d382dd1a2cdceca88196a984374206426"
+    },
+    {
+      "path": "code/pdac_rsi_code/tests/test_runtime.py",
+      "sha256": "8d1dd91e9d300846b1199c0d6383476a30705cc9160d813eb8914ac70b7310fa",
+      "projection": "verbatim_source_code",
+      "export_sha256": "8d1dd91e9d300846b1199c0d6383476a30705cc9160d813eb8914ac70b7310fa"
+    },
+    {
+      "path": "code/clinical_judge/__init__.py",
+      "sha256": "c72fab895e69a5074a45ae6bb7ecbb14a808b9b274778b483105f30c02ddba21",
+      "projection": "verbatim_source_code",
+      "export_sha256": "c72fab895e69a5074a45ae6bb7ecbb14a808b9b274778b483105f30c02ddba21"
+    },
+    {
+      "path": "code/clinical_judge/client.py",
+      "sha256": "a73743b31655cf8c11c9050e916f7b35913de4bc9a1b5231537068bc28024bac",
+      "projection": "verbatim_source_code",
+      "export_sha256": "a73743b31655cf8c11c9050e916f7b35913de4bc9a1b5231537068bc28024bac"
+    },
+    {
+      "path": "code/clinical_judge/test_client.py",
+      "sha256": "846f86dfb122270b78336927847bb649d490c05f0b52083be8f084ad80c6abd5",
+      "projection": "verbatim_source_code",
+      "export_sha256": "846f86dfb122270b78336927847bb649d490c05f0b52083be8f084ad80c6abd5"
+    },
+    {
+      "path": "code/v3_clinical_round.py",
+      "sha256": "4d7e87b394446b7a48adf3acfdc62ce07a58e33db66dc8947f66303836084927",
+      "projection": "Private patient-specific prepare/screen functions and CLI dispatch omitted; retained shared probe, grading and generic helpers.",
+      "export_sha256": "8fdb56a4901cd0e7ddaf85dfc2ae0bcd2df58dd805dce464434ae5b413cb7da9"
+    },
+    {
+      "path": "code/v3_propose_round.py",
+      "sha256": "0605b7d9152c70e86d0cd02118bb9d654cab008926d05306452e5f294ae3db60",
+      "projection": "verbatim_source_code",
+      "export_sha256": "0605b7d9152c70e86d0cd02118bb9d654cab008926d05306452e5f294ae3db60"
+    },
+    {
+      "path": "code/v3_pair_review.py",
+      "sha256": "2a4bcc1fa44d9e46242db5125f89f7d2eb2886bab2a38901263199bf464110a2",
+      "projection": "verbatim_source_code",
+      "export_sha256": "2a4bcc1fa44d9e46242db5125f89f7d2eb2886bab2a38901263199bf464110a2"
+    },
+    {
+      "path": "code/v3_memory_ablation.py",
+      "sha256": "e12f51569029e8bdbf1fb235451cedd30639b5b9987eb97c8fdda25da5d7cb5d",
+      "projection": "verbatim_source_code",
+      "export_sha256": "e12f51569029e8bdbf1fb235451cedd30639b5b9987eb97c8fdda25da5d7cb5d"
+    },
+    {
+      "path": "code/v3_revision7_output6400.py",
+      "sha256": "8ea969614133af1bd2d9532dca8dc28881c21a433bdd5ab10e89ae9032d89c63",
+      "projection": "verbatim_source_code",
+      "export_sha256": "8ea969614133af1bd2d9532dca8dc28881c21a433bdd5ab10e89ae9032d89c63"
+    }
+  ],
+  "runtime_source_hash": "7bf6285a604e0847337ea7b4382b026da461035240b63360191ba2b08073733c",
+  "patient_records_included": false,
+  "raw_model_responses_included": false,
+  "credential_configuration_included": false,
+  "provenance": "Verbatim code and public aggregate projections from the external development experiment; version records retain generic strategy bundles only."
+}
