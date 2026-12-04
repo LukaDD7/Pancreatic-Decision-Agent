@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scope", choices=["new", "harness", "all"], default="new")
+    parser.add_argument("--scope", choices=["new", "harness", "all", "layer1"], default="new")
     parser.add_argument(
         "--report", type=Path, required=True, help="New receipt file; never overwritten"
     )
@@ -38,11 +38,17 @@ def main(argv=None):
             self.counts = Counter()
             self.subtest_counts = Counter()
             self.collected = 0
+            self.nodeids = []
+            self.reports = []
 
         def pytest_collection_finish(self, session):
             self.collected = len(session.items)
+            self.nodeids = [item.nodeid for item in session.items]
 
         def pytest_runtest_logreport(self, report):
+            self.reports.append({"nodeid":report.nodeid,"when":report.when,
+                "outcome":report.outcome,"subtest":hasattr(report,"context"),
+                "failure":str(report.longrepr) if report.failed else None})
             if hasattr(report, "context"):
                 self.subtest_counts[report.outcome] += 1
             elif report.when == "call":
@@ -56,16 +62,18 @@ def main(argv=None):
     if args.scope in {"harness", "all"}:
         selections.append("scripts/cohort_construction/p2_checkpoint_harness/tests")
     if args.scope == "all":
-        selections += [
-            "tests/sequential/test_layer1_boundaries.py",
-            "tests/sequential/test_research_transitions.py",
-        ]
+        selections = ["tests", "scripts/cohort_construction/p2_checkpoint_harness/tests",
+            "scripts/cohort_construction/p2_auto_checkpoint/tests"]
+    if args.scope == "layer1":
+        selections = ["scripts/cohort_construction/"+p+"/tests" for p in (
+            "p2_checkpoint_fhir","p2_fhir_replay","p2_checkpoint_packet","p2_relation_graph","p2_checkpoint_ready_pipeline")]
     original_get_code = importlib.machinery.SourceFileLoader.get_code
 
     def project_source_code(loader, fullname):
         path = Path(loader.path).absolute()
-        project_source = path.is_relative_to(root) and not path.is_relative_to(
-            root / ".venv"
+        project_source = path.is_relative_to(root) and not any(
+            path.is_relative_to(environment)
+            for environment in (root / ".venv", Path(sys.prefix).absolute())
         )
         if project_source or fullname.startswith("langgraph."):
             # Compile project sources without touching blocked legacy caches.
@@ -86,7 +94,7 @@ def main(argv=None):
 
         status = int(
             pytest.main(
-                ["-q", "--assert=plain", "--tb=short", *selections],
+                ["-q", "--assert=plain", "--tb=short", "-p", "no:cacheprovider", *selections],
                 plugins=[result],
             )
         )
@@ -98,14 +106,18 @@ def main(argv=None):
         *sorted(
             (
                 root
-                / "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1"
+                / "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1"
             ).rglob("SKILL.md")
         ),
-        root / "configs/pdac_decision_episode_rules.v1.json",
+        root / "configs/pdac_decision_episode_rules.v1.1.json",
         root
-        / "scripts/cohort_construction/p2_checkpoint_harness/run_episode_protocol.py",
+        / "scripts/cohort_construction/p2_checkpoint_harness/run_episode_live.py",
+        root
+        / "scripts/cohort_construction/p2_checkpoint_harness/audit_episode_live.py",
         Path(__file__).resolve(),
-        root / "tests/episode_construction/test_protocol.py",
+        *sorted((root / "tests/episode_construction").glob("*.py")),
+        *[root/p for p in ("pancreatic_agent/sequential/model_gateway.py","pancreatic_agent/sequential/persistence.py",
+            "scripts/cohort_construction/p2_checkpoint_harness/agent.py","scripts/cohort_construction/p2_checkpoint_harness/session.py")],
     ]
     receipt = {
         "classification": "ENGINEERING",
@@ -114,6 +126,8 @@ def main(argv=None):
         "python": platform.python_version(),
         "pytest": pytest.__version__,
         "collected": result.collected,
+        "nodeids": result.nodeids,
+        "test_reports": result.reports,
         "outcomes": dict(result.counts),
         "subtest_outcomes": dict(result.subtest_counts),
         "selections": selections,

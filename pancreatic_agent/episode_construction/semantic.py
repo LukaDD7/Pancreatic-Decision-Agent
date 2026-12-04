@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class SemanticModel(BaseModel):
@@ -88,22 +88,38 @@ class ClinicalContext(SemanticModel):
     trigger: Trigger
 
 
+class RuleApplication(SemanticModel):
+    rule_id: str | None = None
+    applicability: Literal["APPLIES", "PARTIAL", "UNCERTAIN", "UNCLASSIFIED"] = "UNCLASSIFIED"
+    reason: str = ""
+
+
+class DomainProjection(SemanticModel):
+    event_handle: str
+    opportunity_type: str = "UNKNOWN"
+    cp_origin: Literal["DOCUMENTED_MANAGEMENT", "RESEARCH_OPPORTUNITY", "UNRESOLVED"] = "UNRESOLVED"
+    clinical_phase: str = "UNKNOWN"
+    decision_domain: str = "UNKNOWN"
+    decision_question: str | None = None
+    rule_applications: list[RuleApplication] = Field(default_factory=list)
+    preacquisition_basis_status: Literal["SUPPORTED", "UNRESOLVED", "NOT_APPLICABLE"] = "UNRESOLVED"
+    citations: list[Citation] = Field(default_factory=list)
+    reason: str = ""
+    uncertainties: list[str] = Field(default_factory=list)
+
+
 class DecisionOpportunityTest(SemanticModel):
-    trigger_status: Literal["SUPPORTED", "UNCERTAIN", "UNSUPPORTED"]
-    decision_variable: str | None
+    opportunity_existence: Literal["EXISTS", "ABSENT", "UNKNOWN", "REVIEW_REQUIRED"] = "UNKNOWN"
+    trigger_status: Literal["SUPPORTED", "UNCERTAIN", "UNSUPPORTED", "UNKNOWN"] = "UNKNOWN"
+    decision_variable: str | None = None
     action_space_status: Literal[
-        "MULTIPLE_REASONABLE", "CONDITIONAL", "UNKNOWN", "NOT_APPLICABLE"
-    ]
-    reasonable_actions: list[str] = Field(default_factory=list)
-    distinctness: Literal[
-        "NEW_OPPORTUNITY",
-        "SAME_OPPORTUNITY",
-        "STRICT_DUPLICATE",
-        "CONTAINS",
-        "OVERLAPS",
-        "UNKNOWN",
-    ]
-    explanation: str = Field(min_length=1)
+        "SINGLE_IDENTIFIED", "MULTIPLE_IDENTIFIED", "CONDITIONAL",
+        "NOT_YET_ENUMERATED", "UNKNOWN", "NOT_APPLICABLE"
+    ] = "UNKNOWN"
+    reasonable_actions: list[str] = Field(default_factory=list,
+        description="Agent proposed actions; never physician Q2 Acceptable Action Set.")
+    distinctness: Literal["NEW", "SAME", "DUPLICATE", "CONTAINS", "OVERLAPS", "UNKNOWN"] = "UNKNOWN"
+    explanation: str = ""
 
 
 class CPAdjudication(SemanticModel):
@@ -116,14 +132,16 @@ class CPAdjudication(SemanticModel):
         "OUT_OF_SCOPE",
         "UNRESOLVED",
     ]
-    cp_origin: Literal["DOCUMENTED_MANAGEMENT", "RESEARCH_OPPORTUNITY", "UNRESOLVED"]
-    clinical_phase: str = "UNKNOWN"
-    decision_domain: str = "UNKNOWN"
-    problem_track: str | None = Field(
-        default=None, description="持续临床问题的语义身份；无依据时null。"
+    cp_origin: Literal["DOCUMENTED_MANAGEMENT", "RESEARCH_OPPORTUNITY", "UNRESOLVED"] = Field(
+        default="UNRESOLVED", description="可选修订；省略时沿用候选已有来源分类。"
     )
-    decision_question: str | None = None
-    trigger: Trigger
+    clinical_phase: str = Field(default="UNKNOWN", description="可选修订；省略沿用，明确UNKNOWN表示改为未定。")
+    decision_domain: str = Field(default="UNKNOWN", description="可选修订；省略沿用，明确UNKNOWN表示改为未定。")
+    problem_track: str | None = Field(
+        default=None, description="可选的临床问题描述提示；不是Track身份，身份由Lifecycle明确提议。"
+    )
+    decision_question: str | None = Field(default=None, description="可选修订；省略沿用，明确null表示问题未定。")
+    trigger: Trigger = Field(default_factory=Trigger, description="可选修订；省略沿用已提供触发，不要求重复抄写。")
     opportunity_test: DecisionOpportunityTest
     evidence_change_status: ChangeStatus = "UNKNOWN"
     management_change_status: ChangeStatus = "UNKNOWN"
@@ -133,34 +151,15 @@ class CPAdjudication(SemanticModel):
     reason: str = Field(min_length=1)
     uncertainties: list[str] = Field(default_factory=list)
 
-    @model_validator(mode="after")
-    def disposition_contract(self):
-        if self.semantic_disposition == "KEEP_CP":
-            test = self.opportunity_test
-            if (
-                self.cp_origin == "UNRESOLVED"
-                or not self.decision_question
-                or not test.decision_variable
-                or not self.trigger.citations
-                or test.trigger_status != "SUPPORTED"
-                or test.action_space_status
-                not in {"MULTIPLE_REASONABLE", "CONDITIONAL"}
-                or len(set(test.reasonable_actions)) < 2
-                or test.distinctness != "NEW_OPPORTUNITY"
-            ):
-                raise ValueError(
-                    "DEEP-C01: KEEP_CP requires all four opportunity tests"
-                )
-        if self.semantic_disposition in {"ATTACH_SUPPORT", "DUPLICATE_OF"} and (
-            not self.related_candidate_handle or not self.citations
-        ):
-            raise ValueError("DEEP-C02: explicit target and source basis required")
-        if (
-            self.semantic_disposition == "DUPLICATE_OF"
-            and self.opportunity_test.distinctness != "STRICT_DUPLICATE"
-        ):
-            raise ValueError("DEEP-C03: contains/overlaps are not strict duplicates")
-        return self
+
+
+class TrackProposal(SemanticModel):
+    track_handle: str = Field(description="Agent defined semantic problem identity within the proposed Episode.")
+    description: str
+    candidate_handles: list[str] = Field(default_factory=list)
+    status: Literal["SUPPORTED", "UNRESOLVED"] = "UNRESOLVED"
+    citations: list[Citation] = Field(default_factory=list)
+    reason: str = ""
 
 
 class LifecycleProposal(SemanticModel):
@@ -169,6 +168,7 @@ class LifecycleProposal(SemanticModel):
         "START", "CONTINUE", "CLOSE", "CENSOR", "REOPEN", "UNKNOWN"
     ]
     previous_boundary_handle: str | None = None
+    problem_tracks: list[TrackProposal] = Field(default_factory=list)
     candidate_relationships: list[str] = Field(
         default_factory=list, description="明确归入该尝试的机会句柄。"
     )
@@ -193,6 +193,9 @@ class RelationJudgment(SemanticModel):
     semantic_status: Literal["SUPPORTED", "INVALID", "UNRESOLVED"]
     ordering_status: Literal["SUPPORTED", "CONTRADICTED", "UNKNOWN"] = "UNKNOWN"
     dependency_status: Literal["USED", "AVAILABLE_ONLY", "NONE", "UNKNOWN"] = "UNKNOWN"
+    track_basis: Literal["SAME_TRACK", "CROSS_TRACK_DEPENDENCY", "DIFFERENT_TRACK", "UNKNOWN"] = "UNKNOWN"
+    track_explanation: str = ""
+    track_citations: list[Citation] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
     ordering_citations: list[Citation] = Field(default_factory=list)
     dependency_citations: list[Citation] = Field(default_factory=list)
@@ -210,5 +213,31 @@ class ModelCandidate(SemanticModel):
     problem_track: str | None
     trigger: Trigger
     evidence_summary: list[Citation]
+    semantic_disposition: str = "UNRESOLVED"
+    opportunity_test: DecisionOpportunityTest | None = None
+    adjudication_reason: str | None = None
+    related_candidate_handle: str | None = None
+    comparator_candidate_handle: str | None = None
     candidate_relationships: list[dict] = Field(default_factory=list)
     uncertainties: list[str] = Field(default_factory=list)
+    rule_applications: list[RuleApplication] = Field(default_factory=list)
+
+
+class SourceInventoryAssessment(SemanticModel):
+    observation: str
+    coverage_limits: list[str] = Field(default_factory=list)
+    recommended_queries: list[str] = Field(default_factory=list)
+
+
+class TemporalAssessment(SemanticModel):
+    candidate_handle: str
+    time_status: Literal["UNRESOLVED", "REVIEW_REQUIRED", "EVIDENCE_IDENTIFIED"] = "UNRESOLVED"
+    citations: list[Citation] = Field(default_factory=list)
+    reason: str
+
+
+class MaterialProposal(SemanticModel):
+    candidate_handle: str
+    proposed_source_handles: list[str] = Field(default_factory=list)
+    masking_questions: list[str] = Field(default_factory=list)
+    reason: str

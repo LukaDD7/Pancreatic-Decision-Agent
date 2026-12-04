@@ -1,0 +1,139 @@
+{
+  "$defs": {
+    "BoundAnchor": {
+      "additionalProperties": false,
+      "properties": {
+        "anchor_id": {
+          "title": "Anchor Id",
+          "type": "string"
+        },
+        "patient_id": {
+          "title": "Patient Id",
+          "type": "string"
+        },
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "source_version": {
+          "title": "Source Version",
+          "type": "string"
+        },
+        "source_sha256": {
+          "title": "Source Sha256",
+          "type": "string"
+        },
+        "coordinate_unit": {
+          "const": "UNICODE_CODEPOINT",
+          "default": "UNICODE_CODEPOINT",
+          "title": "Coordinate Unit",
+          "type": "string"
+        },
+        "start": {
+          "title": "Start",
+          "type": "integer"
+        },
+        "end": {
+          "title": "End",
+          "type": "integer"
+        },
+        "exact_quote": {
+          "title": "Exact Quote",
+          "type": "string"
+        }
+      },
+      "required": [
+        "anchor_id",
+        "patient_id",
+        "source_id",
+        "source_version",
+        "source_sha256",
+        "start",
+        "end",
+        "exact_quote"
+      ],
+      "title": "BoundAnchor",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "status": {
+      "default": "UNKNOWN",
+      "enum": [
+        "VERIFIED",
+        "UNKNOWN",
+        "REVIEW_REQUIRED"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "value": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Value"
+    },
+    "precision": {
+      "default": "UNKNOWN",
+      "enum": [
+        "SECOND",
+        "MINUTE",
+        "DAY",
+        "MONTH",
+        "UNKNOWN"
+      ],
+      "title": "Precision",
+      "type": "string"
+    },
+    "role": {
+      "enum": [
+        "CLINICAL_AVAILABLE",
+        "DECISION_BOUNDARY",
+        "ACQUISITION"
+      ],
+      "title": "Role",
+      "type": "string"
+    },
+    "verification_origin": {
+      "default": "MISSING",
+      "enum": [
+        "SYNTHETIC_CONTROL",
+        "INDEPENDENT_SOURCE_REVIEW",
+        "MISSING"
+      ],
+      "title": "Verification Origin",
+      "type": "string"
+    },
+    "basis": {
+      "default": "MISSING",
+      "title": "Basis",
+      "type": "string"
+    },
+    "supporting_source_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Supporting Source Ids",
+      "type": "array"
+    },
+    "supporting_anchors": {
+      "items": {
+        "$ref": "#/$defs/BoundAnchor"
+      },
+      "title": "Supporting Anchors",
+      "type": "array"
+    }
+  },
+  "required": [
+    "role"
+  ],
+  "title": "VerifiedTime",
+  "type": "object"
+}

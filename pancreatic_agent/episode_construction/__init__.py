@@ -1,4 +1,4 @@
-"""Versioned, offline Episode Construction; no model transport is imported here."""
+"""Agent-centric Episode construction with deterministic source binding."""
 
-PROTOCOL_VERSION = "PDAC_DECISION_EPISODE_PROTOCOL_v1.0"
-SCHEMA_VERSION = "1.0.0"
+PROTOCOL_VERSION = "PDAC_DECISION_EPISODE_PROTOCOL_v1.1"
+SCHEMA_VERSION = "1.1.0"

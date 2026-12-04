@@ -7,7 +7,7 @@ import json
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
 from . import PROTOCOL_VERSION, SCHEMA_VERSION
 from .semantic import CPAdjudication, DiscoveryStatement, Trigger
@@ -151,6 +151,8 @@ class Opportunity(RuntimeModel):
     semantic_disposition: str = "UNRESOLVED"
     agent_semantic_status: str = "MISSING"
     adjudication: CPAdjudication | None = None
+    semantic_review_status: str = "REVIEW_REQUIRED"
+    rule_applications: list[dict] = Field(default_factory=list)
     evidence_change_status: str = "UNKNOWN"
     management_change_status: str = "UNKNOWN"
     boundary: VerifiedTime = Field(
@@ -162,13 +164,22 @@ class Opportunity(RuntimeModel):
     independent_clinical: Literal["MISSING"] = "MISSING"
     migration: list[dict] = Field(default_factory=list)
 
+    @field_serializer("adjudication")
+    def preserve_adjudication_presence(self, proposal):
+        # Omitted revision fields inherit candidate values. Serializing defaults
+        # would falsely turn inheritance into an explicit Agent revision.
+        return proposal.model_dump(mode="json", exclude_unset=True) if proposal else None
+
 
 class RecordedResponse(RuntimeModel):
-    stage: Literal["discovery", "cp-adjudication", "episode-lifecycle", "transition"]
+    stage: Literal["source-inventory", "discovery", "domain-projection", "cp-adjudication", "episode-lifecycle", "transition", "temporal-eligibility", "research-material-projection"]
     response_text: str = Field(
-        description="原始录制响应字节的UTF-8文本；不由程序重写。"
+        description="阶段数组；representation区分原始录制数组与适配后的Live条目，Gateway另存原始模型message.content文本。"
     )
-    origin: Literal["RECORDED_AGENT", "SYNTHETIC", "HISTORICAL_IMPORT"]
+    representation: Literal["RAW_RECORDED_ARRAY", "ADAPTER_NORMALIZED_STAGE_ITEMS"] = "RAW_RECORDED_ARRAY"
+    source_calls: list[dict] = Field(default_factory=list)
+    normalized_input_sha256: str | None = None
+    origin: Literal["LIVE_MODEL", "RECORDED_AGENT", "SYNTHETIC", "HISTORICAL_IMPORT"]
     model: str = "MISSING"
     prompt_sha256: str = "MISSING"
     run_id: str = "MISSING"

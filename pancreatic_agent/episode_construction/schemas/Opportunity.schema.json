@@ -75,6 +75,8 @@
           "type": "string"
         },
         "cp_origin": {
+          "default": "UNRESOLVED",
+          "description": "可选修订；省略时沿用候选已有来源分类。",
           "enum": [
             "DOCUMENTED_MANAGEMENT",
             "RESEARCH_OPPORTUNITY",
@@ -85,11 +87,13 @@
         },
         "clinical_phase": {
           "default": "UNKNOWN",
+          "description": "可选修订；省略沿用，明确UNKNOWN表示改为未定。",
           "title": "Clinical Phase",
           "type": "string"
         },
         "decision_domain": {
           "default": "UNKNOWN",
+          "description": "可选修订；省略沿用，明确UNKNOWN表示改为未定。",
           "title": "Decision Domain",
           "type": "string"
         },
@@ -103,7 +107,7 @@
             }
           ],
           "default": null,
-          "description": "持续临床问题的语义身份；无依据时null。",
+          "description": "可选的临床问题描述提示；不是Track身份，身份由Lifecycle明确提议。",
           "title": "Problem Track"
         },
         "decision_question": {
@@ -116,10 +120,12 @@
             }
           ],
           "default": null,
+          "description": "可选修订；省略沿用，明确null表示问题未定。",
           "title": "Decision Question"
         },
         "trigger": {
-          "$ref": "#/$defs/Trigger"
+          "$ref": "#/$defs/Trigger",
+          "description": "可选修订；省略沿用已提供触发，不要求重复抄写。"
         },
         "opportunity_test": {
           "$ref": "#/$defs/DecisionOpportunityTest"
@@ -195,8 +201,6 @@
       "required": [
         "candidate_handle",
         "semantic_disposition",
-        "cp_origin",
-        "trigger",
         "opportunity_test",
         "reason"
       ],
@@ -242,11 +246,24 @@
     "DecisionOpportunityTest": {
       "additionalProperties": false,
       "properties": {
+        "opportunity_existence": {
+          "default": "UNKNOWN",
+          "enum": [
+            "EXISTS",
+            "ABSENT",
+            "UNKNOWN",
+            "REVIEW_REQUIRED"
+          ],
+          "title": "Opportunity Existence",
+          "type": "string"
+        },
         "trigger_status": {
+          "default": "UNKNOWN",
           "enum": [
             "SUPPORTED",
             "UNCERTAIN",
-            "UNSUPPORTED"
+            "UNSUPPORTED",
+            "UNKNOWN"
           ],
           "title": "Trigger Status",
           "type": "string"
@@ -260,12 +277,16 @@
               "type": "null"
             }
           ],
+          "default": null,
           "title": "Decision Variable"
         },
         "action_space_status": {
+          "default": "UNKNOWN",
           "enum": [
-            "MULTIPLE_REASONABLE",
+            "SINGLE_IDENTIFIED",
+            "MULTIPLE_IDENTIFIED",
             "CONDITIONAL",
+            "NOT_YET_ENUMERATED",
             "UNKNOWN",
             "NOT_APPLICABLE"
           ],
@@ -273,6 +294,7 @@
           "type": "string"
         },
         "reasonable_actions": {
+          "description": "Agent proposed actions; never physician Q2 Acceptable Action Set.",
           "items": {
             "type": "string"
           },
@@ -280,10 +302,11 @@
           "type": "array"
         },
         "distinctness": {
+          "default": "UNKNOWN",
           "enum": [
-            "NEW_OPPORTUNITY",
-            "SAME_OPPORTUNITY",
-            "STRICT_DUPLICATE",
+            "NEW",
+            "SAME",
+            "DUPLICATE",
             "CONTAINS",
             "OVERLAPS",
             "UNKNOWN"
@@ -292,18 +315,11 @@
           "type": "string"
         },
         "explanation": {
-          "minLength": 1,
+          "default": "",
           "title": "Explanation",
           "type": "string"
         }
       },
-      "required": [
-        "trigger_status",
-        "decision_variable",
-        "action_space_status",
-        "distinctness",
-        "explanation"
-      ],
       "title": "DecisionOpportunityTest",
       "type": "object"
     },
@@ -575,6 +591,19 @@
         }
       ],
       "default": null
+    },
+    "semantic_review_status": {
+      "default": "REVIEW_REQUIRED",
+      "title": "Semantic Review Status",
+      "type": "string"
+    },
+    "rule_applications": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Rule Applications",
+      "type": "array"
     },
     "evidence_change_status": {
       "default": "UNKNOWN",

@@ -128,13 +128,28 @@ def response(stage, rows, **kw):
 
 
 def inputs(sources, rows, **kw):
-    return ConstructionInput(
-        patient_alias=ALIAS,
-        data_origin="SYNTHETIC",
-        sources=sources,
-        responses=[response("discovery", rows), *kw.pop("responses", [])],
-        **kw,
-    )
+    # Explicit synthetic semantic outputs replace the frozen keyword projector.
+    # These fixture choices are never imported by the production registry.
+    from pancreatic_agent.episode_construction.pipeline import bind_discovery
+    from pancreatic_agent.episode_construction.semantic import DiscoveryStatement
+    binding=SourceBinding(ALIAS,sources)
+    events=bind_discovery([DiscoveryStatement.model_validate(r) for r in rows],binding,[])
+    projections=[]
+    for e in events:
+        r=e.semantic
+        kinds=["MANAGEMENT_REASSESSMENT"]
+        if r.event_kind=="DIAGNOSTIC_EVIDENCE":kinds=["AFTER_EVIDENCE_ARRIVAL"]
+        if r.clinical_phase=="INITIAL_STAGING":kinds=["BEFORE_ACQUISITION"]
+        for kind in kinds:
+            projections.append({"event_handle":e.candidate_handle,"opportunity_type":kind,
+                "clinical_phase":r.clinical_phase,"decision_domain":"RESTAGING" if r.clinical_phase in {"POST_NAT","NAT_REASSESSMENT"} else "DIAGNOSTIC_STAGING",
+                "cp_origin":"RESEARCH_OPPORTUNITY","decision_question":r.decision_question,
+                "preacquisition_basis_status":"SUPPORTED" if r.event_kind=="CONDITIONAL_PLAN" else "UNRESOLVED",
+                "citations":[c.model_dump(mode="json") for c in r.citations]})
+    extra=kw.pop("responses",[])
+    if any(r.stage=="domain-projection" for r in extra) or kw.get("clinical_context"):projections=[]
+    return ConstructionInput(patient_alias=ALIAS,data_origin="SYNTHETIC",sources=sources,
+        responses=[response("discovery",rows),response("domain-projection",projections),*extra],**kw)
 
 
 def choose(result, quote, *, kind=None, domain=None):
@@ -164,11 +179,12 @@ def keep(candidate, *, track="current-treatment", domain=None, comparator=None):
         or "Is the current plan appropriate?",
         "trigger": candidate["trigger"],
         "opportunity_test": {
+            "opportunity_existence": "EXISTS",
             "trigger_status": "SUPPORTED",
             "decision_variable": "Continuation/timing",
-            "action_space_status": "MULTIPLE_REASONABLE",
+            "action_space_status": "MULTIPLE_IDENTIFIED",
             "reasonable_actions": ["Continue under conditions", "Pause and reassess"],
-            "distinctness": "NEW_OPPORTUNITY",
+            "distinctness": "NEW",
             "explanation": "Independent source-backed reassessment in fixture",
         },
         "evidence_change_status": "UNCHANGED",
@@ -177,6 +193,128 @@ def keep(candidate, *, track="current-treatment", domain=None, comparator=None):
         "reason": "Scripted four-part test passed",
         "comparator_candidate_handle": comparator,
     }
+
+
+@pytest.mark.parametrize('status,actions',[
+    ('SINGLE_IDENTIFIED',['Continue']),('NOT_YET_ENUMERATED',[]),
+    ('CONDITIONAL',['Resume if recovered']),('UNKNOWN',[])])
+def test_revision_single_or_unenumerated_actions_keep_cp(registry,status,actions):
+    """EP11-SEM-001: number of actions does not determine existence."""
+    sources=[source('Treatment requires review.')]
+    rows=[statement(sources,sources[0].text)]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    cp=base['opportunities'][0];proposal=keep(cp)
+    proposal['opportunity_test'].update(action_space_status=status,reasonable_actions=actions)
+    result=run_construction(inputs(sources,rows,responses=[response('cp-adjudication',[proposal])]),registry=registry)
+    assert result['opportunities'][0]['semantic_disposition']=='KEEP_CP'
+    assert result['opportunities'][0]['adjudication']['opportunity_test']['reasonable_actions']==actions
+
+
+@pytest.mark.parametrize('revision', [None, 'UNKNOWN', 'CHANGED'])
+def test_revision_cp_omission_preserves_prior_semantics_and_explicit_changes(registry, revision):
+    """EP11-SEM-015: omission is inheritance, never a model claim of unknown."""
+    sources=[source('Reassess current treatment.')]
+    rows=[statement(sources,sources[0].text,phase='NAT_REASSESSMENT',question='Resume treatment?')]
+    before=run_construction(inputs(sources,rows),registry=registry)['opportunities'][0]
+    proposal={'candidate_handle':before['candidate_handle'],'semantic_disposition':'KEEP_CP',
+        'opportunity_test':{'opportunity_existence':'EXISTS','trigger_status':'SUPPORTED'},
+        'reason':'Independent synthetic reassessment.'}
+    inherited=('cp_origin','clinical_phase','decision_domain','decision_question','trigger')
+    if revision=='UNKNOWN':
+        proposal.update(cp_origin='UNRESOLVED',clinical_phase='UNKNOWN',decision_domain='UNKNOWN',
+            decision_question=None,trigger={'trigger_type':'UNKNOWN'})
+    elif revision=='CHANGED':
+        proposal.update(clinical_phase='REVISED_PHASE',decision_domain='REVISED_DOMAIN',
+            decision_question='Revise timing?')
+    result=run_construction(inputs(sources,rows,responses=[response('cp-adjudication',[proposal])]),registry=registry)
+    after=result['opportunities'][0]
+    assert after['semantic_disposition']=='KEEP_CP' and after['mechanical_receipt']['status']=='PASS'
+    if revision is None:
+        assert all(after[k]==before[k] for k in inherited)
+        assert all(k not in after['adjudication'] for k in inherited)
+    elif revision=='UNKNOWN':
+        assert [after[k] for k in inherited[:4]]==['UNRESOLVED','UNKNOWN','UNKNOWN',None]
+        assert after['trigger']['trigger_type']=='UNKNOWN'
+        assert after['adjudication']['decision_question'] is None
+    else:
+        assert after['clinical_phase']=='REVISED_PHASE' and after['decision_domain']=='REVISED_DOMAIN'
+        assert after['decision_question']=='Revise timing?'
+        assert after['trigger']==before['trigger'] and after['cp_origin']==before['cp_origin']
+
+
+def test_revision_discovery_optional_hints_preserve_original_event(registry):
+    """EP11-SEM-002: no final phase/domain/question required in Discovery."""
+    sources=[source('Patient condition changed.')]
+    minimal={'citations':[{'source_handle':SourceBinding(ALIAS,sources).handle('S0'),
+        'quote':sources[0].text}],'event_kind':'CLINICAL_STATUS_CHANGE','scope':'UNCERTAIN','reason':'Needs further review'}
+    result=run_construction(ConstructionInput(patient_alias=ALIAS,data_origin='SYNTHETIC',sources=sources,
+        responses=[response('discovery',[minimal])]),registry=registry)
+    assert len(result['discovery'])==len(result['opportunities'])==1
+    assert result['discovery'][0]['semantic']['clinical_phase']=='UNKNOWN'
+    assert result['opportunities'][0]['semantic_disposition']=='UNRESOLVED'
+
+
+def test_revision_unresolved_and_out_of_scope_membership_remain_proposed(registry):
+    """EP11-SEM-007: only the positive KEEP control is a retained member."""
+    quotes=['Goal active.','Unresolved review.','Outside scope.','Kept review.']
+    sources=[source(' '.join(quotes))];rows=[statement(sources,q) for q in quotes]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    cps=[choose(base,q) for q in quotes[1:]]
+    judgments=[keep(c) for c in cps]
+    judgments[0]['semantic_disposition']='UNRESOLVED'
+    judgments[1]['semantic_disposition']='OUT_OF_SCOPE'
+    event=next(e for e in base['discovery'] if e['semantic']['citations'][0]['quote']==quotes[0])
+    proposal=lifecycle(event['candidate_handle'],'START',rows[0]['citations'][0],members=[c['candidate_handle'] for c in cps])
+    result=run_construction(inputs(sources,rows,responses=[response('cp-adjudication',judgments),
+        response('episode-lifecycle',[proposal])]),registry=registry)
+    episode=result['episodes'][0]
+    assert episode['member_candidate_handles']==[cps[2]['candidate_handle']]
+    assert [a['association_status'] for a in episode['proposed_associations']]==[
+        'PROPOSED_ONLY','PROPOSED_ONLY','RETAINED_AGENT_PROVISIONAL']
+
+
+def test_revision_cross_episode_relation_is_auxiliary_not_transition(registry):
+    """EP11-SEM-010: same question/track label cannot bridge attempts."""
+    quotes=['First goal active.','Goal ended.','New goal active.']
+    sources=[source(' '.join(quotes))];rows=[statement(sources,q) for q in quotes]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    left,right=choose(base,quotes[0]),choose(base,quotes[2])
+    events=[next(e['candidate_handle'] for e in base['discovery'] if e['semantic']['citations'][0]['quote']==q) for q in quotes]
+    proposals=[lifecycle(events[0],'START',rows[0]['citations'][0],members=[left['candidate_handle']]),
+        lifecycle(events[1],'CLOSE',rows[1]['citations'][0],prev=events[0]),
+        lifecycle(events[2],'REOPEN',rows[2]['citations'][0],prev=events[1],members=[right['candidate_handle']])]
+    for p,c in [(proposals[0],left),(proposals[2],right)]:
+        p['problem_tracks']=[dict(track_handle='same-label',description='Same question',status='SUPPORTED',
+            candidate_handles=[c['candidate_handle']],citations=p['citations'])]
+    rel=relation(left,right,rows[2]['citations'][0]);rel['track_basis']='SAME_TRACK'
+    result=run_construction(inputs(sources,rows,responses=[response('cp-adjudication',[keep(left),keep(right)]),
+        response('episode-lifecycle',proposals),response('transition',[rel])]),registry=registry)
+    assert len(result['episodes'])==2 and len(result['relations'])==1
+    assert 'DIFFERENT_OR_UNKNOWN_EPISODE' in result['relations'][0]['blockers']
+    assert result['relations'][0]['research_definition_status']=='NOT_ESTABLISHED'
+
+
+def test_revision_temporal_and_material_proposals_reach_consumer_without_release(registry):
+    """EP11-LIVE-013: proposals have a bound consumer, not release authority."""
+    sources=[source('Review with uncertain availability.',unknown=True)]
+    rows=[statement(sources,sources[0].text)]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    cp=base['opportunities'][0];cite=rows[0]['citations'][0]
+    temporal=dict(candidate_handle=cp['candidate_handle'],time_status='EVIDENCE_IDENTIFIED',
+        citations=[cite],reason='Agent proposes a time clue; no independent clock verification.')
+    material=dict(candidate_handle=cp['candidate_handle'],proposed_source_handles=[cite['source_handle']],
+        masking_questions=['Check later evidence before release.'],reason='Source proposal only.')
+    result=run_construction(inputs(sources,rows,responses=[response('cp-adjudication',[keep(cp)]),
+        response('temporal-eligibility',[temporal,{**temporal,'candidate_handle':'missing'}]),
+        response('research-material-projection',[material,{**material,'candidate_handle':'missing'}])]),registry=registry)
+    m=result['materials'][0]
+    from pancreatic_agent.episode_construction.semantic import TemporalAssessment,MaterialProposal
+    assert m['agent_temporal_proposals']==[TemporalAssessment.model_validate(temporal).model_dump(mode='json')]
+    assert m['agent_source_selection_proposals']==[MaterialProposal.model_validate(material).model_dump(mode='json')]
+    assert m['proposal_consumer']=='RESEARCHER_MATERIAL_REVIEW_QUEUE_NOT_DOCTOR_RELEASE'
+    assert m['temporal_status']=='REVIEW_REQUIRED' and not m['doctor_release']
+    assert m['researcher_temporal_preview']==[]
+    assert len([i for i in result['issues'] if i.get('code','').startswith('DEEP-H01')])==2
 
 
 def lifecycle(handle, operation, citation, *, prev=None, members=(), basis=None):
@@ -251,7 +389,7 @@ def test_deep_t01_repeated_plan_sources_are_not_string_merged(registry):
         semantic_disposition="DUPLICATE_OF",
         related_candidate_handle=left["candidate_handle"],
     )
-    duplicate["opportunity_test"]["distinctness"] = "STRICT_DUPLICATE"
+    duplicate["opportunity_test"]["distinctness"] = "DUPLICATE"
     revised = run_construction(
         inputs(
             sources,
@@ -290,8 +428,12 @@ def test_deep_t02_composite_and_component_remain_distinct(registry):
     bad["semantic_disposition"] = "DUPLICATE_OF"
     bad["related_candidate_handle"] = a["candidate_handle"]
     bad["opportunity_test"]["distinctness"] = "CONTAINS"
-    with pytest.raises(ValidationError, match="strict duplicates"):
-        CPAdjudication.model_validate(bad)
+    # Distinctness is an independent semantic judgment, not a schema gate.
+    assert CPAdjudication.model_validate(bad).opportunity_test.distinctness == "CONTAINS"
+    kept=[keep(a),keep(b)]
+    kept[1]["opportunity_test"]["distinctness"]="CONTAINS"
+    both=run_construction(inputs(sources,rows,responses=[response("cp-adjudication",kept)]),registry=registry)
+    assert sum(c["semantic_disposition"]=="KEEP_CP" for c in both["opportunities"])==2
 
 
 def test_deep_t03_one_episode_multiple_domains(registry):
@@ -313,6 +455,8 @@ def test_deep_t03_one_episode_multiple_domains(registry):
         rows[0]["citations"][0],
         members=[a["candidate_handle"], b["candidate_handle"]],
     )
+    start["problem_tracks"]=[{"track_handle":name,"description":name,"candidate_handles":[c["candidate_handle"]],
+        "status":"SUPPORTED","citations":c["trigger"]["citations"]} for name,c in [("vessels",a),("fitness",b)]]
     result = run_construction(
         inputs(
             sources,
@@ -375,7 +519,8 @@ def test_deep_t05_negative_arrival_needs_question_or_milestone(registry):
         "trigger": {**row["trigger"], "signals": []},
     }
     context = run_construction(inputs(sources, [report_only]), registry=registry)
-    assert context["opportunities"] == [] and len(context["clinical_evidence"]) == 1
+    assert len(context["opportunities"]) == 1 and len(context["clinical_evidence"]) == 1
+    assert context["opportunities"][0]["semantic_disposition"]=="UNRESOLVED"
 
 
 def test_deep_t06_planned_nat_reassessment_without_tests(registry):
@@ -663,9 +808,7 @@ def test_same_track_comparator_search_does_not_choose_global_nearest(registry):
     last = next(
         c for c in candidates if c["candidate_handle"] == a2["candidate_handle"]
     )
-    assert last["candidate_relationships"] == [
-        {"candidate_handle": a1["candidate_handle"], "ordering_status": "EARLIER"}
-    ]
+    assert last["candidate_relationships"] == []  # no explicit Episode/Track grouping
     assert not any(i.get("code", "").startswith("DEEP-C12") for i in result["issues"])
 
 
@@ -708,6 +851,8 @@ def test_no_evidence_increment_transition_and_no_qualification_grant(registry):
             rows,
             responses=[
                 response("cp-adjudication", [keep(a), keep(b)]),
+                response("episode-lifecycle", [{**lifecycle(a["candidate_handle"],"START",rows[0]["citations"][0],members=[a["candidate_handle"],b["candidate_handle"]]),
+                    "problem_tracks":[{"track_handle":"treatment","description":"treatment adjustment","candidate_handles":[a["candidate_handle"],b["candidate_handle"]],"status":"SUPPORTED","citations":rows[0]["citations"]}]}]),
                 response("transition", [relation(a, b, rows[1]["citations"][0])]),
             ],
             checkpoint_boundaries={
@@ -786,11 +931,12 @@ def test_model_payload_runtime_fields_blocked_and_stage_skills_loaded(
         inputs(sources, [statement(sources, "Review.")]), registry=registry
     )
     assert_model_surface(result["model_inputs"])
-    assert len(result["stage_receipts"]) == 4
+    assert len(result["stage_receipts"]) == 8
     assert all(
-        r["loaded"]
+        not r["loaded"]
+        and not r["injected"]
         and r["registry_sha256"] == registry.sha256
-        and r["skill_version"] == "1.0.0"
+        and r["skill_version"] == ("1.1.2" if r["stage"] == "cp-adjudication" else "1.1.1")
         for r in result["stage_receipts"]
     )
     assert all(
@@ -811,7 +957,7 @@ def test_model_payload_runtime_fields_blocked_and_stage_skills_loaded(
     skill = tmp_path / "skills/discovery/SKILL.md"
     skill.write_text(
         skill.read_text().replace(
-            "rule_registry_version: 1.0.0", "rule_registry_version: 0.0.0"
+            "rule_registry_version: 1.1.0", "rule_registry_version: 0.0.0"
         )
     )
     with pytest.raises(ValueError, match="mismatch"):
@@ -939,16 +1085,12 @@ def test_contextual_questions_in_same_domain_are_not_program_merged(registry):
     handle = initial["discovery"][0]["candidate_handle"]
     contexts = [
         {
-            "candidate_handle": handle,
+            "event_handle": handle,
+            "opportunity_type": "MANAGEMENT_REASSESSMENT",
             "clinical_phase": "POST_NAT",
             "decision_domain": "RESTAGING",
             "decision_question": question,
-            "trigger": {
-                "trigger_type": "PLANNED_REASSESSMENT",
-                "description": question,
-                "signals": ["PLANNED_NAT_REASSESSMENT"],
-                "citations": row["citations"],
-            },
+            "citations": row["citations"],
         }
         for question in [
             "Is the anatomy reassessable?",
@@ -979,12 +1121,17 @@ def test_duplicate_identity_cannot_cross_mechanically_blocked_intermediate(regis
             semantic_disposition="DUPLICATE_OF",
             related_candidate_handle=target["candidate_handle"],
         )
-        verdict["opportunity_test"]["distinctness"] = "STRICT_DUPLICATE"
+        verdict["opportunity_test"]["distinctness"] = "DUPLICATE"
     times = {
         a["candidate_handle"]: timepoint(9),
         b["candidate_handle"]: timepoint(10),
         c["candidate_handle"]: timepoint(11),
     }
+    # A comparator disagreement no longer invalidates the CP. Use a real
+    # integrity defect to test that duplicate identity cannot cross a broken
+    # source binding, and retain the valid comparator as the counterfactual.
+    valid_citations = middle["citations"]
+    middle["citations"] = [{**valid_citations[0], "quote": "Absent from source."}]
     blocked = run_construction(
         inputs(
             sources,
@@ -1003,7 +1150,7 @@ def test_duplicate_identity_cannot_cross_mechanically_blocked_intermediate(regis
         )["mechanical_receipt"]["status"]
         == "FAIL"
     )
-    middle["comparator_candidate_handle"] = None
+    middle["citations"] = valid_citations
     control = run_construction(
         inputs(
             sources,
@@ -1280,7 +1427,7 @@ def test_conflicting_membership_cannot_close_new_attempt(registry):
         ),
     ]
     result = run_construction(
-        inputs(sources, rows, responses=[response("episode-lifecycle", proposals)]),
+        inputs(sources, rows, responses=[response("cp-adjudication",[keep(choose(base,quotes[0]))]), response("episode-lifecycle", proposals)]),
         registry=registry,
     )
     assert [e["lifecycle_status"] for e in result["episodes"]] == ["CLOSED", "OPEN"]
@@ -1298,6 +1445,7 @@ def test_export_hash_domains_do_not_masquerade_as_original_bytes(tmp_path):
     assert domain["upstream_bytes_verification"] == "MISSING_NOT_RECONSTRUCTED"
     assert src.text_sha256 == hashlib.sha256(masked.encode()).hexdigest()
     assert domain["upstream_claimed_body_sha256"] == upstream_sha
+
     binding = SourceBinding(ALIAS, [src])
     start = masked.index("Review.")
     anchor = {
@@ -1326,3 +1474,118 @@ def test_export_hash_domains_do_not_masquerade_as_original_bytes(tmp_path):
             text=masked,
             text_sha256=upstream_sha,
         )
+
+def test_revision_track_identity_survives_boundary_rows_and_preserves_disagreement(registry):
+    sources=[source("Goal activated. Reassess treatment.")]
+    rows=[statement(sources,q) for q in ("Goal activated.","Reassess treatment.")]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    left,right=[choose(base,q) for q in ("Goal activated.","Reassess treatment.")]
+    proposals=[lifecycle(left['candidate_handle'],'START',rows[0]['citations'][0],members=[left['candidate_handle']]),
+        lifecycle(right['candidate_handle'],'CONTINUE',rows[1]['citations'][0],prev=left['candidate_handle'],members=[right['candidate_handle']])]
+    for p,c,r in zip(proposals,(left,right),rows):
+        p['problem_tracks']=[dict(track_handle='T1',description='Same continuing clinical question',
+            candidate_handles=[c['candidate_handle']],status='SUPPORTED',citations=r['citations'],reason='Explicit semantic grouping')]
+    link=relation(left,right,rows[1]['citations'][0]);link['track_basis']='SAME_TRACK'
+    def run(link):
+        return run_construction(inputs(sources,rows,responses=[response('cp-adjudication',[keep(left),keep(right)]),
+            response('episode-lifecycle',proposals),response('transition',[link])]),registry=registry)
+    result=run(link)
+    tracks=result['episodes'][0]['problem_tracks']
+    assert len(tracks)==1 and len(tracks[0]['member_candidate_handles'])==2
+    assert len(tracks[0]['proposal_history'])==2
+    assert result['relations'][0]['research_definition_status']=='CANDIDATE_SUPPORTED'
+    conflict=run({**link,'track_basis':'DIFFERENT_TRACK'})
+    assert conflict['relations'][0]['research_definition_status']=='NOT_ESTABLISHED'
+    assert 'TRACK_SEMANTIC_DISAGREEMENT' in conflict['relations'][0]['blockers']
+    assert len(conflict['relations'])==1
+
+
+def test_revision_related_target_failure_is_local_to_relation(registry):
+    sources=[source('Review current therapy.')]
+    rows=[statement(sources,sources[0].text)]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    candidate=choose(base,sources[0].text)
+    adjudication=keep(candidate)
+    adjudication['related_candidate_handle']='unresolved-target'
+    adjudication['opportunity_test']['distinctness']='CONTAINS'
+    result=run_construction(inputs(sources,rows,responses=[response('cp-adjudication',[adjudication]),
+        response('episode-lifecycle',[lifecycle(candidate['candidate_handle'],'START',rows[0]['citations'][0],members=[candidate['candidate_handle']])])]),registry=registry)
+    cp=result['opportunities'][0]
+    assert cp['semantic_disposition']=='KEEP_CP' and cp['mechanical_receipt']['status']=='PASS'
+    assert len(result['episodes'][0]['member_candidate_handles'])==1
+    assert any('DEEP-C09' in r['code'] for r in result['issues'])
+
+
+def test_revision_unknown_rule_preserves_each_distinct_source_question(registry):
+    sources=[source('Reassess therapy and tolerability.')]
+    rows=[statement(sources,sources[0].text)]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    event=base['discovery'][0]['candidate_handle']
+    a=dict(event_handle=event,opportunity_type='MANAGEMENT_REASSESSMENT',decision_question='Question A',citations=rows[0]['citations'])
+    b={**a,'decision_question':'Question B','rule_applications':[dict(rule_id='UNKNOWN_RULE',applicability='UNCERTAIN',reason='uncertain mapping')]}
+    result=run_construction(inputs(sources,rows,responses=[response('domain-projection',[a,b])]),registry=registry)
+    assert {c['decision_question'] for c in result['opportunities']}=={'Question A','Question B'}
+    assert 'UNRESOLVED_RULE_REFERENCE' in next(c for c in result['opportunities'] if c['decision_question']=='Question B')['uncertainties']
+
+
+def test_revision_same_question_different_original_contexts_reach_adjudication(registry):
+    sources=[source('Hold NAT for toxicity. Resume after recovery.')]
+    rows=[statement(sources,sources[0].text)]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    event=base['discovery'][0]['candidate_handle']
+    common=dict(event_handle=event,opportunity_type='MANAGEMENT_REASSESSMENT',decision_question='Should NAT proceed now?')
+    proposals=[{**common,'citations':[{**rows[0]['citations'][0],'quote':q}],'reason':q}
+        for q in ('Hold NAT for toxicity.','Resume after recovery.')]
+    result=run_construction(inputs(sources,rows,responses=[response('domain-projection',proposals)]),registry=registry)
+    assert len(result['opportunities'])==2
+    assert all(c['decision_question']=='Should NAT proceed now?' for c in result['opportunities'])
+
+
+def test_revision_merged_projection_retains_all_rule_explanations_and_unknowns(registry):
+    """EP11-SEM-013: exact-copy identity does not erase distinct annotations."""
+    sources=[source('Reassess the current plan.')]
+    rows=[statement(sources,sources[0].text)]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    common=dict(event_handle=base['discovery'][0]['candidate_handle'],
+        opportunity_type='MANAGEMENT_REASSESSMENT',decision_question='Continue current plan?',
+        citations=rows[0]['citations'])
+    rules=sorted(registry.rule_ids)[:2]
+    proposals=[{**common,'rule_applications':[dict(rule_id=rule,applicability='PARTIAL',
+        reason='Distinct explanation '+str(i))],'uncertainties':['Unresolved question '+str(i)]}
+        for i,rule in enumerate(rules)]
+    # A repeated identical row is a control; different interpretations survive.
+    result=run_construction(inputs(sources,rows,responses=[response('domain-projection',
+        [*proposals,proposals[0]])]),registry=registry)
+    assert len(result['opportunities'])==1
+    candidate=result['opportunities'][0]
+    assert len(candidate['rule_applications'])==2
+    assert candidate['rule_ids']==rules
+    model=result['model_inputs']['cp-adjudication']['candidates'][0]
+    assert model['rule_applications']==candidate['rule_applications']
+    assert {'Unresolved question 0','Unresolved question 1'}<=set(model['uncertainties'])
+
+
+@pytest.mark.parametrize('kind',['REASSESSMENT_OF','REFINES'])
+def test_revision_decision_refinement_uses_same_episode_track_requirements(registry,kind):
+    """EP11-SEM-014: refinement is not silently treated as containment."""
+    sources=[source('First management review. Refine that plan.')]
+    rows=[statement(sources,q) for q in ('First management review.','Refine that plan.')]
+    base=run_construction(inputs(sources,rows),registry=registry)
+    left,right=[choose(base,r['citations'][0]['quote']) for r in rows]
+    members=[left['candidate_handle'],right['candidate_handle']]
+    episode=lifecycle(left['candidate_handle'],'START',rows[0]['citations'][0],members=members)
+    episode['problem_tracks']=[dict(track_handle='T1',description='Continuing question.',
+        candidate_handles=members,status='SUPPORTED',citations=rows[0]['citations'],reason='Synthetic grouping.')]
+    link={**relation(left,right,rows[1]['citations'][0],kind=kind),'track_basis':'SAME_TRACK'}
+    def run(with_membership):
+        return run_construction(inputs(sources,rows,responses=[
+            response('cp-adjudication',[keep(left),keep(right)]),
+            response('episode-lifecycle',[episode] if with_membership else []),
+            response('transition',[link])]),registry=registry)
+    accepted=run(True)['relations'][0]
+    assert accepted['research_definition_status']=='CANDIDATE_SUPPORTED'
+    assert accepted['relation_class']=='DECISION_RELATION'
+    assert accepted['formal_transition'] is False
+    control=run(False)['relations'][0]
+    assert control['research_definition_status']=='NOT_ESTABLISHED'
+    assert 'DIFFERENT_OR_UNKNOWN_EPISODE' in control['blockers']

@@ -1,0 +1,625 @@
+"""Live Episode v1.1 adapters over the existing Agent/Harness and Model Gateway.
+
+No provider client or credential reader lives here. Source construction has a
+separate development authorization and can never issue a clinical release.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import fcntl
+import hashlib
+import json
+import os
+import time
+from collections import Counter
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from pancreatic_agent.contracts.pdac_v21.common import InvocationContext, ModelCallResult, ModelRequest
+from pancreatic_agent.sequential.model_gateway import UnifiedModelGateway, expected_cache_namespace
+from pancreatic_agent.sequential.persistence import ArtifactRepository, RunRepository, ModelInvocationUnresolved
+from scripts.cohort_construction.p2_checkpoint_harness.harness import Harness, HarnessConfig
+from scripts.cohort_construction.p2_checkpoint_harness.agent import Budget
+from scripts.cohort_construction.p2_checkpoint_harness.tools import Tool, ToolError
+from scripts.cohort_construction.p2_checkpoint_harness import session as S
+from scripts.cohort_construction.p2_checkpoint_harness.tokens import TokenMeter
+from scripts.cohort_construction.p2_auto_checkpoint.fhir_io import _deidentify_imported_sources
+
+from . import SCHEMA_VERSION, PROTOCOL_VERSION
+from .binding import SourceBinding, BindingError, assert_model_surface
+from .registry import RuleRegistry, StageSkills, DEFAULT_SKILLS, STAGES
+from .runtime import ConstructionInput, RecordedResponse, SourceRecord, canonical, digest
+from .semantic import (SourceInventoryAssessment, DiscoveryStatement, DomainProjection,
+    CPAdjudication, LifecycleProposal, RelationJudgment, TemporalAssessment, MaterialProposal)
+from .pipeline import run_construction
+
+SCHEMAS = dict(zip(STAGES, (SourceInventoryAssessment, DiscoveryStatement, DomainProjection,
+    CPAdjudication, LifecycleProposal, RelationJudgment, TemporalAssessment, MaterialProposal)))
+CASE_REQUEST_CAP = 40
+CASE_TOKEN_CAP = 500_000
+GLOBAL_REQUEST_CAP = 120
+GLOBAL_TOKEN_CAP = 1_500_000
+
+
+def save_json(path, value, *, immutable=False):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    if immutable and path.exists():
+        if path.read_text() != text: raise ValueError("IMMUTABLE_ARTIFACT_CHANGED:" + path.name)
+        return
+    temp = path.with_suffix(path.suffix + ".tmp")
+    with temp.open("w") as stream:
+        stream.write(text); stream.flush(); os.fsync(stream.fileno())
+    os.replace(temp, path)
+
+
+def append_json(path, value):
+    with Path(path).open("a") as stream:
+        stream.write(canonical(value)+"\n"); stream.flush(); os.fsync(stream.fileno())
+
+
+def prepare_sources(path, output, *, authorization_basis):
+    """Preserve every delivered body; reuse the existing pre-Discovery ingress.
+
+    The bridge is a delivery-source adaptation, not a claim that an original
+    hospital FHIR bundle was available. Original clocks remain unverified.
+    """
+    path, output = Path(path), Path(output)
+    raw = path.read_bytes(); delivery = json.loads(raw)
+    alias = delivery["patient_alias"]
+    if alias not in {f"SCALE-{i:02}" for i in range(1,11)} or not authorization_basis:
+        raise ValueError("AUTHORIZED_ALIAS_REQUIRED")
+    manifest_path=path.parents[2]/"packaging/delivery_file_index.json"
+    manifest=json.loads(manifest_path.read_text())
+    relative=path.relative_to(path.parents[2]).as_posix()
+    expected=next((f for f in manifest["files"] if f["file"]==relative),None)
+    if not expected or expected["sha256"]!=hashlib.sha256(raw).hexdigest() or expected["byte_size"]!=len(raw):
+        raise ValueError("DELIVERY_FILE_MANIFEST_MISMATCH")
+    adapted, originals, hash_domains = [], {}, []
+    for row in delivery["sources"]:
+        delivered_sha=hashlib.sha256(row["text"].encode()).hexdigest()
+        hash_domains.append({"source_id":row["key"],"source_version":row["version"],
+            "upstream_claimed_sha256":row["text_sha256"],"delivered_body_sha256":delivered_sha,
+            "upstream_bytes_verification":"MISSING_NOT_RECONSTRUCTED"})
+        sid = canonical([row["key"], row["version"]])
+        if sid in originals: raise ValueError("DELIVERY_SOURCE_IDENTITY_DUPLICATE")
+        originals[sid] = row
+        adapted.append(dict(source_id=sid, patient_uid=alias, text=row["text"],
+            title="Delivered clinical source", source_sha256=delivered_sha,
+            original_fields={}, provenance={"adaptation":"AUTHORIZED_ALIASED_DELIVERY"}, flags=[]))
+    bridge = {"entry":[{"resource":{"resourceType":"Patient","id":alias}}]}
+    imported, deid = _deidentify_imported_sources(bridge, adapted, alias, 0)
+    # The same established detector is checked again after redaction. No
+    # undeidentified identity values are written in this new receipt.
+    from scripts.cohort_construction.p2_checkpoint_harness.stages.privacy import collect_identifier_values, deidentify_text
+    detected = collect_identifier_values(imported)
+    unstable = [s["source_id"] for s in imported if deidentify_text(s["text"], detected) != s["text"]]
+    if unstable: raise ValueError("DEIDENTIFICATION_NOT_IDEMPOTENT")
+    sources = [SourceRecord(patient_id=alias,source_id=s["source_id"],
+        source_version=originals[s["source_id"]]["version"], text=s["text"],
+        text_sha256=s["source_sha256"], source_type=originals[s["source_id"]]["channel"],
+        authorized=True, authorization_basis=authorization_basis,
+        clocks=originals[s["source_id"]].get("clocks",[]), file_handle=str(path)) for s in imported]
+    receipt = {"classification":"ENGINEERING", "patient_alias":alias,
+        "authorization_basis":authorization_basis, "delivery_file_sha256":hashlib.sha256(raw).hexdigest(),
+        "delivery_source_count":len(sources), "source_coverage":"ALL_DELIVERED_BODIES",
+        "old_projection_used_as_input":False, "deidentification":deid,
+        "redaction_idempotence":"PASS", "changed_bodies":sum(s.text != originals[s.source_id]["text"] for s in sources),
+        "clock_qualification":"UNVERIFIED_NO_AVAILABILITY_INFERENCE",
+        "delivery_hash_domains":hash_domains,
+        "new_body_manifest":[{"source_id":s.source_id,"source_version":s.source_version,"body_sha256":s.text_sha256} for s in sources]}
+    save_json(output/"ingress_receipt.json",receipt,immutable=True)
+    save_json(output/"sources.json",[s.model_dump(mode="json") for s in sources],immutable=True)
+    return alias, sources, receipt
+
+
+class PilotBudgetStop(RuntimeError): pass
+
+
+class GatewayLedgerBudget(Budget):
+    """Keep the shared Agent budget's counters; dispatch caps live in the ledger.
+
+    A completed final response at cap must still be replayable. The ordinary
+    Agent pre-loop counter cannot distinguish replay from a new supplier call.
+    Every new supplier request is therefore gated by GatewayTransport instead.
+    """
+    def exhausted(self):
+        return None
+
+
+def usage_totals(repository, run_id=None, *, patient_id=None):
+    if run_id and patient_id: raise ValueError("CHOOSE_RUN_OR_PATIENT_SCOPE")
+    query="SELECT m.* FROM model_invocations m JOIN runs r ON r.run_id=m.run_id"
+    clause,params=(" WHERE m.run_id=?",(run_id,)) if run_id else ((" WHERE r.patient_id=?",(patient_id,)) if patient_id else ("",()))
+    rows=repository.connection.execute(query+clause,params).fetchall()
+    usages=[json.loads(r["usage_json"]) for r in rows if r["usage_json"]]
+    unknown=sum(u.get("total_tokens") is None for u in usages)
+    unknown += sum(r["status"] in {"IN_FLIGHT","EXTERNAL_OUTCOME_UNKNOWN"} and not r["usage_json"] for r in rows)
+    return {"supplier_requests":sum(r["http_attempt_count"] for r in rows),
+        "reported_tokens":sum(u.get("total_tokens") or 0 for u in usages),
+        "unknown_usage_invocations":unknown,"status_counts":dict(Counter(r["status"] for r in rows)),
+        "provider_cost":"UNKNOWN"}
+
+
+def budget_envelope(repository):
+    """Quarantine an uncertain case and reserve its entire 500k token ceiling.
+
+    This never settles unknown usage or permits another send for that patient.
+    Independent patients can use only their original ceilings. The global
+    ceiling still applies to the known totals plus these conservative reserves.
+    """
+    patients=[r[0] for r in repository.connection.execute('SELECT DISTINCT patient_id FROM runs')]
+    totals={p:usage_totals(repository,patient_id=p) for p in patients}
+    return {"accounted_token_envelope":sum(CASE_TOKEN_CAP if t['unknown_usage_invocations'] else t['reported_tokens'] for t in totals.values()),
+        "quarantined_patients":[p for p,t in totals.items() if t['unknown_usage_invocations']],
+        "unknown_case_token_reserve":CASE_TOKEN_CAP,"usage_settled":False if any(t['unknown_usage_invocations'] for t in totals.values()) else True}
+
+
+class GatewayTransport:
+    """Synchronous Agent adapter; all network calls remain in UnifiedModelGateway."""
+    def __init__(self, gateway, context, scope, config_hash, model, out):
+        self.gateway,self.repository,self.context = gateway,gateway.repository,context
+        self.scope,self.config_hash,self.model = scope,config_hash,model
+        self.out=Path(out); self.out.mkdir(parents=True,exist_ok=True)
+        self.receipts=[]; self.stage=None; self.unit=None; self.budget=None
+        self.meter=TokenMeter()
+
+    def complete(self, messages, tools=(), task="agent_step", purpose=None):
+        # The existing Agent executes JSON tool calls. Advertise their exact
+        # schemas as context rather than introducing a parallel tool loop.
+        wire_messages=[dict(m) for m in messages]
+        if tools:
+            wire_messages[0] = {**wire_messages[0], "content":wire_messages[0]["content"]+
+                "\nAvailable read tools (JSON tool_calls protocol):\n"+canonical(tools)}
+        rid=digest([self.context.run_id,self.stage,self.unit,task,wire_messages])
+        request=ModelRequest.model_validate_json(canonical(dict(request_id="EP11-"+rid,
+            messages=wire_messages, model=self.model, temperature=0,
+            max_output_tokens=10_000,timeout_seconds=240.0,
+            output_contract="EPISODE11_"+self.stage.replace("-","_").upper(),response_mode="JSON_OBJECT")),strict=True)
+        self.gateway.bind_source_request(request,self.context,self.scope,self.config_hash)
+        req_hash=digest(request.model_dump(mode="json"))
+        grant,_=self.repository.current_run_authorization(self.context.run_id)
+        namespace=self.context.cache_namespace+"-"+grant
+        self.repository.validate_request_use(self.context.run_id,req_hash,namespace)
+        previous=self.repository.connection.execute(
+            "SELECT * FROM model_invocations WHERE run_id=? AND request_sha256=? AND cache_namespace=? ORDER BY created_at DESC",
+            (self.context.run_id,req_hash,namespace)).fetchone()
+        artifact={"request":request.model_dump(mode="json"),"request_sha256":req_hash,
+            "prompt_sha256":digest(wire_messages),"stage":self.stage,"unit":self.unit,
+            "provider_profile":self.gateway.provider_profile, "config_hash":self.config_hash}
+        save_json(self.out/(rid+".request.json"),artifact,immutable=True)
+        before=time.monotonic()
+        if previous:
+            if previous["status"] in {"IN_FLIGHT","EXTERNAL_OUTCOME_UNKNOWN"}:
+                raise ModelInvocationUnresolved("ORIGINAL_REQUEST_UNRESOLVED_NO_REDISPATCH")
+            if previous["result_json"]:
+                # Terminal parse/refusal/tool outcomes also replay. SUCCESS-only
+                # caching would bill the same completed request again on resume.
+                result=ModelCallResult.model_validate_json(previous["result_json"],strict=True)
+                result=result.model_copy(update={"cache_hit":True,"provider_invocation_occurred":False})
+            else: raise PilotBudgetStop("TERMINAL_INVOCATION_WITHOUT_RESULT")
+        else:
+            self.check_budget(wire_messages)
+            result=asyncio.run(self.gateway.invoke(request,self.context))
+        receipt={"run_id":self.context.run_id,"stage":self.stage,"unit":self.unit,
+            "model":self.model,"provider":"boyu","request_id":request.request_id,
+            "request_sha256":req_hash,"prompt_sha256":artifact["prompt_sha256"],
+            "raw_response_sha256":result.raw_content_sha256,"invocation_id":result.invocation_id,
+            "status":result.status,"usage":result.usage.model_dump(mode="json"),
+            "latency_seconds":time.monotonic()-before,"latency_scope":"LOCAL_REPLAY" if result.cache_hit else "GATEWAY_DISPATCH",
+            "provider_invocation_occurred":result.provider_invocation_occurred,
+            "cache_hit":result.cache_hit,"attempts":[a.model_dump(mode="json") for a in result.attempts],
+            "error":result.error_code,"provider_cost":"UNKNOWN"}
+        if not result.cache_hit:
+            save_json(self.out/(rid+".result.json"),result.model_dump(mode="json"),immutable=True)
+        append_json(self.out.parent/"calls.jsonl",receipt); self.receipts.append(receipt)
+        if not result.provider_invocation_occurred:
+            if self.budget: self.budget.spent_requests=max(0,self.budget.spent_requests-1)
+            agent_receipt={**receipt,"usage":{}}
+        else: agent_receipt=receipt
+        if result.status=="EXTERNAL_OUTCOME_UNKNOWN":
+            raise ModelInvocationUnresolved("EXTERNAL_OUTCOME_UNKNOWN_NO_REDISPATCH")
+        if result.status not in {"SUCCESS","PARSE_ERROR"}:
+            raise RuntimeError("GATEWAY_TERMINAL_"+result.status+":"+str(result.error_code))
+        return result.raw_content,agent_receipt
+
+    def check_budget(self,messages):
+        # One exclusive pilot executor; query durable Gateway counts before
+        # every dispatch. Unknown usage stops subsequent dispatch conservatively.
+        estimated_context=self.meter.measure(messages)
+        if estimated_context+12_000>131_072:
+            raise PilotBudgetStop("FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
+        reservation=max(estimated_context*2, len(canonical(messages)))+10_000
+        for patient,rcap,tcap in ((self.context.patient_id,CASE_REQUEST_CAP,CASE_TOKEN_CAP),(None,GLOBAL_REQUEST_CAP,GLOBAL_TOKEN_CAP)):
+            totals=usage_totals(self.repository,patient_id=patient)
+            if totals["unknown_usage_invocations"] and patient: raise PilotBudgetStop("UNKNOWN_USAGE_REQUIRES_RECONCILIATION")
+            if totals["supplier_requests"]>=rcap: raise PilotBudgetStop("SUPPLIER_REQUEST_CAP")
+            accounted=totals["reported_tokens"] if patient else budget_envelope(self.repository)["accounted_token_envelope"]
+            if accounted+reservation>tcap: raise PilotBudgetStop("TOKEN_RESERVATION_CAP")
+
+
+class SourceTools:
+    def __init__(self,binding):
+        self.binding=binding
+        self.public={"S%04d"%i:h for i,h in enumerate(binding.sources,1)}
+        self.reverse={v:k for k,v in self.public.items()}
+        self.coverage=[]
+
+    def source(self,h):
+        if h not in self.public: raise ToolError("UNKNOWN_SOURCE_HANDLE")
+        return self.binding.require(self.public[h])
+
+    def read(self,source_handle,start=0,length=6000):
+        source=self.source(source_handle)
+        if start<0 or length<1 or length>6000 or start>len(source.text): raise ToolError("INVALID_SOURCE_PAGE")
+        end=min(len(source.text),start+length)
+        self.coverage.append({"source_handle":source_handle,"start":start,"end":end,"channel":"TOOL_READ"})
+        return {"source_handle":source_handle,"start":start,"end":end,"total_characters":len(source.text),
+            "text":source.text[start:end],"next_start":end if end<len(source.text) else None,
+            **self.metadata(source)}
+
+    @staticmethod
+    def metadata(source):
+        return {"delivery_category":source.source_type,
+            "document_clock_hints":[{"label":c.get("field_label"),"value":c.get("parsed_value"),"role":c.get("role")} for c in source.clocks if c.get("parsed_value")][:4],
+            "clock_meaning":"UNVERIFIED_DOCUMENT_CLOCKS_NOT_CLINICAL_AVAILABILITY"}
+
+    def list_sources(self,offset=0,limit=30):
+        if offset<0 or not 1<=limit<=30: raise ToolError("INVALID_DIRECTORY_PAGE")
+        entries=list(self.public.items())
+        rows=[{"source_handle":h,"total_characters":len(self.binding.require(internal).text),
+            **self.metadata(self.binding.require(internal))} for h,internal in entries[offset:offset+limit]]
+        return {"sources":rows,"total_sources":len(entries),"next_offset":offset+limit if offset+limit<len(entries) else None,
+            "scope":"DELIVERED_SOURCE_METADATA_ONLY_NOT_FULL_BODY_OR_DOCUMENT_TYPE_CERTIFICATION"}
+
+    def search(self,query,offset=0,limit=12):
+        if not isinstance(query,str) or not query or len(query)>200 or offset<0 or limit<1 or limit>12: raise ToolError("INVALID_SEARCH")
+        hits=[]
+        for h,internal in self.public.items():
+            source=self.binding.require(internal);pos=source.text.find(query)
+            if pos>=0:
+                a=max(0,pos-100);b=min(len(source.text),pos+len(query)+200)
+                hits.append({"source_handle":h,"start":a,"end":b,"text":source.text[a:b]})
+        page=hits[offset:offset+limit]
+        for h in page:self.coverage.append({"source_handle":h["source_handle"],"start":h["start"],"end":h["end"],"channel":"SEARCH_EXCERPT"})
+        return {"matches":page,"total_matches":len(hits),"next_offset":offset+limit if offset+limit<len(hits) else None}
+
+    def install(self,registry):
+        registry.register(Tool(name="list_sources",description="Page the complete permitted source metadata directory. Clocks are unverified, not availability.",
+            input_schema={"type":"object","additionalProperties":False,"properties":{
+                "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":30}}},run=self.list_sources))
+        registry.register(Tool(name="read_source",description="Read a permitted source by semantic handle with character paging.",
+            input_schema={"type":"object","additionalProperties":False,"required":["source_handle"],"properties":{
+                "source_handle":{"type":"string"},"start":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1,"maximum":6000}}},run=self.read))
+        registry.register(Tool(name="search_sources",description="Exact search across all permitted source bodies; paginated excerpts, no temporal permission inferred.",
+            input_schema={"type":"object","additionalProperties":False,"required":["query"],"properties":{
+                "query":{"type":"string","maxLength":200},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":12}}},run=self.search))
+
+    def batches(self,max_characters=60000):
+        batch=[]; n=0
+        for handle,internal in self.public.items():
+            source=self.binding.require(internal)
+            # Split long documents without dropping characters; quotes still
+            # bind to the same source and cannot cross a missing page.
+            for start in range(0,max(1,len(source.text)),18000):
+                end=min(len(source.text),start+18000)
+                item={"source_handle":handle,"source_category":source.source_type,
+                    "document_clock_hints":[{"label":c.get("field_label"),"value":c.get("parsed_value"),"role":c.get("role")} for c in source.clocks if c.get("parsed_value")][:2],
+                    "start":start,"end":end,"total_characters":len(source.text),"text":source.text[start:end]}
+                cost=len(canonical(item))
+                if batch and n+cost>max_characters:yield batch;batch=[];n=0
+                batch.append(item);n+=cost
+        if batch:yield batch
+
+
+def translate(value,mapping):
+    """Only complete semantic handle values are substituted; never quote text."""
+    if isinstance(value,list):return [translate(x,mapping) for x in value]
+    if isinstance(value,dict):return {k:(v if k in {"quote","text","description","reason","explanation","decision_question","note"} else translate(v,mapping)) for k,v in value.items()}
+    if isinstance(value,str):return mapping.get(value,value)
+    return value
+
+
+def compact_chunks(rows,max_chars=32000):
+    chunk=[];size=0
+    for row in rows:
+        n=len(canonical(row))
+        if chunk and size+n>max_chars:yield chunk;chunk=[];size=0
+        chunk.append(row);size+=n
+    if chunk:yield chunk
+
+
+class LiveCase:
+    def __init__(self,*,alias,sources,ingress,root,out,repository,gateway,model,resume=False):
+        self.alias,self.sources,self.ingress=alias,sources,ingress
+        self.root,self.out=Path(root),Path(out); self.out.mkdir(parents=True,exist_ok=True)
+        self.repository,self.gateway,self.model=repository,gateway,model
+        self.registry=RuleRegistry();self.skills=StageSkills(self.registry)
+        self.binding=SourceBinding(alias,sources);self.source_tools=SourceTools(self.binding)
+        base_run_id="episode11-20261204-"+alias
+        config={"protocol":PROTOCOL_VERSION,"schema":SCHEMA_VERSION,"registry":self.registry.sha256,
+            "skills":{st:self.skills.load(st)[1]["skill_sha256"] for st in STAGES},
+            "case_request_cap":CASE_REQUEST_CAP,"case_token_cap":CASE_TOKEN_CAP,
+            "global_request_cap":GLOBAL_REQUEST_CAP,"global_token_cap":GLOBAL_TOKEN_CAP,
+            "model":model,"discovery_batch_characters":60000,"max_output_tokens":10000,
+            "adapter_revision":"LIVE_BINDING_2",
+            "unknown_outcome_policy":"QUARANTINE_PATIENT_RESERVE_FULL_ORIGINAL_CASE_TOKEN_CEILING",
+            "request_contract_sources":{str(p):hashlib.sha256((self.root/p).read_bytes()).hexdigest() for p in (
+                Path("pancreatic_agent/episode_construction/live.py"),
+                Path("scripts/cohort_construction/p2_checkpoint_harness/agent.py"),
+                Path("scripts/cohort_construction/p2_checkpoint_harness/session.py")) if (self.root/p).exists()},
+            "stage_schemas":{st:digest(sc.model_json_schema()) for st,sc in SCHEMAS.items()}}
+        self.config_hash=digest(config)
+        original_path=self.out/"run_config.json"
+        original=json.loads(original_path.read_text()) if original_path.exists() else None
+        if original is not None and digest(original)!=self.config_hash and not resume:
+            raise ValueError("CONFIG_REVISION_REQUIRES_EXPLICIT_RESUME")
+        self.run_id=base_run_id if original is None or digest(original)==self.config_hash else base_run_id+"-cfg-"+self.config_hash[:12]
+        if original is not None:save_json(self.out/"run_configs"/(digest(original)+".json"),original,immutable=True)
+        else:save_json(original_path,config,immutable=True)
+        save_json(self.out/"run_configs"/(self.config_hash+".json"),config,immutable=True)
+        self.source_scope_hash=digest([s.model_dump(mode="json") for s in sources])
+        save_json(self.out/"run_lineage"/(self.config_hash+".json"),{
+            "run_id":self.run_id,"config_sha256":self.config_hash,"source_scope_sha256":self.source_scope_hash,
+            "parent_config_sha256":digest(original) if original is not None and digest(original)!=self.config_hash else None,
+            "shared_budget_patient_id":alias,"old_completed_task_policy":"REUSE_ONLY_IDENTICAL_TASK_INPUT_AND_SCHEMA_WITH_EXPLICIT_DONOR_RECEIPT"},immutable=True)
+        repository.ensure_run(self.run_id,alias,"D_evo",max_model_requests=CASE_REQUEST_CAP)
+        ctx=InvocationContext(patient_id=alias,purpose="D_evo",condition="EPISODE_CONSTRUCTION_RETROSPECTIVE",
+            repetition=0,run_id=self.run_id,budget_id="episode11-pilot-three-cases",cache_namespace="pending")
+        self.context=ctx.model_copy(update={"cache_namespace":expected_cache_namespace(ctx)})
+        self.scope=[{"source_handle":h,"patient_alias":alias,"body_sha256":s.text_sha256,
+            "source_version":s.source_version,"deidentification_receipt_sha256":digest(ingress),
+            "authorization_basis":s.authorization_basis} for h,s in self.binding.sources.items()]
+        gateway.start_source_construction(self.context,self.scope,model,
+            ["EPISODE11_"+s.replace("-","_").upper() for s in STAGES],self.config_hash,
+            resume=resume and repository.has_run_authorization(self.run_id),authorized_by="PI_USER_20261204_LIVE_EPISODE_PILOT",expires_at=time.time()+7*86400)
+        self.transport=GatewayTransport(gateway,self.context,self.scope,self.config_hash,model,self.out/"requests")
+        config=HarnessConfig(context_window=131072,output_reservation=10000,headroom_tokens=2000,
+            max_requests=CASE_REQUEST_CAP,max_total_tokens=CASE_TOKEN_CAP,max_steps_per_turn=6,max_inline_tool_tokens=12000)
+        self.harness=Harness(case_id=alias,run_dir=self.out/"harness",cache_dir=self.out/"unused-cache",
+            transport=self.transport,config=config,skills_dirs=[DEFAULT_SKILLS])
+        self.harness.case_budget=GatewayLedgerBudget(**dataclasses.asdict(self.harness.case_budget))
+        self.transport.budget=self.harness.case_budget
+        self.responses=[];self.stage_receipts=[];self.invalid=[]
+        self.handles=dict(self.source_tools.reverse)
+        self.result=None
+
+    def rebuild(self):
+        inp=ConstructionInput(patient_alias=self.alias,data_origin="HISTORICAL_REAL_CLINICAL",sources=self.sources,
+            responses=self.responses,input_provenance=[{"live_run_id":self.run_id,"ingress_receipt_sha256":digest(self.ingress),
+                "time_exposure":"RETROSPECTIVE_FULL_COURSE_NOT_AS_OF"}])
+        self.result=run_construction(inp,registry=self.registry,skills=self.skills)
+        self.handles=dict(self.source_tools.reverse)
+        for i,e in enumerate(self.result["discovery"],1):self.handles[e["candidate_handle"]]="E%04d"%i
+        for i,c in enumerate(self.result["opportunities"],1):self.handles[c["candidate_handle"]]="C%04d"%i
+        return self.result
+
+    def task(self,stage,unit,payload):
+        """Rebuild interrupted sessions deterministically; replay exact completed requests."""
+        directory=self.out/"tasks";directory.mkdir(exist_ok=True)
+        task_path=directory/(stage+"-"+unit+".json")
+        schema=SCHEMAS[stage]
+        public_payload=translate(payload,self.handles); assert_model_surface(public_payload)
+        task_input={"stage":stage,"input":public_payload,"item_schema":schema.model_json_schema(),
+            "clinical_reference":self.registry.model_rules() if stage in {"domain-projection","cp-adjudication"} else None}
+        if TokenMeter().measure_text(canonical(task_input))>100_000:
+            raise PilotBudgetStop("STAGE_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
+        key=digest(task_input)
+        if task_path.exists():
+            value=json.loads(task_path.read_text())
+            if value["task_input_sha256"]!=key:raise ValueError("TASK_INPUT_CHANGED_ON_RESUME")
+            if value["receipt"].get("schema_sha256")!=digest(schema.model_json_schema()):
+                raise ValueError("COMPLETED_TASK_SCHEMA_CHANGED_REQUIRES_EXPLICIT_MIGRATION")
+            receipt=dict(value["receipt"])
+            if receipt.get("run_id")!=self.run_id:
+                receipt.update(reused_completed_task=True,donor_run_id=receipt.get("run_id","episode11-20261204-"+self.alias),
+                    current_run_id=self.run_id,reuse_basis="IDENTICAL_TASK_INPUT_AND_ITEM_SCHEMA_WITH_SAME_IMMUTABLE_SOURCES",
+                    skill_version_scope="ORIGINAL_DONOR_INJECTION_RECEIPT_NOT_REVISED_SKILL_USE")
+                save_json(self.out/"task_reuse"/(stage+"-"+unit+"-"+self.config_hash[:12]+".json"),receipt,immutable=True)
+            self.stage_receipts.append(receipt)
+            self.invalid.extend(value.get("invalid",[]))
+            return value["items"]
+        self.transport.stage,self.transport.unit=stage,unit
+        actual=usage_totals(self.repository,patient_id=self.alias)
+        self.harness.case_budget.spent_requests=actual["supplier_requests"]
+        self.harness.case_budget.spent_tokens=actual["reported_tokens"]
+        name=stage+"-"+unit
+        attempt=1
+        while (self.out/"harness/sessions"/(name+"-replay-"+str(attempt)+".jsonl")).exists():attempt+=1
+        session=self.harness.session_for(name+"-replay-"+str(attempt))
+        registry=self.harness.new_registry(session=session)
+        # All live readers have small deterministic pages. Avoid randomized spill
+        # handles when reconstructing a completed tool step after interruption.
+        registry.spill=None
+        self.source_tools.install(registry)
+        system=("你是PDAC回顾性Episode构建的本阶段Agent。临床判断只由你依据许可原文提出。"
+            "程序分配来源与候选句柄、执行引用核验与状态持久化。各阶段职责见本次加载的Skill。"
+            "禁止将候选行动当医生Q2 Reference。原文可能包含未来病程；严格回放资格独立门禁。"
+            "请结束时使用final.items逐项输出，不调用record_relation（本阶段没有该工具）。")
+        agent=self.harness.agent(registry=registry,system_prompt=system,session=session)
+        agent.compaction=None  # bounded task batches; no implicit summary request
+        skill=self.harness.skills.load("episode-protocol-v11-"+stage)
+        injected="[skill: %s]\n\n%s"%(skill.name,skill.body)
+        session.append(S.SKILL_LOAD,{"name":skill.name,"text":injected})
+        first=len(self.transport.receipts)
+        turn=agent.act(canonical(task_input))
+        items=turn.final.get("items")
+        if not turn.ok or not isinstance(items,list):
+            save_json(directory/(stage+"-"+unit+".partial.json"),{"stop":turn.stop,"final":turn.final,"text":turn.text,"task_input_sha256":key})
+            raise RuntimeError("STAGE_NOT_COMPLETE:"+stage+":"+turn.stop)
+        if stage == "source-inventory" and len(items) != 1:
+            # This is a container contract, never a minimum clinical-event count.
+            # Preserve the original final; do not mark an empty inventory complete.
+            save_json(directory/(stage+"-"+unit+".partial.json"),{
+                "stop":"INVENTORY_ASSESSMENT_CARDINALITY_REQUIRES_REPAIR",
+                "final":turn.final,"task_input_sha256":key})
+            raise RuntimeError("INVENTORY_ASSESSMENT_CARDINALITY_REQUIRES_REPAIR")
+        bound=[];invalid=[];reverse={v:k for k,v in self.handles.items()}
+        for index,row in enumerate(items):
+            try:
+                model=schema.model_validate(row)
+                normalized=translate(model.model_dump(mode="json",exclude_unset=stage=="cp-adjudication"),reverse)
+                self.validate_item(stage,normalized)
+                bound.append(normalized)
+            except (ValueError,ValidationError) as exc:
+                invalid.append({"stage":stage,"unit":unit,"index":index,"raw":row,"code":str(exc)})
+        # Local repair only: valid siblings remain untouched. One explicit
+        # corrective turn; raw rejected candidates remain in the permanent log.
+        if invalid:
+            repair=agent.act(canonical({"repair_only":invalid,"item_schema":schema.model_json_schema(),
+                "instruction":"仅修复以上失败条目的结构/逐字引文；不重生成合法同级输出；语义不足保留UNRESOLVED。返回final.items。"}))
+            if repair.ok and isinstance(repair.final.get("items"),list):
+                for row in repair.final["items"]:
+                    try:
+                        normalized=translate(schema.model_validate(row).model_dump(mode="json",exclude_unset=stage=="cp-adjudication"),reverse)
+                        self.validate_item(stage,normalized)
+                        identity_field={"cp-adjudication":"candidate_handle",
+                            "episode-lifecycle":"candidate_handle","temporal-eligibility":"candidate_handle",
+                            "research-material-projection":"candidate_handle"}.get(stage)
+                        if identity_field and any(r.get(identity_field)==normalized.get(identity_field) for r in bound):
+                            raise ValueError("REPAIR_CANNOT_REPLACE_VALID_SIBLING")
+                        if identity_field:
+                            allowed={r["raw"].get(identity_field) for r in invalid if isinstance(r.get("raw"),dict)}
+                            if row.get(identity_field) not in allowed:raise ValueError("REPAIR_TARGET_OUTSIDE_REJECTED_ITEMS")
+                        if stage=="domain-projection":
+                            fields=("event_handle","opportunity_type","decision_question")
+                            target=tuple(row.get(k) for k in fields)
+                            allowed={tuple(r["raw"].get(k) for k in fields) for r in invalid if isinstance(r.get("raw"),dict)}
+                            if target not in allowed:raise ValueError("REPAIR_TARGET_OUTSIDE_REJECTED_ITEMS")
+                        if stage=="transition":
+                            fields=("from_handle","to_handle","relation_type")
+                            target=tuple(row.get(k) for k in fields)
+                            allowed={tuple(r["raw"].get(k) for k in fields) for r in invalid if isinstance(r.get("raw"),dict)}
+                            if target not in allowed:raise ValueError("REPAIR_TARGET_OUTSIDE_REJECTED_ITEMS")
+                        if stage=="discovery":
+                            permitted={c.get("source_handle") for r in invalid for c in r.get("raw",{}).get("citations",[]) if isinstance(c,dict)}
+                            if any(c.get("source_handle") not in permitted for c in row.get("citations",[])):
+                                raise ValueError("REPAIR_SOURCE_OUTSIDE_REJECTED_ITEMS")
+                        bound.append(normalized)
+                    except (ValueError,ValidationError) as exc:
+                        invalid.append({"stage":stage,"unit":unit,"repair_raw":row,"code":str(exc)})
+        request_receipts=self.transport.receipts[first:]
+        if stage == "source-inventory" and len(bound) != 1:
+            save_json(directory/(stage+"-"+unit+".partial.json"),{
+                "stop":"INVENTORY_ASSESSMENT_INVALID_AFTER_LOCAL_REPAIR",
+                "final":turn.final,"invalid":invalid,"task_input_sha256":key})
+            raise RuntimeError("INVENTORY_ASSESSMENT_INVALID_AFTER_LOCAL_REPAIR")
+        requests=[json.loads(p.read_text()) for p in (self.out/"requests").glob("*.request.json")
+            if json.loads(p.read_text()).get("stage")==stage and json.loads(p.read_text()).get("unit")==unit]
+        after=any(injected in m["content"] for p in requests for m in p["request"]["messages"] if m.get("content"))
+        _,local=self.skills.load(stage)
+        receipt={**local,"unit":unit,"catalog_present":skill.name in self.harness.skills.names(),
+            "loaded":after,"injected":True,"injected_content_sha256":hashlib.sha256(injected.encode()).hexdigest(),
+            "injected_body_sha256":hashlib.sha256(skill.body.encode()).hexdigest(),"request_after_load":after,
+            "request_ids":[r["request_id"] for r in request_receipts],
+            "observed_use":"OUTPUT_SCHEMA_COMPLIANCE" if bound else "REQUEST_INJECTION_ONLY_NO_BOUND_ITEMS",
+            "skill_causal_use_proven":False,"valid_items":len(bound),"rejected_original_items":len(invalid),
+            "task_input_sha256":key,"note":turn.final.get("note"),"stop":turn.stop,
+            "schema_version":SCHEMA_VERSION,"schema_sha256":digest(schema.model_json_schema()),
+            "run_id":self.run_id,"config_sha256":self.config_hash,"source_scope_sha256":self.source_scope_hash,
+            "input_scope":"SUMMARY_WITH_PERMITTED_SOURCE_TOOLS" if stage!="discovery" else "CURRENT_EXACT_SOURCE_PAGES_ONLY"}
+        self.stage_receipts.append(receipt);self.invalid.extend(invalid)
+        save_json(task_path,{"task_input_sha256":key,"items":bound,"invalid":invalid,"receipt":receipt},immutable=True)
+        return bound
+
+    def validate_item(self,stage,row):
+        def citations(value):
+            if isinstance(value,dict):
+                if {"source_handle","quote"}<=value.keys():
+                    from .semantic import Citation
+                    self.binding.bind(Citation.model_validate(value))
+                else:
+                    for v in value.values():citations(v)
+            elif isinstance(value,list):
+                for v in value:citations(v)
+        citations(row)
+        if stage=="domain-projection" and row["event_handle"] not in {e["candidate_handle"] for e in self.result["discovery"]}:
+            raise BindingError("UNKNOWN_EVENT_HANDLE")
+        if stage in {"cp-adjudication","temporal-eligibility","research-material-projection"} and row["candidate_handle"] not in {c["candidate_handle"] for c in self.result["opportunities"]}:
+            raise BindingError("UNKNOWN_CANDIDATE_HANDLE")
+        if stage=="research-material-projection":
+            for h in row["proposed_source_handles"]:self.binding.require(h)
+
+    def record(self,stage,items):
+        receipts=[r for r in self.stage_receipts if r["stage"]==stage]
+        request_ids={i for r in receipts for i in r.get("request_ids",[])}
+        calls=[]
+        for path in sorted((self.out/"requests").glob("*.request.json")):
+            request=json.loads(path.read_text())
+            if request["request"]["request_id"] not in request_ids:continue
+            result_path=path.with_name(path.name.replace(".request.json",".result.json"))
+            result=json.loads(result_path.read_text()) if result_path.exists() else {}
+            calls.append({"request_id":request["request"]["request_id"],"request_sha256":request["request_sha256"],
+                "prompt_sha256":request["prompt_sha256"],"raw_content_sha256":result.get("raw_content_sha256"),
+                "request_file":str(path.relative_to(self.out)),"result_file":str(result_path.relative_to(self.out))})
+        self.responses.append(RecordedResponse(stage=stage,response_text=canonical(items),origin="LIVE_MODEL",model=self.model,
+            representation="ADAPTER_NORMALIZED_STAGE_ITEMS",source_calls=calls,normalized_input_sha256=digest(items),
+            prompt_sha256=calls[0]["prompt_sha256"] if len(calls)==1 else "MULTIPLE_SEE_SOURCE_CALLS" if calls else "NO_REQUEST_EMPTY_STAGE",
+            run_id=self.run_id))
+        self.rebuild()
+        save_json(self.out/"responses.json",[r.model_dump(mode="json") for r in self.responses])
+
+    def run(self):
+        inventory={"total_sources":len(self.sources),"source_categories":dict(Counter(s.source_type for s in self.sources)),
+            "source_character_count":sum(len(s.text) for s in self.sources),"availability":"UNVERIFIED",
+            "task":"评估覆盖与建议检索。完整来源随后逐批进入Discovery，不以数量判断临床机会。"}
+        self.record("source-inventory",self.task("source-inventory","01",inventory))
+        batches=list(self.source_tools.batches())
+        rows=[]
+        for i,batch in enumerate(batches,1):
+            rows.extend(self.task("discovery",str(i).zfill(3),{"batch_number":i,"total_batches":len(batches),"sources":batch}))
+            self.source_tools.coverage.extend({"source_handle":s["source_handle"],"start":s["start"],"end":s["end"],"channel":"DISCOVERY_FULL_PAGE"} for s in batch)
+            save_json(self.out/"source_coverage.json",self.coverage())
+            print(self.alias,"discovery",i,"/",len(batches),"bound_events",len(rows),flush=True)
+        self.record("discovery",rows)
+        rows=[]
+        events=self.result["model_inputs"]["domain-projection"]["events"]
+        for i,chunk in enumerate(compact_chunks(events),1):rows.extend(self.task("domain-projection",str(i).zfill(3),{"events":chunk}))
+        if not events:self.stage_receipts.append({"stage":"domain-projection","real_requests":0,"skip_reason":"NO_SOURCE_BOUND_DISCOVERY_EVENTS","loaded":False,"injected":False})
+        self.record("domain-projection",rows)
+        rows=[];all_choices=self.result["model_inputs"]["cp-adjudication"]["candidates"]
+        # Cross-batch identity context persists as a compact global directory;
+        # every candidate retains exact evidence and can retrieve any source.
+        directory=[{k:c[k] for k in ("candidate_handle","decision_question","opportunity_type","evidence_summary")} for c in all_choices]
+        for i,chunk in enumerate(compact_chunks(all_choices),1):rows.extend(self.task("cp-adjudication",str(i).zfill(3),{"candidates":chunk,"all_candidate_directory":directory}))
+        if not all_choices:self.stage_receipts.append({"stage":"cp-adjudication","real_requests":0,"skip_reason":"NO_SOURCE_BOUND_CANDIDATES","loaded":False,"injected":False})
+        self.record("cp-adjudication",rows)
+        for stage in STAGES[4:]:
+            payload=self.result["model_inputs"][stage]
+            if not self.result["opportunities"]:
+                self.stage_receipts.append({"stage":stage,"real_requests":0,"skip_reason":"NO_SOURCE_BOUND_CANDIDATES","loaded":False,"injected":False})
+                self.record(stage,[]);continue
+            # Lifecycle and Transition see all summaries and original quotes;
+            # no date-adjacency or label-equality preselection is applied.
+            if stage in {"temporal-eligibility","research-material-projection"}:
+                payload={**payload,"strict_gate_preview":[{"candidate_handle":m["candidate_handle"],"temporal_status":m["temporal_status"],"blocking_reasons":m["blockers"]} for m in self.result["materials"]],
+                    "sources_available_by_tool":"All retrospective sources only; no as-of access granted."}
+            self.record(stage,self.task(stage,"01",payload))
+            print(self.alias,stage,self.result["counts"],flush=True)
+        result={k:v for k,v in self.result.items() if k!="model_inputs"}
+        result.update(live_run_id=self.run_id,real_model_requests=usage_totals(self.repository,patient_id=self.alias)["supplier_requests"],
+            live_stage_receipts=self.stage_receipts,local_repair_journal=self.invalid,
+            time_exposure="RETROSPECTIVE_FULL_COURSE_NOT_AS_OF",source_coverage=self.coverage())
+        result.pop("content_sha256",None);result["content_sha256"]=digest(result)
+        save_json(self.out/"result.json",result)
+        save_json(self.out/"usage.json",usage_totals(self.repository,patient_id=self.alias))
+        save_json(self.out/"handle_bindings.json",self.handles)
+        save_json(self.out/"harness_summary.json",self.harness.close())
+        return result
+
+    def coverage(self):
+        read={r["source_handle"] for r in self.source_tools.coverage if r["channel"]=="DISCOVERY_FULL_PAGE"}
+        intervals={h:[] for h in self.source_tools.public}
+        for r in self.source_tools.coverage:
+            if r["channel"]=="DISCOVERY_FULL_PAGE":intervals[r["source_handle"]].append([r["start"],r["end"]])
+        def complete(h):
+            end=0
+            for a,b in sorted(intervals[h]):
+                if a>end:return False
+                end=max(end,b)
+            return end==len(self.source_tools.source(h).text)
+        return {"source_count":len(intervals),"fully_presented_sources":sum(complete(h) for h in intervals),
+            "unread_or_incomplete_handles":[h for h in intervals if not complete(h)],"intervals":intervals,
+            "meaning":"Sent in successful Discovery task input, not proof of model attention or clinical evidence use."}

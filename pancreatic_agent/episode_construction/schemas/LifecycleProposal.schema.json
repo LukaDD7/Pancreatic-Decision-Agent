@@ -35,6 +35,54 @@
       ],
       "title": "Citation",
       "type": "object"
+    },
+    "TrackProposal": {
+      "additionalProperties": false,
+      "properties": {
+        "track_handle": {
+          "description": "Agent defined semantic problem identity within the proposed Episode.",
+          "title": "Track Handle",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "candidate_handles": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Candidate Handles",
+          "type": "array"
+        },
+        "status": {
+          "default": "UNRESOLVED",
+          "enum": [
+            "SUPPORTED",
+            "UNRESOLVED"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "citations": {
+          "items": {
+            "$ref": "#/$defs/Citation"
+          },
+          "title": "Citations",
+          "type": "array"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "track_handle",
+        "description"
+      ],
+      "title": "TrackProposal",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -67,6 +115,13 @@
       ],
       "default": null,
       "title": "Previous Boundary Handle"
+    },
+    "problem_tracks": {
+      "items": {
+        "$ref": "#/$defs/TrackProposal"
+      },
+      "title": "Problem Tracks",
+      "type": "array"
     },
     "candidate_relationships": {
       "description": "明确归入该尝试的机会句柄。",

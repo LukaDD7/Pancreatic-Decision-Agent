@@ -36,6 +36,121 @@
       "title": "Citation",
       "type": "object"
     },
+    "DecisionOpportunityTest": {
+      "additionalProperties": false,
+      "properties": {
+        "opportunity_existence": {
+          "default": "UNKNOWN",
+          "enum": [
+            "EXISTS",
+            "ABSENT",
+            "UNKNOWN",
+            "REVIEW_REQUIRED"
+          ],
+          "title": "Opportunity Existence",
+          "type": "string"
+        },
+        "trigger_status": {
+          "default": "UNKNOWN",
+          "enum": [
+            "SUPPORTED",
+            "UNCERTAIN",
+            "UNSUPPORTED",
+            "UNKNOWN"
+          ],
+          "title": "Trigger Status",
+          "type": "string"
+        },
+        "decision_variable": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decision Variable"
+        },
+        "action_space_status": {
+          "default": "UNKNOWN",
+          "enum": [
+            "SINGLE_IDENTIFIED",
+            "MULTIPLE_IDENTIFIED",
+            "CONDITIONAL",
+            "NOT_YET_ENUMERATED",
+            "UNKNOWN",
+            "NOT_APPLICABLE"
+          ],
+          "title": "Action Space Status",
+          "type": "string"
+        },
+        "reasonable_actions": {
+          "description": "Agent proposed actions; never physician Q2 Acceptable Action Set.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Reasonable Actions",
+          "type": "array"
+        },
+        "distinctness": {
+          "default": "UNKNOWN",
+          "enum": [
+            "NEW",
+            "SAME",
+            "DUPLICATE",
+            "CONTAINS",
+            "OVERLAPS",
+            "UNKNOWN"
+          ],
+          "title": "Distinctness",
+          "type": "string"
+        },
+        "explanation": {
+          "default": "",
+          "title": "Explanation",
+          "type": "string"
+        }
+      },
+      "title": "DecisionOpportunityTest",
+      "type": "object"
+    },
+    "RuleApplication": {
+      "additionalProperties": false,
+      "properties": {
+        "rule_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rule Id"
+        },
+        "applicability": {
+          "default": "UNCLASSIFIED",
+          "enum": [
+            "APPLIES",
+            "PARTIAL",
+            "UNCERTAIN",
+            "UNCLASSIFIED"
+          ],
+          "title": "Applicability",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "title": "RuleApplication",
+      "type": "object"
+    },
     "Trigger": {
       "additionalProperties": false,
       "properties": {
@@ -124,6 +239,58 @@
       "title": "Evidence Summary",
       "type": "array"
     },
+    "semantic_disposition": {
+      "default": "UNRESOLVED",
+      "title": "Semantic Disposition",
+      "type": "string"
+    },
+    "opportunity_test": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DecisionOpportunityTest"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "adjudication_reason": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Adjudication Reason"
+    },
+    "related_candidate_handle": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Related Candidate Handle"
+    },
+    "comparator_candidate_handle": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Comparator Candidate Handle"
+    },
     "candidate_relationships": {
       "items": {
         "additionalProperties": true,
@@ -137,6 +304,13 @@
         "type": "string"
       },
       "title": "Uncertainties",
+      "type": "array"
+    },
+    "rule_applications": {
+      "items": {
+        "$ref": "#/$defs/RuleApplication"
+      },
+      "title": "Rule Applications",
       "type": "array"
     }
   },

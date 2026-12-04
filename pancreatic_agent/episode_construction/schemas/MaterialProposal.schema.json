@@ -1,0 +1,33 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "candidate_handle": {
+      "title": "Candidate Handle",
+      "type": "string"
+    },
+    "proposed_source_handles": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Proposed Source Handles",
+      "type": "array"
+    },
+    "masking_questions": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Masking Questions",
+      "type": "array"
+    },
+    "reason": {
+      "title": "Reason",
+      "type": "string"
+    }
+  },
+  "required": [
+    "candidate_handle",
+    "reason"
+  ],
+  "title": "MaterialProposal",
+  "type": "object"
+}

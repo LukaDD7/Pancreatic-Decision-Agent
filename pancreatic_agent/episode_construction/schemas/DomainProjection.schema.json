@@ -1,0 +1,160 @@
+{
+  "$defs": {
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_handle": {
+          "minLength": 1,
+          "title": "Source Handle",
+          "type": "string"
+        },
+        "quote": {
+          "description": "同一许可原文中逐字连续引文。",
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "重复引文的1起始位置序号。",
+          "title": "Occurrence"
+        }
+      },
+      "required": [
+        "source_handle",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    },
+    "RuleApplication": {
+      "additionalProperties": false,
+      "properties": {
+        "rule_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rule Id"
+        },
+        "applicability": {
+          "default": "UNCLASSIFIED",
+          "enum": [
+            "APPLIES",
+            "PARTIAL",
+            "UNCERTAIN",
+            "UNCLASSIFIED"
+          ],
+          "title": "Applicability",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "title": "RuleApplication",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "event_handle": {
+      "title": "Event Handle",
+      "type": "string"
+    },
+    "opportunity_type": {
+      "default": "UNKNOWN",
+      "title": "Opportunity Type",
+      "type": "string"
+    },
+    "cp_origin": {
+      "default": "UNRESOLVED",
+      "enum": [
+        "DOCUMENTED_MANAGEMENT",
+        "RESEARCH_OPPORTUNITY",
+        "UNRESOLVED"
+      ],
+      "title": "Cp Origin",
+      "type": "string"
+    },
+    "clinical_phase": {
+      "default": "UNKNOWN",
+      "title": "Clinical Phase",
+      "type": "string"
+    },
+    "decision_domain": {
+      "default": "UNKNOWN",
+      "title": "Decision Domain",
+      "type": "string"
+    },
+    "decision_question": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Decision Question"
+    },
+    "rule_applications": {
+      "items": {
+        "$ref": "#/$defs/RuleApplication"
+      },
+      "title": "Rule Applications",
+      "type": "array"
+    },
+    "preacquisition_basis_status": {
+      "default": "UNRESOLVED",
+      "enum": [
+        "SUPPORTED",
+        "UNRESOLVED",
+        "NOT_APPLICABLE"
+      ],
+      "title": "Preacquisition Basis Status",
+      "type": "string"
+    },
+    "citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Citations",
+      "type": "array"
+    },
+    "reason": {
+      "default": "",
+      "title": "Reason",
+      "type": "string"
+    },
+    "uncertainties": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Uncertainties",
+      "type": "array"
+    }
+  },
+  "required": [
+    "event_handle"
+  ],
+  "title": "DomainProjection",
+  "type": "object"
+}

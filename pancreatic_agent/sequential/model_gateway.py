@@ -126,6 +126,27 @@ class UnifiedModelGateway:
     def bind_request(self, request, context, episode_id, releases):
         self.repository.bind_model_request(request, context, episode_id, releases, self.provider_profile)
 
+    def start_source_construction(self, context, sources, model, contracts, config_hash, *,
+                                  resume=False, authorized_by=None, expires_at=None):
+        if self.repository is None:
+            raise BindingMismatch("MODEL_AUTHORIZATION_LEDGER_REQUIRED")
+        sources, contracts = tuple(sources), tuple(contracts)
+        if not self.repository.has_run_authorization(context.run_id):
+            if resume:
+                raise BindingMismatch("ORIGINAL_RUN_AUTHORIZATION_REQUIRED_FOR_RESUME")
+            self.repository.grant_source_construction_run(context, sources=sources,
+                model=model, output_contracts=contracts, config_hash=config_hash,
+                authorized_by=authorized_by, expires_at=expires_at,
+                provider_profile=self.provider_profile)
+        _, scope = self.repository.check_source_construction_scope(
+            context, sources, model, self.provider_profile, config_hash)
+        if not set(contracts) <= set(scope["contracts"]):
+            raise BindingMismatch("RUN_CONFIGURATION_OR_CONTRACT_CHANGED")
+
+    def bind_source_request(self, request, context, sources, config_hash):
+        self.repository.bind_source_construction_request(request, context, sources,
+                                                        self.provider_profile, config_hash)
+
     async def invoke(self, request: ModelRequest, context: InvocationContext) -> ModelCallResult:
         if context.cache_namespace != expected_cache_namespace(context):
             raise ValueError("CACHE_NAMESPACE_BINDING_MISMATCH")
@@ -203,6 +224,21 @@ class UnifiedModelGateway:
                         final.usage.model_dump(mode="json"))
                 raise
             except Exception as exc:  # noqa: BLE001
+                # Preserve diagnostic *types* at the first failed boundary.
+                # Exception messages/URLs may contain credentials or source
+                # bodies, so they are deliberately not copied into artifacts.
+                if self.repository is not None:
+                    chain=[]; seen=set(); cause=exc
+                    while cause is not None and id(cause) not in seen and len(chain)<12:
+                        seen.add(id(cause))
+                        chain.append({"module":type(cause).__module__,"type":type(cause).__name__,
+                            "errno":getattr(cause,"errno",None) if isinstance(getattr(cause,"errno",None),int) else None})
+                        cause=cause.__cause__ or cause.__context__
+                    self.repository.artifacts.put_immutable({
+                        "invocation_id":invocation_id,"request_sha256":request_hash,
+                        "attempt":attempt_number,"exception_type_chain":chain,
+                        "diagnostic_scope":"TYPE_CHAIN_ONLY_NO_MESSAGES_OR_REQUEST_VALUES",
+                    },artifact_id=invocation_id+"-exception-"+str(attempt_number),revision_id="1")
                 observation = self._classify_exception(exc)
             if observation.outcome_unknown:
                 attempts.append(HTTPAttempt(attempt=attempt_number, status="OUTCOME_UNKNOWN",

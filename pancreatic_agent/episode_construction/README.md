@@ -1,83 +1,63 @@
-# PDAC Decision Episode Construction v1.0
+# PDAC Decision Episode Construction v1.1
 
-**[ENGINEERING]** 本包提供唯一新增的离线研究构建路径。版本为 `PDAC_DECISION_EPISODE_PROTOCOL_v1.0` / Schema、Registry、Skill `1.0.0`。它承接本地录制响应或脱敏历史资料，输出可审计的候选、生命周期、关系和时间材料预览。本轮不启用真实模型、不创建医生任务、不授予研究资格。
+本包提供回顾性 Episode 候选构建及真实模型适配。Protocol `v1.1`，Schema / Registry `1.1.0`（未发布草稿），CP Skill `1.1.2`，其余七阶段 Skill `1.1.1`。研究操作定义见[协议](../../docs/research/PDAC_DECISION_EPISODE_PROTOCOL_v1.1.md)，交付状态和真实运行限制见[实施报告](../../docs/research/PDAC_EPISODE_V11_IMPLEMENTATION_REVIEW_20261204.md)，必需反例见[回归登记](../../docs/research/PDAC_EPISODE_V11_REGRESSION_REGISTER_20261204.md)。v1.0 文档及导入提交只读保留。
 
-临床操作定义见 [协议](../../docs/research/PDAC_DECISION_EPISODE_PROTOCOL_v1.0.md)，新旧责任映射见 [迁移说明](../../docs/research/PDAC_DECISION_EPISODE_MIGRATION_v1.0.md)，缺口与验收边界见 [问题清单](../../docs/research/PDAC_DECISION_EPISODE_ISSUES_v1.0.md)。
+临床判断为 **AGENT_PROVISIONAL**。程序校验与调用审计为 **ENGINEERING**。独立医生 Reference 为 **INDEPENDENT_CLINICAL**，本包不自动产生该 Reference、医生任务、正式资格或严格历史回放许可。
 
-## 入口
+## 职责
 
-从仓库根目录使用已存在的 Python 环境；无需安装依赖或联网。
-
-```bash
-.venv/bin/python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_protocol \
-  --input /absolute/path/construction_input.json \
-  --output /absolute/path/brand_new_output
-```
-
-历史预投影模式：
-
-```bash
-.venv/bin/python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_protocol \
-  --history-package /absolute/path/PDAC_v2.1_Layer1_逐对象资料包_20261203 \
-  --output /absolute/path/brand_new_history_projection
-```
-
-`--output` 必须不存在；历史模式拒绝把输出放入输入资料包内。`--registry` / `--skills-root` 可显式选择本地版本，但版本不一致或 mandatory Skill 缺失会阻断。入口没有模型 SDK、HTTP transport 或自动重试模型请求。
-
-## 数据及职责边界
-
-| 组件 | 输入与输出 | 权威范围 |
-| --- | --- | --- |
-| `semantic.py` | DiscoveryStatement、ClinicalContext、CPAdjudication、LifecycleProposal、RelationJudgment、ModelCandidate | 临床语义提议；未知允许保留 |
-| `runtime.py` | SourceRecord、BoundAnchor、VerifiedTime、Opportunity、RecordedResponse、ConstructionInput、Receipt | 内部身份、来源版本、许可、时间、迁移、回执 |
-| `binding.py` | source/candidate handles ↔ 内部对象；逐字引用 ↔ 原文字符区间 | 确定性唯一解析，不认定临床意义 |
-| `registry.py` | 唯一 JSON 规则源；通用条件解释器；实际读取四个 Skill | 规则版本和来源字节验证；没有另一个 Python 临床词表 |
-| `pipeline.py` | 全部八个阶段及逐对象错误承接 | 组织、校验、状态更新；语义来自录制响应 |
-| `history.py` | 旧审计包 → 显式字段适配、旧候选种子、迁移和双 hash 域 | 只读导入，不能当作新临床识别 |
-| `schemas/*.json` | Pydantic 导出的八份 JSON Schema | 与代码一致性由回归测试约束 |
-
-模型接口只暴露任务所需的临床语义和不透明句柄。`patient_id`、`checkpoint_id`、路径、hash、来源版本台账、授权和运行状态由程序保存；`assert_model_surface()` 递归拒绝工程字段进入生成的模型输入。
-
-Clinical Evidence 保存阳性/阴性/无法判断/未提及/未知的提议，CP 分别保存证据变化、管理变化及机会独立性。Problem Track 的名称由 Agent 指定，程序分配 ID；名字一致仍只是暂定语义身份，不是独立临床真值。
-
-## 本地录制响应
-
-`ConstructionInput.schema.json` 是唯一入口格式。患者别名仅允许 `SCALE-XX` 或 `SYNTHETIC-*`；源文书必须绑定同一患者。示例构造方式见 `tests/episode_construction/test_protocol.py` 的 `source()`、`statement()`、`keep()`、`lifecycle()`、`relation()`。
-
-录制响应按阶段提交 JSON 数组：
-
-| `RecordedResponse.stage` | 每行 Schema |
+| 组件 | 职责及消费者 |
 | --- | --- |
-| `discovery` | `DiscoveryStatement` |
-| `cp-adjudication` | `CPAdjudication` |
-| `episode-lifecycle` | `LifecycleProposal` |
-| `transition` | `RelationJudgment` |
+| `semantic.py` | 八阶段 Model-facing 契约；允许单一/未枚举行动、临床未知和多规则解释 |
+| `runtime.py` | 唯一 Runtime 身份、来源版本、hash、成员、关系、权限和执行回执 |
+| `binding.py` | 来源/候选短句柄与患者、版本、逐字引文区间的唯一绑定 |
+| `registry.py` | 版本化临床参考和 Skill 内容；规则未命中不构成临床排除 |
+| `pipeline.py` | 承接语义提议、局部错误、proposed/retained membership、Track、关系及时间门禁 |
+| `live.py` | 复用现有 Agent / Harness / Session / Skills 与 UnifiedModelGateway；共享病例预算、实际注入、精确请求恢复 |
+| `history.py` | 历史适配与审计，不能替代从原始来源开展新版 Discovery |
+| `schemas/` | 与当前模型一致的机器可读契约；运行配置另存实际 Schema hash |
 
-每份响应保留完整 `response_text`、来源类别、model、run_id、声称的 prompt hash。未知元数据用 `MISSING`。程序保存原始 UTF-8 文本 hash、解析结果和拒绝原因；不把解析后的对象冒充原始响应。
+真实阶段为 Source Inventory → Discovery → Domain Projection → CP Adjudication → Episode Lifecycle → Transition → Temporal Eligibility → Research Material Projection。有对象阶段执行实际请求；无对象阶段保存具体跳过原因；前置调用中断不计作无对象。
 
-定向修订必须声明 `replaces_response_sha256` 与 `target_handles`，只能替换指定条目。过期前身、重复句柄、越界修订或未声明冲突均保留错误记录；不会采取最后一行覆盖。Discovery 的修订也不能删除无关表述。精确输入副本只合并身份及计次，原始响应不删。
+## 真实入口
 
-四个 Skill 均由 `run_construction()` 实际读取。回执包括 Skill version/hash/loaded、Registry version/hash、精确构造 prompt 的 UTF-8 hash、模型输入 hash 和承接输出 hash。`loaded=true` 只证明本地入口加载；历史模型是否消费这份 Skill 为 `NOT_ATTESTED_BY_OFFLINE_REPLAY`。没有真实模型请求时不得作相反声明。
-
-## 产物与消费者
-
-单例输出 `construction.json`；普通录制模式另存 `model_inputs.json`。历史模式不另复制全量模型输入，保留输入来源指针。
-
-`construction.json` 包含来源目录、全部发现表述、证据、GoalCourse、机会候选、Problem Track、Episode、显式 membership、未分配候选、未定边界、关系、材料预览、响应日志、阶段回执和问题。机械失败不会删除候选；未定关系不会删除节点。
-
-历史汇总文件包括 `offline_summary.json`、`migration_lineage.json`、`import_issues.json`、`source_hash_domains.json`、`input_manifest.json` 和中文报告。`legacy_seed_new_dispositions` 以旧 CP 种子为分母；`all_candidate_dispositions` 以全部新候选为分母。规则命中数、保留数和候选变化均不表示准确率。
-
-所有 `materials` 都是研究者时间预览，始终 `doctor_release=false`。正式 FHIR/HTML 及旧 Layer 2 `EpisodeHarness` 释放对象不在此处自动产生；研究资格、冻结表单、遮蔽策略和独立审定缺口不能由类型转换补齐。
-
-构建阶段可以读取该患者全部已获准的回顾性来源，用于发现和边界重建；这不证明录制 Agent 在评价某个早期时点时没有接触未来信息。严格材料预览单独检查来源版本、已核验的可用时间和 CP 界限。未知可用性会阻断预览并输出空内容。不得把 `model_inputs.json` 作为医生按时点评价资料。
-
-## 离线验收
+在具备项目依赖的 Python 环境执行。先生成来源清单及预算计划，再对同一输出目录执行：
 
 ```bash
-.venv/bin/python -m scripts.cohort_construction.p2_checkpoint_harness.check_episode_protocol \
-  --scope new --report /absolute/path/new_synthetic_receipt.json
+python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_live \
+  --package /absolute/path/authorized_deidentified_package \
+  --output /absolute/path/new_private_pilot \
+  --selection-file /absolute/path/private_selection.json
+
+python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_live \
+  --package /absolute/path/authorized_deidentified_package \
+  --output /absolute/path/new_private_pilot --execute
 ```
 
-`--scope harness` 额外执行既有 Harness 测试；`--scope all` 再加入 Layer 1 边界和研究 Transition 回归。报告文件必须全新。检查器关闭 pytest 插件自动加载，并拒绝 socket connect/create_connection/connect_ex；不连接模型。项目源码直接编译，避免读取或修补旧 `.pyc`；本机 LangGraph 缓存绕行仅作用于测试进程，不改变生产实现。若本地依赖读取阻塞，应记录环境未完成，不能声称测试通过。
+该入口限定本轮原定 SCALE-08 / SCALE-07 / SCALE-02、总120请求/1,500,000报告tokens、每例40请求/500,000报告tokens；不自动扩大范围。使用现有 `config/model_provider.json` 及 `model_api.load_boyu_settings`，凭据不写入结果。NCCN v4.2026来源加载时核验；NAT共识原文仍MISSING。
 
-测试的语义输入是脚本构造的控制条件。通过只证明所测程序契约，不证明 Agent 识别能力、临床正确性、召回率或最终研究资格。NAT 共识原文、真实来源首次可用时间及新协议病例语义裁定仍见问题清单中的 `MISSING`。
+逐病例临床选例依据放在私有 `--selection-file`，格式为 `{"cases":[{"patient_alias":"…","selection_basis":"原始来源支持的选例依据"},…]}`，按上述三个已授权别名顺序提供。已有输出目录可沿用冻结 `pilot_plan.json` 中的原依据；不得为公开源码改写历史计划。新计划缺少私有选例依据时停止，不由程序编造临床理由。
+
+`--resume` 保留来源与配置版本、已完成任务donor回执，免费重放精确已完成请求。未知外部结局的患者跨run/config隔离，并按冻结修订政策预留该例原有全部token上限；**不能用恢复、新run或新输出目录盲目重发未知请求**。本轮三例均已隔离，真实端到端验收0/3，须先核销原请求再决定后续处理。
+
+每次调用保存模型实际可见请求、原模型消息内容、调用/提示/响应hash、模型与provider、tokens、Gateway延迟、错误/attempts和费用状态。没有HTTP原字节或供应商费用时如实记录缺口。Skill在catalog、本地读取、实际注入、加载后请求和可观察输出证据分别记录；不以注入证明因果性使用。
+
+## 审计及离线回归
+
+```bash
+python -m scripts.cohort_construction.p2_checkpoint_harness.audit_episode_live \
+  --pilot /absolute/path/existing_private_pilot \
+  --output /absolute/path/new_audit_directory
+
+python -m scripts.cohort_construction.p2_checkpoint_harness.check_episode_protocol \
+  --scope all --report /absolute/path/new_regression_receipt.json
+
+python -m scripts.cohort_construction.p2_checkpoint_harness.check_episode_protocol \
+  --scope layer1 --report /absolute/path/new_layer1_receipt.json
+```
+
+审计只读SQLite，不派发模型；输出必须新建。回归禁用socket连接及插件自动加载，保存完整nodeid、结果、代码hash与环境版本。`--scope new` 只执行Episode控制。
+
+离线 `run_episode_protocol` 仍可承接 RecordedResponse 或历史包用于开发审计。其本地Skill读取不证明模型消费，录制响应不得当真实模型结果。历史532条projection、117个CP、71条Transition未用于新版Discovery输入，也不被原位迁移。
+
+严格时间门禁独立执行。模型可检索获准回顾性病程，不能声称没有看到未来；未知时间保留语义候选，但不释放严格材料。Research Material Projection只进入研究者审核队列，医生FHIR/HTML仍须按冻结方案另行授权与构建。

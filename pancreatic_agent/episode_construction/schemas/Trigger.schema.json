@@ -1,0 +1,71 @@
+{
+  "$defs": {
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_handle": {
+          "minLength": 1,
+          "title": "Source Handle",
+          "type": "string"
+        },
+        "quote": {
+          "description": "同一许可原文中逐字连续引文。",
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "重复引文的1起始位置序号。",
+          "title": "Occurrence"
+        }
+      },
+      "required": [
+        "source_handle",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "trigger_type": {
+      "default": "UNKNOWN",
+      "minLength": 1,
+      "title": "Trigger Type",
+      "type": "string"
+    },
+    "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+    },
+    "signals": {
+      "description": "有引文支持的临床概念，按加载规则词汇解释。",
+      "items": {
+        "type": "string"
+      },
+      "title": "Signals",
+      "type": "array"
+    },
+    "citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Citations",
+      "type": "array"
+    }
+  },
+  "title": "Trigger",
+  "type": "object"
+}

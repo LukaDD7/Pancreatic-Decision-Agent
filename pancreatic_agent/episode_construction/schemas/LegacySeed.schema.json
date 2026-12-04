@@ -1,0 +1,64 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "legacy_id": {
+      "title": "Legacy Id",
+      "type": "string"
+    },
+    "opportunity_type": {
+      "title": "Opportunity Type",
+      "type": "string"
+    },
+    "cp_origin": {
+      "title": "Cp Origin",
+      "type": "string"
+    },
+    "clinical_phase": {
+      "default": "UNKNOWN",
+      "title": "Clinical Phase",
+      "type": "string"
+    },
+    "decision_question": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Decision Question"
+    },
+    "citations": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Citations",
+      "type": "array"
+    },
+    "historical_status": {
+      "default": "MISSING",
+      "title": "Historical Status",
+      "type": "string"
+    },
+    "historical_reason": {
+      "default": "MISSING",
+      "title": "Historical Reason",
+      "type": "string"
+    },
+    "input_sha256": {
+      "title": "Input Sha256",
+      "type": "string"
+    }
+  },
+  "required": [
+    "legacy_id",
+    "opportunity_type",
+    "cp_origin",
+    "input_sha256"
+  ],
+  "title": "LegacySeed",
+  "type": "object"
+}

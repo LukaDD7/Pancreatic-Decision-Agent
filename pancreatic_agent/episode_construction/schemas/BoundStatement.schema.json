@@ -1,0 +1,295 @@
+{
+  "$defs": {
+    "BoundAnchor": {
+      "additionalProperties": false,
+      "properties": {
+        "anchor_id": {
+          "title": "Anchor Id",
+          "type": "string"
+        },
+        "patient_id": {
+          "title": "Patient Id",
+          "type": "string"
+        },
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "source_version": {
+          "title": "Source Version",
+          "type": "string"
+        },
+        "source_sha256": {
+          "title": "Source Sha256",
+          "type": "string"
+        },
+        "coordinate_unit": {
+          "const": "UNICODE_CODEPOINT",
+          "default": "UNICODE_CODEPOINT",
+          "title": "Coordinate Unit",
+          "type": "string"
+        },
+        "start": {
+          "title": "Start",
+          "type": "integer"
+        },
+        "end": {
+          "title": "End",
+          "type": "integer"
+        },
+        "exact_quote": {
+          "title": "Exact Quote",
+          "type": "string"
+        }
+      },
+      "required": [
+        "anchor_id",
+        "patient_id",
+        "source_id",
+        "source_version",
+        "source_sha256",
+        "start",
+        "end",
+        "exact_quote"
+      ],
+      "title": "BoundAnchor",
+      "type": "object"
+    },
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_handle": {
+          "minLength": 1,
+          "title": "Source Handle",
+          "type": "string"
+        },
+        "quote": {
+          "description": "同一许可原文中逐字连续引文。",
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "重复引文的1起始位置序号。",
+          "title": "Occurrence"
+        }
+      },
+      "required": [
+        "source_handle",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    },
+    "DiscoveryStatement": {
+      "additionalProperties": false,
+      "properties": {
+        "citations": {
+          "items": {
+            "$ref": "#/$defs/Citation"
+          },
+          "minItems": 1,
+          "title": "Citations",
+          "type": "array"
+        },
+        "event_kind": {
+          "enum": [
+            "MANAGEMENT_INTENT",
+            "ACTUAL_DECISION",
+            "CONDITIONAL_PLAN",
+            "REASSESSMENT",
+            "EXECUTION",
+            "REPEATED_STATEMENT",
+            "CLINICAL_STATUS_CHANGE",
+            "TREATMENT_RESPONSE_TOXICITY",
+            "DIAGNOSTIC_EVIDENCE",
+            "PATIENT_PREFERENCE",
+            "CLINICAL_BARRIER",
+            "UNKNOWN"
+          ],
+          "title": "Event Kind",
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "YES",
+            "NO",
+            "UNCERTAIN"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        },
+        "clinical_phase": {
+          "default": "UNKNOWN",
+          "title": "Clinical Phase",
+          "type": "string"
+        },
+        "decision_domain": {
+          "default": "UNKNOWN",
+          "title": "Decision Domain",
+          "type": "string"
+        },
+        "decision_question": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decision Question"
+        },
+        "trigger": {
+          "$ref": "#/$defs/Trigger"
+        },
+        "uncertainties": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Uncertainties",
+          "type": "array"
+        },
+        "evidence_assertion": {
+          "default": "UNKNOWN",
+          "enum": [
+            "POSITIVE",
+            "NEGATIVE",
+            "INDETERMINATE",
+            "NOT_MENTIONED",
+            "UNKNOWN"
+          ],
+          "title": "Evidence Assertion",
+          "type": "string"
+        }
+      },
+      "required": [
+        "citations",
+        "event_kind",
+        "scope",
+        "reason"
+      ],
+      "title": "DiscoveryStatement",
+      "type": "object"
+    },
+    "Receipt": {
+      "additionalProperties": false,
+      "properties": {
+        "classification": {
+          "const": "ENGINEERING",
+          "default": "ENGINEERING",
+          "title": "Classification",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "REVIEW_REQUIRED"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "issues": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Issues",
+          "type": "array"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "Receipt",
+      "type": "object"
+    },
+    "Trigger": {
+      "additionalProperties": false,
+      "properties": {
+        "trigger_type": {
+          "default": "UNKNOWN",
+          "minLength": 1,
+          "title": "Trigger Type",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "signals": {
+          "description": "有引文支持的临床概念，按加载规则词汇解释。",
+          "items": {
+            "type": "string"
+          },
+          "title": "Signals",
+          "type": "array"
+        },
+        "citations": {
+          "items": {
+            "$ref": "#/$defs/Citation"
+          },
+          "title": "Citations",
+          "type": "array"
+        }
+      },
+      "title": "Trigger",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "title": "Event Id",
+      "type": "string"
+    },
+    "candidate_handle": {
+      "title": "Candidate Handle",
+      "type": "string"
+    },
+    "semantic": {
+      "$ref": "#/$defs/DiscoveryStatement"
+    },
+    "anchors": {
+      "items": {
+        "$ref": "#/$defs/BoundAnchor"
+      },
+      "title": "Anchors",
+      "type": "array"
+    },
+    "mechanical_receipt": {
+      "$ref": "#/$defs/Receipt"
+    },
+    "input_occurrences": {
+      "default": 1,
+      "title": "Input Occurrences",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "event_id",
+    "candidate_handle",
+    "semantic",
+    "anchors",
+    "mechanical_receipt"
+  ],
+  "title": "BoundStatement",
+  "type": "object"
+}

@@ -1,0 +1,55 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "anchor_id": {
+      "title": "Anchor Id",
+      "type": "string"
+    },
+    "patient_id": {
+      "title": "Patient Id",
+      "type": "string"
+    },
+    "source_id": {
+      "title": "Source Id",
+      "type": "string"
+    },
+    "source_version": {
+      "title": "Source Version",
+      "type": "string"
+    },
+    "source_sha256": {
+      "title": "Source Sha256",
+      "type": "string"
+    },
+    "coordinate_unit": {
+      "const": "UNICODE_CODEPOINT",
+      "default": "UNICODE_CODEPOINT",
+      "title": "Coordinate Unit",
+      "type": "string"
+    },
+    "start": {
+      "title": "Start",
+      "type": "integer"
+    },
+    "end": {
+      "title": "End",
+      "type": "integer"
+    },
+    "exact_quote": {
+      "title": "Exact Quote",
+      "type": "string"
+    }
+  },
+  "required": [
+    "anchor_id",
+    "patient_id",
+    "source_id",
+    "source_version",
+    "source_sha256",
+    "start",
+    "end",
+    "exact_quote"
+  ],
+  "title": "BoundAnchor",
+  "type": "object"
+}

@@ -95,6 +95,29 @@
       "title": "Dependency Status",
       "type": "string"
     },
+    "track_basis": {
+      "default": "UNKNOWN",
+      "enum": [
+        "SAME_TRACK",
+        "CROSS_TRACK_DEPENDENCY",
+        "DIFFERENT_TRACK",
+        "UNKNOWN"
+      ],
+      "title": "Track Basis",
+      "type": "string"
+    },
+    "track_explanation": {
+      "default": "",
+      "title": "Track Explanation",
+      "type": "string"
+    },
+    "track_citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Track Citations",
+      "type": "array"
+    },
     "citations": {
       "items": {
         "$ref": "#/$defs/Citation"

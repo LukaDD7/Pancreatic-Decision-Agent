@@ -487,7 +487,7 @@ class RunRepository:
         """Coordinator entry point. A run has one immutable scope and cannot be re-granted."""
         refs = list(releases)
         if (not refs or not output_contracts or not authorized_by or not episode_id or not model
-                or not provider_profile or not math.isfinite(expires_at) or expires_at <= time.time()):
+                or not provider_profile or not isinstance(expires_at, (float, int)) or not math.isfinite(expires_at) or expires_at <= time.time()):
             raise BindingMismatch("INVALID_RUN_AUTHORIZATION")
         purposes = {r.purpose for r in refs}
         if len(purposes) != 1 or any(r.patient_id != context.patient_id for r in refs):
@@ -533,6 +533,63 @@ class RunRepository:
             self._audit_locked(context.run_id, "RUN_AUTHORIZED", {"grant": grant, "scope_sha256": canonical_sha256(scope),
                                 "expires_at": expires_at}, grant)
         return grant
+
+    def grant_source_construction_run(self, context, *, sources, model, output_contracts,
+                                      expires_at, authorized_by, provider_profile, config_hash):
+        """Development source construction before CPs exist; never a research release.
+
+        The trusted ingress binds authorized, deidentified source bytes. This
+        scope cannot be consumed by check_release_scope or formal replay.
+        """
+        refs = list(sources)
+        required = {"source_handle", "patient_alias", "body_sha256", "source_version",
+                    "deidentification_receipt_sha256", "authorization_basis"}
+        if (context.purpose != "D_evo" or context.condition != "EPISODE_CONSTRUCTION_RETROSPECTIVE"
+                or not refs or not authorized_by or not model or not output_contracts
+                or not isinstance(expires_at, (float, int)) or not math.isfinite(expires_at) or expires_at <= time.time()
+                or any(not required <= r.keys() or any(not r[k] for k in required)
+                       or r["patient_alias"] != context.patient_id for r in refs)
+                or len({r["source_handle"] for r in refs}) != len(refs)
+                or any(not c.startswith("EPISODE11_") for c in output_contracts)):
+            raise BindingMismatch("INVALID_SOURCE_CONSTRUCTION_AUTHORIZATION")
+        scope = {"comparison":None, "context":context.model_dump(mode="json"),
+                 "episode_id":None, "model":model, "provider_profile":provider_profile,
+                 "purpose":"SOURCE_CONSTRUCTION_RETROSPECTIVE", "policy":QUALIFICATION_VERSION,
+                 "contracts":sorted(set(output_contracts)), "releases":{},
+                 "sources":refs, "source_scope_sha256":canonical_sha256(refs),
+                 "authorized_by":authorized_by, "config_hash":config_hash,
+                 "ledger":canonical_sha256(str(self.database.resolve()))}
+        with self._transaction():
+            self.authorize_model_invocation(context.run_id, context.patient_id, context.purpose)
+            if self.has_run_authorization(context.run_id) or self.connection.execute(
+                    "SELECT 1 FROM model_invocations WHERE run_id=?", (context.run_id,)).fetchone():
+                raise BindingMismatch("CANNOT_REAUTHORIZE_SOURCE_RUN")
+            grant = secrets.token_hex(24)
+            self.connection.execute("INSERT INTO run_authorizations VALUES(?,?,?,?,0)",
+                                    (context.run_id, grant, _json(scope), expires_at))
+            self._audit_locked(context.run_id, "SOURCE_CONSTRUCTION_AUTHORIZED",
+                               {"scope_sha256":canonical_sha256(scope), "expires_at":expires_at}, grant)
+        return grant
+
+    def check_source_construction_scope(self, context, sources, model, provider_profile, config_hash):
+        grant, scope = self.current_run_authorization(context.run_id)
+        if (scope["purpose"] != "SOURCE_CONSTRUCTION_RETROSPECTIVE"
+                or scope["context"] != context.model_dump(mode="json")
+                or scope["model"] != model or scope["provider_profile"] != provider_profile
+                or scope["source_scope_sha256"] != canonical_sha256(list(sources))
+                or scope["config_hash"] != config_hash):
+            raise BindingMismatch("SOURCE_CONSTRUCTION_SCOPE_CHANGED")
+        return grant, scope
+
+    def bind_source_construction_request(self, request, context, sources, provider_profile, config_hash):
+        with self._transaction():
+            grant, scope = self.check_source_construction_scope(
+                context, sources, request.model, provider_profile, config_hash)
+            if request.output_contract not in scope["contracts"]:
+                raise BindingMismatch("RUN_REQUEST_CONTRACT_OUTSIDE_SCOPE")
+            self.connection.execute("INSERT OR IGNORE INTO authorized_requests VALUES(?,?,?,?)",
+                (context.run_id, canonical_sha256(request.model_dump(mode="json")),
+                 context.cache_namespace + "-" + grant, scope["source_scope_sha256"]))
 
     def has_run_authorization(self, run_id):
         return self.connection.execute("SELECT 1 FROM run_authorizations WHERE run_id=?", (run_id,)).fetchone() is not None

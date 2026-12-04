@@ -1,0 +1,80 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "opportunity_existence": {
+      "default": "UNKNOWN",
+      "enum": [
+        "EXISTS",
+        "ABSENT",
+        "UNKNOWN",
+        "REVIEW_REQUIRED"
+      ],
+      "title": "Opportunity Existence",
+      "type": "string"
+    },
+    "trigger_status": {
+      "default": "UNKNOWN",
+      "enum": [
+        "SUPPORTED",
+        "UNCERTAIN",
+        "UNSUPPORTED",
+        "UNKNOWN"
+      ],
+      "title": "Trigger Status",
+      "type": "string"
+    },
+    "decision_variable": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Decision Variable"
+    },
+    "action_space_status": {
+      "default": "UNKNOWN",
+      "enum": [
+        "SINGLE_IDENTIFIED",
+        "MULTIPLE_IDENTIFIED",
+        "CONDITIONAL",
+        "NOT_YET_ENUMERATED",
+        "UNKNOWN",
+        "NOT_APPLICABLE"
+      ],
+      "title": "Action Space Status",
+      "type": "string"
+    },
+    "reasonable_actions": {
+      "description": "Agent proposed actions; never physician Q2 Acceptable Action Set.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Reasonable Actions",
+      "type": "array"
+    },
+    "distinctness": {
+      "default": "UNKNOWN",
+      "enum": [
+        "NEW",
+        "SAME",
+        "DUPLICATE",
+        "CONTAINS",
+        "OVERLAPS",
+        "UNKNOWN"
+      ],
+      "title": "Distinctness",
+      "type": "string"
+    },
+    "explanation": {
+      "default": "",
+      "title": "Explanation",
+      "type": "string"
+    }
+  },
+  "title": "DecisionOpportunityTest",
+  "type": "object"
+}

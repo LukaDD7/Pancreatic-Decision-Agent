@@ -273,6 +273,13 @@ class Session:
                 messages.append(dict(role="user", content=payload.get("text", "")))
             elif kind == ASSISTANT_MESSAGE:
                 message = dict(role="assistant", content=payload.get("text", ""))
+                if "final" in payload:
+                    # A structured final is the assistant's answer. Keeping
+                    # only its optional text lost the actual candidate list
+                    # and produced an invalid empty message on local repair.
+                    message["content"] = json.dumps(
+                        {"final": payload["final"], "text": payload.get("text", "")},
+                        ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 calls = payload.get("tool_calls")
                 if calls:
                     message["tool_calls"] = [_wire_call(call) for call in calls]

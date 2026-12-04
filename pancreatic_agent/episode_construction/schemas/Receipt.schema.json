@@ -1,0 +1,32 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "classification": {
+      "const": "ENGINEERING",
+      "default": "ENGINEERING",
+      "title": "Classification",
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "PASS",
+        "FAIL",
+        "REVIEW_REQUIRED"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "issues": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Issues",
+      "type": "array"
+    }
+  },
+  "required": [
+    "status"
+  ],
+  "title": "Receipt",
+  "type": "object"
+}

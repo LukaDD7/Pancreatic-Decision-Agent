@@ -124,21 +124,55 @@
       "properties": {
         "stage": {
           "enum": [
+            "source-inventory",
             "discovery",
+            "domain-projection",
             "cp-adjudication",
             "episode-lifecycle",
-            "transition"
+            "transition",
+            "temporal-eligibility",
+            "research-material-projection"
           ],
           "title": "Stage",
           "type": "string"
         },
         "response_text": {
-          "description": "原始录制响应字节的UTF-8文本；不由程序重写。",
+          "description": "阶段数组；representation区分原始录制数组与适配后的Live条目，Gateway另存原始模型message.content文本。",
           "title": "Response Text",
           "type": "string"
         },
+        "representation": {
+          "default": "RAW_RECORDED_ARRAY",
+          "enum": [
+            "RAW_RECORDED_ARRAY",
+            "ADAPTER_NORMALIZED_STAGE_ITEMS"
+          ],
+          "title": "Representation",
+          "type": "string"
+        },
+        "source_calls": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Source Calls",
+          "type": "array"
+        },
+        "normalized_input_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Normalized Input Sha256"
+        },
         "origin": {
           "enum": [
+            "LIVE_MODEL",
             "RECORDED_AGENT",
             "SYNTHETIC",
             "HISTORICAL_IMPORT"
@@ -354,14 +388,14 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "const": "1.0.0",
-      "default": "1.0.0",
+      "const": "1.1.0",
+      "default": "1.1.0",
       "title": "Schema Version",
       "type": "string"
     },
     "protocol_version": {
-      "const": "PDAC_DECISION_EPISODE_PROTOCOL_v1.0",
-      "default": "PDAC_DECISION_EPISODE_PROTOCOL_v1.0",
+      "const": "PDAC_DECISION_EPISODE_PROTOCOL_v1.1",
+      "default": "PDAC_DECISION_EPISODE_PROTOCOL_v1.1",
       "title": "Protocol Version",
       "type": "string"
     },

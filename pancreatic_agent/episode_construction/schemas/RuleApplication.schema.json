@@ -1,0 +1,35 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "rule_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Rule Id"
+    },
+    "applicability": {
+      "default": "UNCLASSIFIED",
+      "enum": [
+        "APPLIES",
+        "PARTIAL",
+        "UNCERTAIN",
+        "UNCLASSIFIED"
+      ],
+      "title": "Applicability",
+      "type": "string"
+    },
+    "reason": {
+      "default": "",
+      "title": "Reason",
+      "type": "string"
+    }
+  },
+  "title": "RuleApplication",
+  "type": "object"
+}

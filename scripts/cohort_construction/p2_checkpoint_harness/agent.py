@@ -60,7 +60,7 @@ REPLY_PROTOCOL = """## 回复格式（必须遵守）
 结束本轮：
 {"final": {"note": "说明"}}
 
-`arguments` 必须是对象。每个回复只调用1个工具，完成必要的读取后尽快record_relation，再逐条继续。
+`arguments` 必须是对象。每个回复只调用1个工具；完成必要读取后按本阶段任务要求保存结果或输出final。
 JSON必须完整闭合；不要为了凑数量把许多调用写成长列表。请用上面的标准形状——
 `{"skill": ...}`、`{"action": ...}`、`{"name": ..., "arguments": ...}` 这样的简写需要额外归一化。"""
 
@@ -242,7 +242,8 @@ class Agent:
             calls = _with_ids(content.get("tool_calls") or [], turn=turn, step=step)
             text = content.get("text") or ""
             self.session.append(S.ASSISTANT_MESSAGE,
-                                dict(text=text, tool_calls=calls or None),
+                                dict(text=text, tool_calls=calls or None,
+                                     **({"final": content["final"]} if "final" in content else {})),
                                 turn=turn, step=step)
             if not calls:
                 # Two different things can arrive here, and only one of them is

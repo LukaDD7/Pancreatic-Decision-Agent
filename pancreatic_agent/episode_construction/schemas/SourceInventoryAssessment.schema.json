@@ -1,0 +1,28 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "observation": {
+      "title": "Observation",
+      "type": "string"
+    },
+    "coverage_limits": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Coverage Limits",
+      "type": "array"
+    },
+    "recommended_queries": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Recommended Queries",
+      "type": "array"
+    }
+  },
+  "required": [
+    "observation"
+  ],
+  "title": "SourceInventoryAssessment",
+  "type": "object"
+}
