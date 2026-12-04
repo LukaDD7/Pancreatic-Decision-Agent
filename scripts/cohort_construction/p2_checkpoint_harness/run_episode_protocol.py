@@ -17,8 +17,10 @@ from pancreatic_agent.episode_construction.registry import (
     StageSkills,
 )
 from pancreatic_agent.episode_construction.runtime import ConstructionInput
-from pancreatic_agent.episode_construction.normalization import ConstructionInputV12, NormalizationRegistry
-from pancreatic_agent.episode_construction import NORMALIZATION_PROTOCOL
+from pancreatic_agent.episode_construction.normalization import (
+    ConstructionInputV12, ConstructionInputV12Finalization, NormalizationRegistry, FinalizationRegistry,
+)
+from pancreatic_agent.episode_construction import FINALIZATION_SCHEMA, NORMALIZATION_PROTOCOL
 
 
 def main(argv=None):
@@ -44,7 +46,16 @@ def main(argv=None):
     v12 = document is not None and document.get("protocol_version") == NORMALIZATION_PROTOCOL
     if v12 and args.registry:
         raise ValueError("v1.2 uses the frozen normalization package; registry override unavailable")
-    registry = NormalizationRegistry() if v12 else RuleRegistry(args.registry or DEFAULT_REGISTRY)
+    finalization = v12 and document.get("schema_version") == FINALIZATION_SCHEMA
+    if finalization:
+        registry = FinalizationRegistry()
+        input_contract = ConstructionInputV12Finalization
+    elif v12:
+        registry = NormalizationRegistry()
+        input_contract = ConstructionInputV12
+    else:
+        registry = RuleRegistry(args.registry or DEFAULT_REGISTRY)
+        input_contract = ConstructionInput
     skills = StageSkills(registry, args.skills_root)
     if args.history_package:
         summary = preproject_history(
@@ -61,7 +72,7 @@ def main(argv=None):
             )
         )
     else:
-        inputs = (ConstructionInputV12 if v12 else ConstructionInput).model_validate(document)
+        inputs = input_contract.model_validate(document)
         result = run_construction(inputs, registry=registry, skills=skills)
         write_result(result, args.output)
         print(json.dumps(result["counts"], ensure_ascii=False))

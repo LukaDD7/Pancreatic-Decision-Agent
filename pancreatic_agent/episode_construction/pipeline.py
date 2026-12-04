@@ -16,7 +16,8 @@ from pydantic import ValidationError
 from . import SCHEMA_VERSION
 from .binding import BindingError, SourceBinding, assert_model_surface
 from .registry import RuleRegistry, StageSkills, STAGES
-from .normalization import (ConstructionInputV12, NormalizationRegistry, CPAdjudicationV12,
+from .normalization import (ConstructionInputV12, ConstructionInputV12Finalization,
+    NormalizationRegistry, FinalizationRegistry, CPAdjudicationV12,
     NormalizedOpportunity, normalize_candidates, FROZEN_COMMIT)
 from .runtime import (
     BoundStatement,
@@ -33,7 +34,7 @@ from .semantic import (
     ClinicalContext,
     DomainProjection,
     CPAdjudication,
-    DiscoveryStatement,
+    DiscoveryStatement, DiscoveryStatementV12,
     LifecycleProposal,
     ModelCandidate,
     RelationJudgment,
@@ -160,7 +161,8 @@ def bind_discovery(rows, binding: SourceBinding, issues) -> list[BoundStatement]
     for row in rows:
         try:
             anchors = binding.bind_many(row.citations)
-            binding.bind_many(row.trigger.citations)
+            if isinstance(row, DiscoveryStatement):
+                binding.bind_many(row.trigger.citations)
             # Only exact input copies are collapsed. Repeated text at another
             # position/version is a different event until semantic adjudication.
             key = identity(
@@ -856,6 +858,9 @@ def _model_candidate(c: Opportunity) -> dict:
         value.pop("clinical_phase")
         value.pop("decision_domain")
         value["normalization"] = {k:v for k,v in (c.normalization or {}).items() if k != "candidate_handle"}
+        if c.normalization_provenance.get("contract_version"):
+            # Selected quotes are carried as citations, without stage-local handles.
+            value["normalization"].pop("evidence_refs", None)
         if c.normalization_provenance.get("source_unitization") == "SPLIT_INTO_MULTIPLE_CANDIDATES":
             value["classification_basis"] = "Split question and evidence are component-specific; role, phase, pathway relevance and certainty were shared by the parent. Assess this component independently."
     return value
@@ -863,7 +868,12 @@ def _model_candidate(c: Opportunity) -> dict:
 
 def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -> dict:
     normalization = isinstance(inputs, ConstructionInputV12)
-    registry = registry or (NormalizationRegistry() if normalization else RuleRegistry())
+    finalization = isinstance(inputs, ConstructionInputV12Finalization)
+    if registry is None:
+        registry_type = FinalizationRegistry if finalization else NormalizationRegistry if normalization else RuleRegistry
+        registry = registry_type()
+    if finalization != isinstance(registry, FinalizationRegistry):
+        raise ValueError("EP12-F02: finalization input/registry version mismatch")
     if bool(registry.normalization) != normalization:
         raise ValueError("EP12-N04: input/registry protocol mismatch")
     if normalization and (inputs.clinical_context or inputs.legacy_seeds):
@@ -880,7 +890,7 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
         journal.extend(history)
         issues.extend(local_issues)
     discovery = parse_rows(
-        stage_rows["discovery"], DiscoveryStatement, "discovery", issues
+        stage_rows["discovery"], DiscoveryStatementV12 if finalization else DiscoveryStatement, "discovery", issues
     )
     events = bind_discovery(discovery, binding, issues)
     if normalization:
@@ -975,7 +985,8 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
                     "candidate_handle": e.candidate_handle,
                     "event_kind":e.semantic.event_kind, "scope":e.semantic.scope,
                     "reason":e.semantic.reason,
-                    "trigger": e.semantic.trigger.model_dump(mode="json"),
+                    **({"statement": e.semantic.statement} if isinstance(e.semantic, DiscoveryStatementV12)
+                       else {"trigger": e.semantic.trigger.model_dump(mode="json")}),
                     "evidence_summary": [
                         c.model_dump(mode="json") for c in e.semantic.citations
                     ],
@@ -1064,7 +1075,8 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
                 "event_handle": e.candidate_handle,
                 "anchors": [a.model_dump(mode="json") for a in e.anchors],
                 "classification": "AGENT_PROVISIONAL",
-                "evidence_assertion": e.semantic.evidence_assertion,
+                **({"statement": e.semantic.statement} if isinstance(e.semantic, DiscoveryStatementV12)
+                   else {"evidence_assertion": e.semantic.evidence_assertion}),
                 "availability_status": "NOT_INFERRED_FROM_REPORT",
             }
             for e in events
@@ -1153,6 +1165,8 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
         result["normalization_contract"] = {"package_commit": FROZEN_COMMIT,
             "package_version":"0.1.1", "asset_sha256":registry.asset_hashes,
             "scope_profile_sha256":registry.profile_sha256,
+            "scope_profile_version":registry.profile["version"],
+            "wire_contract_version":inputs.schema_version,
             "scope_status":registry.profile["status"]}
         result["transition_analysis"] = "ENABLED" if inputs.enable_transition_analysis else "DISABLED_OPTIONAL"
         result["environment_exclusions"] = [{"event_handle":e.candidate_handle,

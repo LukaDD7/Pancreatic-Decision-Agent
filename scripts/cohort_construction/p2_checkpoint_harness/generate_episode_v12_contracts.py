@@ -1,13 +1,15 @@
-"""Emit only v1.2 runtime contracts; historical schema snapshots are immutable."""
+"""Emit v1.2.1 runtime contracts; historical schema snapshots are immutable."""
 
 from pathlib import Path
 import json
 
+from pancreatic_agent.episode_construction.semantic import DiscoveryStatementV12
+
 from pancreatic_agent.episode_construction.normalization import (
-    ConstructionInputV12,
+    ConstructionInputV12Finalization,
     NormalizedOpportunity,
     CPAdjudicationV12,
-    CPNormalization,
+    CPNormalizationV12,
 )
 
 
@@ -15,10 +17,11 @@ def contracts():
     return {
         cls.__name__ + ".schema.json": cls.model_json_schema()
         for cls in (
-            ConstructionInputV12,
+            ConstructionInputV12Finalization,
             NormalizedOpportunity,
             CPAdjudicationV12,
-            CPNormalization,
+            CPNormalizationV12,
+            DiscoveryStatementV12,
         )
     }
 
@@ -26,7 +29,7 @@ def contracts():
 def main():
     root = (
         Path(__file__).resolve().parents[3]
-        / "pancreatic_agent/episode_construction/schemas/v1.2"
+        / "pancreatic_agent/episode_construction/schemas/v1.2.1"
     )
     root.mkdir(parents=True, exist_ok=True)
     for name, schema in contracts().items():

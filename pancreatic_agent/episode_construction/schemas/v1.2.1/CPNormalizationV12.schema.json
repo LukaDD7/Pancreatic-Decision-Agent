@@ -1,0 +1,152 @@
+{
+  "$defs": {
+    "NormalizedUnitV12": {
+      "additionalProperties": false,
+      "properties": {
+        "primary_question_id": {
+          "enum": [
+            "DQ01",
+            "DQ02",
+            "DQ03",
+            "DQ04",
+            "DQ05",
+            "DQ06",
+            "DQ07",
+            "DQ08",
+            "DQ09",
+            "DQ10",
+            "DQ11",
+            "DQ12",
+            "DQ13",
+            "DQ14",
+            "OTHER",
+            "UNCLASSIFIABLE"
+          ],
+          "title": "Primary Question Id",
+          "type": "string"
+        },
+        "candidate_role": {
+          "enum": [
+            "POTENTIAL_DECISION_OPPORTUNITY",
+            "SUPPORTING_EVIDENCE_OR_EVENT",
+            "TREATMENT_CONTEXT",
+            "OUTCOME_OR_BOUNDARY",
+            "REPEATED_DOCUMENTATION",
+            "UNCERTAIN"
+          ],
+          "title": "Candidate Role",
+          "type": "string"
+        },
+        "pathway_relevance": {
+          "enum": [
+            "DIRECT_CURATIVE_RESECTION_PATHWAY",
+            "ENABLES_OR_CONSTRAINS_RESECTION_PATHWAY",
+            "NAT_OR_TREATMENT_CONTEXT",
+            "OUTCOME_OR_EPISODE_BOUNDARY",
+            "UNRELATED_TO_CURATIVE_PATHWAY",
+            "UNCERTAIN"
+          ],
+          "title": "Pathway Relevance",
+          "type": "string"
+        },
+        "evidence_refs": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Evidence Refs",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "clinical_phase_id": {
+          "anyOf": [
+            {
+              "enum": [
+                "PH01",
+                "PH02",
+                "PH03",
+                "PH04",
+                "PH05",
+                "PH06",
+                "PH07",
+                "PH08",
+                "PH09",
+                "PH10",
+                "PH99"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Clinical Phase Id"
+        },
+        "brief_rationale": {
+          "default": "",
+          "maxLength": 500,
+          "title": "Brief Rationale",
+          "type": "string"
+        },
+        "other_question_label": {
+          "anyOf": [
+            {
+              "maxLength": 180,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Other Question Label"
+        },
+        "other_question_definition": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Other Question Definition"
+        }
+      },
+      "required": [
+        "primary_question_id",
+        "candidate_role",
+        "pathway_relevance",
+        "evidence_refs"
+      ],
+      "title": "NormalizedUnitV12",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "candidate_handle": {
+      "minLength": 1,
+      "title": "Candidate Handle",
+      "type": "string"
+    },
+    "units": {
+      "items": {
+        "$ref": "#/$defs/NormalizedUnitV12"
+      },
+      "maxItems": 4,
+      "minItems": 1,
+      "title": "Units",
+      "type": "array"
+    }
+  },
+  "required": [
+    "candidate_handle",
+    "units"
+  ],
+  "title": "CPNormalizationV12",
+  "type": "object"
+}

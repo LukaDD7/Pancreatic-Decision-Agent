@@ -583,7 +583,7 @@ def test_new_contract_snapshots_and_legacy_contract_separation(registry):
 
     root = (
         Path(__file__).resolve().parents[2]
-        / "pancreatic_agent/episode_construction/schemas/v1.2"
+        / "pancreatic_agent/episode_construction/schemas/v1.2.1"
     )
     for name, schema in contracts().items():
         assert json.loads((root / name).read_text()) == schema

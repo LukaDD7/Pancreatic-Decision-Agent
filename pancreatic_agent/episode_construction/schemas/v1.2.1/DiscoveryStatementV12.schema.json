@@ -1,0 +1,105 @@
+{
+  "$defs": {
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_handle": {
+          "minLength": 1,
+          "title": "Source Handle",
+          "type": "string"
+        },
+        "quote": {
+          "description": "同一许可原文中逐字连续引文。",
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "重复引文的1起始位置序号。",
+          "title": "Occurrence"
+        }
+      },
+      "required": [
+        "source_handle",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "statement": {
+      "description": "简短、可独立核对的临床命题。",
+      "minLength": 1,
+      "title": "Statement",
+      "type": "string"
+    },
+    "event_kind": {
+      "enum": [
+        "MANAGEMENT_INTENT",
+        "ACTUAL_DECISION",
+        "CONDITIONAL_PLAN",
+        "REASSESSMENT",
+        "EXECUTION",
+        "REPEATED_STATEMENT",
+        "CLINICAL_STATUS",
+        "TREATMENT_RESPONSE_TOXICITY",
+        "DIAGNOSTIC_EVIDENCE",
+        "PATIENT_PREFERENCE",
+        "CLINICAL_BARRIER",
+        "UNKNOWN"
+      ],
+      "title": "Event Kind",
+      "type": "string"
+    },
+    "scope": {
+      "enum": [
+        "YES",
+        "NO",
+        "UNCERTAIN"
+      ],
+      "title": "Scope",
+      "type": "string"
+    },
+    "citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "minItems": 1,
+      "title": "Citations",
+      "type": "array"
+    },
+    "reason": {
+      "default": "",
+      "description": "必要时简述判断理由。NO 必须说明依据。",
+      "title": "Reason",
+      "type": "string"
+    },
+    "uncertainties": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Uncertainties",
+      "type": "array"
+    }
+  },
+  "required": [
+    "statement",
+    "event_kind",
+    "scope",
+    "citations"
+  ],
+  "title": "DiscoveryStatementV12",
+  "type": "object"
+}

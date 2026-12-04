@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
 from . import PROTOCOL_VERSION, SCHEMA_VERSION
-from .semantic import CPAdjudication, DiscoveryStatement, Trigger
+from .semantic import CPAdjudication, DiscoveryStatement, DiscoveryStatementV12, Trigger
 
 
 def canonical(value: Any) -> str:
@@ -142,7 +142,7 @@ class Receipt(RuntimeModel):
 class BoundStatement(RuntimeModel):
     event_id: str
     candidate_handle: str
-    semantic: DiscoveryStatement
+    semantic: DiscoveryStatement | DiscoveryStatementV12
     anchors: list[BoundAnchor]
     mechanical_receipt: Receipt
     input_occurrences: int = 1

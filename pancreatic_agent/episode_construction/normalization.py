@@ -13,12 +13,12 @@ import importlib.util
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
-from . import NORMALIZATION_PROTOCOL, NORMALIZATION_SCHEMA
+from . import FINALIZATION_SCHEMA, NORMALIZATION_PROTOCOL, NORMALIZATION_SCHEMA
 from .binding import BindingError
 from .runtime import ConstructionInput, Opportunity, digest, identity
-from .semantic import Citation, CPAdjudication, SemanticModel, Trigger
+from .semantic import Citation, CPAdjudication, DiscoveryStatementV12, SemanticModel, Trigger
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "configs/pdac_cp_normalization/v0.1"
@@ -147,6 +147,78 @@ class CPNormalization:
         return deepcopy(self.value)
 
 
+# The existing, audited question and phase registries remain the vocabulary.
+_FROZEN_DEFS = CPNormalization.model_json_schema()["$defs"]
+QuestionId = Literal[*_FROZEN_DEFS["questionId"]["enum"]]
+PhaseId = Literal[*_FROZEN_DEFS["phaseId"]["enum"]]
+CandidateRole = Literal[*_FROZEN_DEFS["candidateRole"]["enum"]]
+PathwayRelevance = Literal[*_FROZEN_DEFS["pathwayRelevance"]["enum"]]
+
+
+class NormalizedUnitV12(SemanticModel):
+    primary_question_id: QuestionId
+    candidate_role: CandidateRole
+    pathway_relevance: PathwayRelevance
+    evidence_refs: list[str] = Field(min_length=1, json_schema_extra={"uniqueItems": True})
+    clinical_phase_id: PhaseId | None = None
+    brief_rationale: str = Field(default="", max_length=500)
+    other_question_label: str | None = Field(default=None, max_length=180)
+    other_question_definition: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def classification_basis(self):
+        if len(set(self.evidence_refs)) != len(self.evidence_refs):
+            raise ValueError("EP12-F03: duplicate evidence refs")
+        if self.primary_question_id == "OTHER":
+            if not all(value and value.strip() for value in (self.other_question_label, self.other_question_definition)):
+                raise ValueError("EP12-F03: OTHER requires a question label and definition")
+        elif self.other_question_label is not None or self.other_question_definition is not None:
+            raise ValueError("EP12-F03: OTHER details require the OTHER question")
+        if self.primary_question_id == "UNCLASSIFIABLE" and not self.brief_rationale.strip():
+            raise ValueError("EP12-F03: UNCLASSIFIABLE requires an explanation")
+        return self
+
+
+class CPNormalizationV12(SemanticModel):
+    candidate_handle: str = Field(min_length=1)
+    units: list[NormalizedUnitV12] = Field(min_length=1, max_length=4)
+
+    @model_validator(mode="after")
+    def unit_identity(self):
+        keys = {(unit.primary_question_id, frozenset(unit.evidence_refs)) for unit in self.units}
+        if len(keys) != len(self.units):
+            raise ValueError("EP12-F03: units with the same question require distinguishable evidence")
+        return self
+
+
+class FinalizationRegistry(NormalizationRegistry):
+    version = FINALIZATION_SCHEMA
+    skill_overrides = NormalizationRegistry.skills_root.with_name("episode-protocol-v1.2.1")
+
+    def model_prompt(self):
+        # The versioned Skill defines the new item contract.
+        return ""
+
+    def scope(self, unit, *, related_questions=()):
+        receipt = super().scope(unit, related_questions=related_questions)
+        question = unit["primary_question_id"]
+        candidate_role = unit["candidate_role"]
+        relevance = unit["pathway_relevance"]
+        primary_question = self.profile["question_defaults"].get(question) == "PRIMARY_DECISION_CANDIDATE"
+        primary_pathway = self.profile["primary_candidate_guard"]["allowed_pathway_relevance"]
+        if (
+            question in {"OTHER", "UNCLASSIFIABLE"}
+            or candidate_role == "UNCERTAIN"
+            or relevance in {"UNCERTAIN", "UNRELATED_TO_CURATIVE_PATHWAY"}
+            or (primary_question and relevance not in primary_pathway)
+        ):
+            receipt["role"] = "REVIEW_REQUIRED"
+        elif primary_question and candidate_role in {"SUPPORTING_EVIDENCE_OR_EVENT", "REPEATED_DOCUMENTATION"}:
+            receipt["role"] = "CONTEXT_ONLY"
+        receipt["scope_resolution_version"] = self.version
+        return receipt
+
+
 class CPAdjudicationV12(SemanticModel):
     """CP independence plus the opportunity's acquisition position, not DQ taxonomy."""
 
@@ -185,6 +257,10 @@ class ConstructionInputV12(ConstructionInput):
     # Additional exact quotes explicitly bound within each Discovery parent.
     normalization_evidence: dict[str, list[Citation]] = Field(default_factory=dict)
     enable_transition_analysis: bool = False
+
+
+class ConstructionInputV12Finalization(ConstructionInputV12):
+    schema_version: Literal[FINALIZATION_SCHEMA] = FINALIZATION_SCHEMA
 
 
 class NormalizedOpportunity(Opportunity):
@@ -245,6 +321,11 @@ class NormalizationEvidence:
             raise BindingError(
                 "EP12-N02: normalization parent outside environment request"
             )
+        if "units" in row:
+            permitted = self.refs(parent)
+            if any(ref not in permitted for unit in row["units"] for ref in unit["evidence_refs"]):
+                raise BindingError("EP12-F03: evidence ref outside its parent")
+            return
         package_validator().validate_instance(
             row,
             supplied_candidate_handles=[parent],
@@ -255,7 +336,9 @@ class NormalizationEvidence:
         return [
             {
                 "candidate_handle": h,
-                "discovery_statement": e.semantic.model_dump(mode="json"),
+                "discovery_statement": e.semantic.model_dump(
+                    mode="json", exclude={"citations"} if isinstance(e.semantic, DiscoveryStatementV12) else None,
+                ),
                 "evidence": [
                     {
                         "evidence_ref": ref,
@@ -274,10 +357,12 @@ class NormalizationEvidence:
 
 def normalize_candidates(events, rows, binding, registry, issues, additional=None):
     catalog = NormalizationEvidence(events, binding, additional)
+    finalization = isinstance(registry, FinalizationRegistry)
+    contract = CPNormalizationV12 if finalization else CPNormalization
     by_parent = {}
     for raw in rows:
         try:
-            row = CPNormalization.model_validate(raw).model_dump()
+            row = contract.model_validate(raw).model_dump(exclude_none=True)
             catalog.validate(row)
             by_parent[row["candidate_handle"]] = row
         except (ValueError, BindingError) as exc:
@@ -289,17 +374,21 @@ def normalize_candidates(events, rows, binding, registry, issues, additional=Non
         if event.semantic.scope == "NO":
             continue
         row = by_parent.get(event.candidate_handle)
-        split = bool(row and row.get("split_proposal"))
-        components = row["split_proposal"]["components"] if split else [None]
-        for component in components:
-            unit = deepcopy(row)
-            if split:
-                unit.pop("split_proposal")
-                unit.update(
-                    component,
-                    secondary_question_ids=[],
-                    unitization_recommendation="ONE_CANDIDATE",
-                )
+        old_split = bool(row and not finalization and row.get("split_proposal"))
+        if not row:
+            units = [None]
+        elif finalization:
+            units = row["units"]
+        elif old_split:
+            units = [
+                {**{key: value for key, value in row.items() if key != "split_proposal"},
+                 **component, "secondary_question_ids": [],
+                 "unitization_recommendation": "ONE_CANDIDATE"}
+                for component in row["split_proposal"]["components"]
+            ]
+        else:
+            units = [row]
+        for index, unit in enumerate(units):
             refs = unit["evidence_refs"] if unit else []
             anchors = (
                 [catalog.refs(event.candidate_handle)[r] for r in refs]
@@ -315,12 +404,11 @@ def normalize_candidates(events, rows, binding, registry, issues, additional=Non
                 question,
                 sorted(a.anchor_id for a in anchors),
             )
-            related = (
-                set([row["primary_question_id"], *row["secondary_question_ids"]])
-                - {question}
-                if row
-                else set()
-            )
+            related = {
+                item["primary_question_id"] for item in units if item
+            } - {question}
+            if row and not finalization:
+                related = {row["primary_question_id"], *row["secondary_question_ids"]} - {question}
             domain = registry.validator.derive_domain_id(question, registry.document)
             scope = (
                 registry.scope(unit, related_questions=related)
@@ -337,7 +425,7 @@ def normalize_candidates(events, rows, binding, registry, issues, additional=Non
                     patient_id=binding.patient_id,
                     opportunity_type="UNKNOWN",
                     cp_origin="UNRESOLVED",
-                    clinical_phase=unit["clinical_phase_id"] if unit else "UNKNOWN",
+                    clinical_phase=(unit or {}).get("clinical_phase_id") or "UNKNOWN",
                     decision_domain=domain or "UNKNOWN",
                     decision_question=None,
                     trigger=Trigger(),
@@ -355,13 +443,15 @@ def normalize_candidates(events, rows, binding, registry, issues, additional=Non
                     research_scope=scope,
                     normalization_provenance={
                         "parent_event_handle": event.candidate_handle,
-                        "source_unitization": row["unitization_recommendation"]
-                        if row
-                        else None,
-                        "split_component": component,
-                        "component_metadata_basis": "PARENT_CLASSIFICATION_INHERITED_NOT_REJUDGED"
-                        if split
-                        else "DIRECT_NORMALIZATION",
+                        **({
+                            "unit_count": len(units) if row else 0,
+                            "contract_version": FINALIZATION_SCHEMA,
+                        } if finalization else {
+                            "source_unitization": row["unitization_recommendation"] if row else None,
+                            "split_component": row["split_proposal"]["components"][index] if old_split else None,
+                            "component_metadata_basis": "PARENT_CLASSIFICATION_INHERITED_NOT_REJUDGED"
+                            if old_split else "DIRECT_NORMALIZATION",
+                        }),
                         "scoped_anchor_ids": [a.anchor_id for a in anchors],
                         "package_commit": FROZEN_COMMIT,
                         "package_version": "0.1.1",
