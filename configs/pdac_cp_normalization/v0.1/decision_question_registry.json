@@ -1,0 +1,266 @@
+{
+  "registry_id": "PDAC_CURATIVE_PATHWAY_DECISION_QUESTION_REGISTRY",
+  "version": "0.1.1",
+  "status": "PROVISIONAL_FOR_PILOT",
+  "purpose": "Normalize the clinical question represented by a candidate event/opportunity in a PDAC curative-intent management environment.",
+  "domains": [
+    {
+      "domain_id": "D1",
+      "label": "Diagnosis & Disease Extent",
+      "definition": "Diagnosis & Disease Extent: confirmation and local/distant staging relevant to curative pathway.",
+      "question_ids": [
+        "DQ01",
+        "DQ02"
+      ]
+    },
+    {
+      "domain_id": "D2",
+      "label": "Resectability Profile",
+      "definition": "Resectability Profile: anatomical, biological, and conditional/host dimensions (IAP ABC framework).",
+      "question_ids": [
+        "DQ03",
+        "DQ04",
+        "DQ05"
+      ]
+    },
+    {
+      "domain_id": "D3",
+      "label": "Initial Curative Strategy",
+      "definition": "Initial Curative Strategy: upfront surgery versus preoperative/NAT strategy; environment context by default.",
+      "question_ids": [
+        "DQ06"
+      ]
+    },
+    {
+      "domain_id": "D4",
+      "label": "NAT Course & Response",
+      "definition": "NAT Course & Response: delivery/tolerability and restaging evidence; retained in environment.",
+      "question_ids": [
+        "DQ07",
+        "DQ08"
+      ]
+    },
+    {
+      "domain_id": "D5",
+      "label": "Surgical Pathway & Readiness",
+      "definition": "Surgical Pathway & Readiness: post-NAT surgical assessment, readiness, pathway barriers, curative-intent status.",
+      "question_ids": [
+        "DQ09",
+        "DQ10",
+        "DQ11",
+        "DQ12"
+      ]
+    },
+    {
+      "domain_id": "D6",
+      "label": "Operative & Outcome",
+      "definition": "Operative & Outcome: actual exploration, findings, resection and postoperative pathology.",
+      "question_ids": [
+        "DQ13",
+        "DQ14"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "question_id": "DQ01",
+      "domain_id": "D1",
+      "label": "Diagnostic confirmation",
+      "canonical_question": "Is PDAC diagnosis sufficiently established for the next step in the curative-intent pathway?",
+      "definition": "Tissue/cytology confirmation, repeat sampling, or diagnostic clarification.",
+      "default_current_study_role": "CONTEXT_ONLY",
+      "source_basis": [
+        "ASCO_2019",
+        "ESMO_2023",
+        "JAMA_2025"
+      ]
+    },
+    {
+      "question_id": "DQ02",
+      "domain_id": "D1",
+      "label": "Disease extent / metastatic status",
+      "canonical_question": "What is the current local and distant disease extent, and could it change the curative-intent pathway?",
+      "definition": "Baseline staging, suspicious distant lesions, occult metastasis clarification, peritoneal disease.",
+      "default_current_study_role": "PATHWAY_ENABLING_REVIEW",
+      "source_basis": [
+        "ASCO_2019",
+        "ESMO_2023",
+        "JAMA_2025"
+      ]
+    },
+    {
+      "question_id": "DQ03",
+      "domain_id": "D2",
+      "label": "Baseline anatomic resectability",
+      "canonical_question": "What is the anatomical resectability category and which vascular/anatomic features determine it?",
+      "definition": "Arterial/venous contact, encasement, narrowing, occlusion, reconstructibility, margin risk.",
+      "default_current_study_role": "PRIMARY_DECISION_CANDIDATE",
+      "source_basis": [
+        "NCCN_2026_PUBLIC_SUMMARY",
+        "ESMO_2023",
+        "IAP_2017",
+        "ISGPS_2014",
+        "SAR_APA_2014"
+      ]
+    },
+    {
+      "question_id": "DQ04",
+      "domain_id": "D2",
+      "label": "Biological / occult metastatic risk",
+      "canonical_question": "Do biological or suspicious metastatic features alter curative-intent resection suitability?",
+      "definition": "Suspicious but unconfirmed metastasis, suspicious nodes, CA19-9 interpreted in context.",
+      "default_current_study_role": "PATHWAY_ENABLING_REVIEW",
+      "source_basis": [
+        "IAP_2017",
+        "ESMO_2023",
+        "ASCO_2019",
+        "JAMA_2025"
+      ]
+    },
+    {
+      "question_id": "DQ05",
+      "domain_id": "D2",
+      "label": "Host condition / operative candidacy",
+      "canonical_question": "Is the patient's current physiological and comorbidity profile compatible with major pancreatic surgery, or potentially reversible?",
+      "definition": "Performance status, frailty, comorbidity, nutrition, organ function, cardiopulmonary risk.",
+      "default_current_study_role": "PRIMARY_DECISION_CANDIDATE",
+      "source_basis": [
+        "IAP_2017",
+        "ESMO_2023",
+        "ASCO_2019",
+        "JAMA_2025"
+      ]
+    },
+    {
+      "question_id": "DQ06",
+      "domain_id": "D3",
+      "label": "Initial curative-intent strategy selection",
+      "canonical_question": "Which initial pathway is selected: upfront surgery, preoperative/NAT strategy, or further evaluation?",
+      "definition": "Explicit MDT/treating-team choice of initial pathway and documented rationale/alternatives.",
+      "default_current_study_role": "CONTEXT_ONLY",
+      "source_basis": [
+        "ESMO_2023",
+        "ASCO_2019",
+        "JAMA_2025"
+      ]
+    },
+    {
+      "question_id": "DQ07",
+      "domain_id": "D4",
+      "label": "NAT delivery / tolerability",
+      "canonical_question": "How is NAT delivered and tolerated, and what treatment-course changes or complications are documented?",
+      "definition": "Regimen/cycle/dose, delay, hold/resume, toxicity, supportive care, treatment complications.",
+      "default_current_study_role": "CONTEXT_ONLY",
+      "source_basis": [
+        "JAMA_2025",
+        "ESMO_2023"
+      ]
+    },
+    {
+      "question_id": "DQ08",
+      "domain_id": "D4",
+      "label": "NAT response / restaging evidence",
+      "canonical_question": "What new radiographic, biochemical, and clinical evidence is available at interval or post-NAT restaging?",
+      "definition": "Restaging CT, CA19-9, symptoms, clinical review, MDT restaging; evidence context rather than surgical decision.",
+      "default_current_study_role": "CONTEXT_ONLY",
+      "source_basis": [
+        "ASCO_2019",
+        "ESMO_2023",
+        "JAMA_2025"
+      ]
+    },
+    {
+      "question_id": "DQ09",
+      "domain_id": "D5",
+      "label": "Post-NAT resectability / surgical exploration",
+      "canonical_question": "After NAT/induction, should the patient proceed to surgical exploration or further curative-intent surgical assessment?",
+      "definition": "Explicit surgeon/MDT decision to proceed, defer, or not proceed to exploration after restaging.",
+      "default_current_study_role": "PRIMARY_DECISION_CANDIDATE",
+      "source_basis": [
+        "ASCO_2019",
+        "ESMO_2023",
+        "JAMA_2025"
+      ]
+    },
+    {
+      "question_id": "DQ10",
+      "domain_id": "D5",
+      "label": "Preoperative readiness / optimization",
+      "canonical_question": "Is the patient physiologically and medically ready for surgery now, or should surgery be delayed for optimization?",
+      "definition": "Explicit go/no-go or delay decision due to performance, frailty, nutrition, comorbidity, organ function.",
+      "default_current_study_role": "PRIMARY_DECISION_CANDIDATE",
+      "source_basis": [
+        "ASCO_2019",
+        "ESMO_2023",
+        "JAMA_2025",
+        "NICE_NG85"
+      ]
+    },
+    {
+      "question_id": "DQ11",
+      "domain_id": "D5",
+      "label": "Pathway-enabling complication management",
+      "canonical_question": "Is a complication or reversible barrier being managed in a way that enables, delays, or constrains the surgical pathway?",
+      "definition": "Biliary/gastric outlet obstruction, cholangitis, bleeding, pain/nutrition barriers when linked to pathway.",
+      "default_current_study_role": "CONTEXT_ONLY",
+      "source_basis": [
+        "NICE_NG85",
+        "JAMA_2025",
+        "ESMO_2023"
+      ]
+    },
+    {
+      "question_id": "DQ12",
+      "domain_id": "D5",
+      "label": "Curative-intent pathway status",
+      "canonical_question": "Should curative-intent resection management continue, terminate, or be reactivated?",
+      "definition": "Explicit abandonment/restart due to progression, metastasis, irreversible fitness limits, patient preference.",
+      "default_current_study_role": "PRIMARY_DECISION_CANDIDATE",
+      "source_basis": [
+        "JAMA_2025",
+        "ESMO_2023",
+        "ASCO_2019"
+      ]
+    },
+    {
+      "question_id": "DQ13",
+      "domain_id": "D6",
+      "label": "Operative exploration / intraoperative findings",
+      "canonical_question": "What was found at exploration, and was planned resection technically feasible?",
+      "definition": "Actual operation, occult metastasis, unresectability at surgery, aborted exploration.",
+      "default_current_study_role": "OUTCOME_OR_EPISODE_BOUNDARY",
+      "source_basis": [
+        "ISGPS_2014",
+        "JAMA_2025"
+      ]
+    },
+    {
+      "question_id": "DQ14",
+      "domain_id": "D6",
+      "label": "Resection / postoperative pathology outcome",
+      "canonical_question": "What definitive surgical and pathological outcome followed the pathway?",
+      "definition": "Resection status, margin status, pathological stage/response, postoperative pathology.",
+      "default_current_study_role": "OUTCOME_ONLY",
+      "source_basis": [
+        "JAMA_2025",
+        "ESMO_2023",
+        "ISGPS_2014"
+      ]
+    }
+  ],
+  "special_values": {
+    "OTHER": "Clinical question is clear but not represented; provide concise label and definition.",
+    "UNCLASSIFIABLE": "Evidence is insufficient/ambiguous to identify the question. Not a synonym for OTHER."
+  },
+  "global_rules": [
+    "Environment scope is broader than the current study scope. Retain all relevant diagnosis, staging, NAT, toxicity, restaging, surgical and outcome events.",
+    "NAT regimen/cycle/dose/delay/toxicity management is represented in the environment and is CONTEXT_ONLY by default.",
+    "An explicit decision to terminate or reactivate curative-intent resection is DQ12 even when triggered by NAT toxicity or progression.",
+    "A report/test arrival alone is not automatically a CP; without a documented review, unresolved question or decision opportunity, retain it as supporting evidence.",
+    "Clinical phase and decision question are separate. Derive the parent domain from the selected question ID; do not ask the Agent to output both.",
+    "A normalized candidate is not automatically a confirmed independent CP. Final CP adjudication is separate.",
+    "Do not require a prior/subsequent comparable CP for candidate retention.",
+    "Do not assess Action Space, action correctness, clinical severity, or RSI performance in this stage.",
+    "Preserve original source wording, evidence handles and temporal metadata; normalized labels never replace source evidence."
+  ]
+}

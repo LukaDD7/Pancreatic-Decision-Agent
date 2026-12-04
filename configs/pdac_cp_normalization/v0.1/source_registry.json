@@ -1,0 +1,52 @@
+{
+  "sources": [
+    {
+      "source_id": "NCCN_2026_PUBLIC_SUMMARY",
+      "reference": "Ko AH et al. Pancreatic Adenocarcinoma, Version 4.2026. JNCCN. 2026;24(10). DOI:10.6004/jnccn.2026.0046.",
+      "url": "https://pubmed.ncbi.nlm.nih.gov/42869082/",
+      "use": "High-level scope only: multidisciplinary diagnosis, staging and management across resectability groups."
+    },
+    {
+      "source_id": "ESMO_2023",
+      "reference": "Conroy T et al. Pancreatic cancer: ESMO Clinical Practice Guideline. Ann Oncol. 2023;34(11):987-1002. DOI:10.1016/j.annonc.2023.08.009.",
+      "url": "https://www.annalsofoncology.org/article/S0923-7534(23)00824-4/fulltext",
+      "use": "Imaging, MDT review, NCCN anatomical plus IAP biological/conditional resectability, resectable/BR/LAPC strategies and post-induction surgery assessment."
+    },
+    {
+      "source_id": "ASCO_2019",
+      "reference": "Khorana AA et al. Potentially Curable Pancreatic Adenocarcinoma: ASCO Clinical Practice Guideline Update. JCO. 2019;37(23). DOI:10.1200/JCO.19.00946.",
+      "url": "https://ascopubs.org/doi/10.1200/JCO.19.00946",
+      "use": "Initial staging, PS/comorbidity/goals, preoperative therapy criteria, complete restaging before final surgical planning."
+    },
+    {
+      "source_id": "IAP_2017",
+      "reference": "Isaji S et al. International consensus on definition and criteria of BR-PDAC 2017. Pancreatology. 2018;18(1):2-11. DOI:10.1016/j.pan.2017.11.011.",
+      "url": "https://pubmed.ncbi.nlm.nih.gov/29191513/",
+      "use": "ABC: anatomical, biological and conditional dimensions."
+    },
+    {
+      "source_id": "JAMA_2025",
+      "reference": "Cloyd JM et al. Best Practices for Delivering Neoadjuvant Therapy in PDAC. JAMA Surg. 2025;160(2):172-180. DOI:10.1001/jamasurg.2024.5191.",
+      "url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC11618571/",
+      "use": "82 consensus practices; before/during/after NAT; restaging q2-3 months; surgical assessment factors; treatment context and outcomes."
+    },
+    {
+      "source_id": "ISGPS_2014",
+      "reference": "Bockhorn M et al. Borderline resectable pancreatic cancer: ISGPS consensus. Surgery. 2014;155(6):977-988. DOI:10.1016/j.surg.2014.02.001.",
+      "url": "https://pubmed.ncbi.nlm.nih.gov/24856119/",
+      "use": "Pancreas-protocol CT, high-volume MDT, vascular involvement, exploration and venous resection context."
+    },
+    {
+      "source_id": "SAR_APA_2014",
+      "reference": "Al-Hawary MM et al. PDAC radiology reporting template: SAR/APA consensus. Gastroenterology. 2014;146(1):291-304.e1. DOI:10.1053/j.gastro.2013.11.004.",
+      "url": "https://pubmed.ncbi.nlm.nih.gov/24355035/",
+      "use": "Standardized imaging terminology and reporting to support consistent staging and research."
+    },
+    {
+      "source_id": "NICE_NG85",
+      "reference": "NICE. Pancreatic cancer in adults: diagnosis and management. NG85.",
+      "url": "https://www.nice.org.uk/guidance/ng85/chapter/recommendations",
+      "use": "Biliary/duodenal obstruction decisions and relationship to surgical fitness/timing."
+    }
+  ]
+}
