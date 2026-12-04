@@ -34,7 +34,8 @@ from pancreatic_agent.episode_construction.runtime import (
     VerifiedTime,
     canonical,
 )
-from pancreatic_agent.episode_construction.semantic import DiscoveryStatement, Citation
+from pancreatic_agent.episode_construction.semantic import DiscoveryStatement, DiscoveryStatementV12, Citation
+from pancreatic_agent.episode_construction.normalization import CPNormalizationV12, NormalizedUnitV12
 
 ALIAS = "SYNTHETIC-NORMALIZATION"
 EXAMPLES = package_validator().load_asset_jsonl("examples.jsonl")
@@ -648,6 +649,25 @@ def make_case(tmp_path, observations, *, examples=None, **kw):
     return case
 
 
+def live_discovery(response, binding):
+    rows = [
+        {**row, "statement": row["citations"][0]["quote"]}
+        for row in json.loads(response.response_text)
+    ]
+    events = bind_discovery(
+        [DiscoveryStatementV12.model_validate(row) for row in rows], binding, [],
+    )
+    return recorded("discovery", rows), events
+
+
+def wire_unit(row, **updates):
+    unit = {
+        key: row[key] for key in NormalizedUnitV12.model_fields if key in row and row[key] is not None
+    }
+    unit.update(updates)
+    return unit
+
+
 def observation(items):
     from pancreatic_agent.sequential.model_gateway import ProviderObservation
     from pancreatic_agent.contracts.pdac_v21.common import Usage
@@ -665,14 +685,17 @@ def test_live_wire_contract_seven_requests_and_optional_transition(tmp_path):
     from pancreatic_agent.episode_construction.live import usage_totals
 
     discovery = {
+        "statement": EXAMPLES[0]["input"],
         "citations": [{"source_handle": "S0001", "quote": EXAMPLES[0]["input"]}],
         "event_kind": "REASSESSMENT",
         "scope": "YES",
         "reason": "Synthetic source statement",
     }
-    norm = deepcopy(EXAMPLES[0]["output"])
-    norm.update(candidate_handle="E0001", evidence_refs=["E0001-Q0001"])
+    norm = {"candidate_handle": "E0001", "units": [
+        wire_unit(EXAMPLES[0]["output"], evidence_refs=["E0001-Q0001"])
+    ]}
     cp = adjudication({"candidate_handle": "C0001"})
+    cp["opportunity_test"] = {"opportunity_existence": "EXISTS"}
     life = dict(
         candidate_handle="C0001",
         semantic_disposition="START",
@@ -715,7 +738,7 @@ def test_live_wire_contract_seven_requests_and_optional_transition(tmp_path):
         for m in normal_request["messages"]
         if m.get("content", "").startswith('{"clinical_reference":')
     )
-    assert task["item_schema"] == CPNormalization.model_json_schema()
+    assert task["item_schema"] == CPNormalizationV12.model_json_schema()
     assert task["input"]["events"][0]["candidate_handle"] == "E0001"
     assert task["input"]["events"][0]["evidence"][0]["evidence_ref"] == "E0001-Q0001"
     assert all(
@@ -790,27 +813,37 @@ def test_live_normalization_repair_preserves_valid_siblings_and_batch_permission
     from pancreatic_agent.episode_construction.live import SourceTools, usage_totals
 
     case.source_tools = SourceTools(case.binding)
-    case.responses = [inp.responses[0]]
+    response, bound_events = live_discovery(inp.responses[0], case.binding)
+    case.responses = [response]
     case.rebuild()
     events = case.result["model_inputs"]["domain-projection"]["events"]
     public = {h: case.handles[h] for h in case.handles}
-    by_parent = {r["candidate_handle"]: r for r in rows}
+    by_quote = {example["input"]: example["output"] for example in examples}
+    catalog = NormalizationEvidence(bound_events, case.binding)
+    by_parent = {
+        event.candidate_handle: {
+            "candidate_handle": event.candidate_handle,
+            "units": [wire_unit(by_quote[event.anchors[0].exact_quote],
+                       evidence_refs=list(catalog.refs(event.candidate_handle)))],
+        }
+        for event in bound_events
+    }
     first = deepcopy(by_parent[events[0]["candidate_handle"]])
     second = deepcopy(by_parent[events[1]["candidate_handle"]])
     first["candidate_handle"] = public[first["candidate_handle"]]
     second["candidate_handle"] = public[second["candidate_handle"]]
     bad = deepcopy(second)
-    bad["evidence_refs"] = first["evidence_refs"]
+    bad["units"][0]["evidence_refs"] = first["units"][0]["evidence_refs"]
     # Repair tries to rewrite the valid sibling before fixing the rejected parent.
     changed = deepcopy(first)
-    changed["primary_question_id"] = "DQ04"
+    changed["units"][0]["primary_question_id"] = "DQ04"
     case.gateway.adapter.observations.extend(
         [observation([first, bad]), observation([changed, second])]
     )
     result = case.task("domain-projection", "001", {"events": events})
     assert (
         len(result) == 2
-        and result[0]["primary_question_id"] == first["primary_question_id"]
+        and result[0]["units"][0]["primary_question_id"] == first["units"][0]["primary_question_id"]
     )
     assert any("REPAIR_CANNOT_REPLACE_VALID_SIBLING" in r["code"] for r in case.invalid)
     # An otherwise valid discovered parent outside the current unit is rejected.
@@ -827,21 +860,12 @@ def test_live_normalization_repair_preserves_valid_siblings_and_batch_permission
 def test_live_quote_binding_is_parent_scoped_and_persisted(tmp_path):
     case = make_case(tmp_path, [])
     inp, _ = fixture([EXAMPLES[0]])
-    case.responses = [inp.responses[0]]
+    response, bound_events = live_discovery(inp.responses[0], case.binding)
+    case.responses = [response]
     case.rebuild()
     events = case.result["model_inputs"]["domain-projection"]["events"]
     case.task_parent_handles = {events[0]["candidate_handle"]}
-    case.normalization_catalog = NormalizationEvidence(
-        bind_discovery(
-            [
-                DiscoveryStatement.model_validate(r)
-                for r in json.loads(inp.responses[0].response_text)
-            ],
-            case.binding,
-            [],
-        ),
-        case.binding,
-    )
+    case.normalization_catalog = NormalizationEvidence(bound_events, case.binding)
     ref = case.bind_candidate_quote("E0001", "S0001", "pancreas-protocol CT")
     assert ref["evidence_ref"] == "E0001-Q0002"
     assert case.bind_candidate_quote("E0001", "S0001", "pancreas-protocol CT") == ref
@@ -916,14 +940,12 @@ def test_live_split_quote_tool_interruption_resumes_without_new_requests(tmp_pat
             for q in quotes
         ]
     }
-    output = deepcopy(example["output"])
-    output["candidate_handle"] = "E0001"
-    mapping = dict(
-        zip(example["supplied_evidence_handles"], ["E0001-Q0002", "E0001-Q0003"])
-    )
-    output["evidence_refs"] = [mapping[r] for r in output["evidence_refs"]]
-    for component in output["split_proposal"]["components"]:
-        component["evidence_refs"] = [mapping[r] for r in component["evidence_refs"]]
+    mapping = dict(zip(example["supplied_evidence_handles"], ["E0001-Q0002", "E0001-Q0003"]))
+    output = {"candidate_handle": "E0001", "units": [
+        wire_unit(example["output"], primary_question_id=component["primary_question_id"],
+                  evidence_refs=[mapping[ref] for ref in component["evidence_refs"]])
+        for component in example["output"]["split_proposal"]["components"]
+    ]}
     tool_observation = ProviderObservation(
         status="SUCCESS",
         raw_content=canonical(tool_calls),
@@ -935,7 +957,8 @@ def test_live_split_quote_tool_interruption_resumes_without_new_requests(tmp_pat
         tmp_path, [tool_observation, observation([output])], examples=[base]
     )
     inp, _ = fixture([base])
-    case.responses = [inp.responses[0]]
+    discovery_response, _ = live_discovery(inp.responses[0], case.binding)
+    case.responses = [discovery_response]
     case.rebuild()
     payload = case.result["model_inputs"]["domain-projection"]
     original = case.transport.complete
@@ -966,7 +989,7 @@ def test_live_split_quote_tool_interruption_resumes_without_new_requests(tmp_pat
         protocol="1.2",
         data_origin="SYNTHETIC",
     )
-    resumed.responses = [inp.responses[0]]
+    resumed.responses = [discovery_response]
     resumed.rebuild()
     items = resumed.task(
         "domain-projection", "001", resumed.result["model_inputs"]["domain-projection"]

@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from pancreatic_agent.episode_construction import FINALIZATION_SCHEMA, NORMALIZATION_SCHEMA
 from pancreatic_agent.episode_construction.registry import STAGES
 from pancreatic_agent.episode_construction.runtime import digest
 
@@ -49,16 +50,23 @@ def ledger_time(value):
     return parsed.astimezone(timezone.utc).isoformat() if parsed.tzinfo else None
 
 
-def audit(root, output):
+def audit(root, output, *, ledger_path=None):
     root,output=Path(root).resolve(),Path(output).resolve()
     output.mkdir(parents=True,exist_ok=False,mode=0o700)
     plan=read(root/'pilot_plan.json')
     planned={c['patient_alias']:c for c in plan['cases']}
-    connection=sqlite3.connect((root/'runs.sqlite3').as_uri()+'?mode=ro',uri=True)
+    ledger_path=Path(ledger_path).resolve() if ledger_path else root/'runs.sqlite3'
+    connection=sqlite3.connect(ledger_path.as_uri()+'?mode=ro',uri=True)
     connection.row_factory=sqlite3.Row
     ledger=[dict(r) for r in connection.execute(
         'SELECT m.*,r.patient_id FROM model_invocations m JOIN runs r USING(run_id) ORDER BY m.created_at')]
     connection.close()
+    if ledger_path != root/'runs.sqlite3':
+        experiment_runs = {
+            read(path)["run_id"]
+            for alias in planned for path in (root/alias/"run_lineage").glob("*.json")
+        }
+        ledger = [row for row in ledger if row["run_id"] in experiment_runs]
     manifest=[];problems=[];calls=[];cases=[]
     unexpected={r['patient_id'] for r in ledger}-set(planned)
     if unexpected:problems.append({'code':'UNPLANNED_PATIENT_IN_LEDGER','patients':sorted(unexpected)})
@@ -94,7 +102,7 @@ def audit(root, output):
             if not all(checks.values()):problems.append({'code':'CALL_INTEGRITY_MISMATCH','invocation_id':row['invocation_id'],'checks':checks})
             config_path=case/'run_configs'/(request['config_hash']+'.json')
             config=read(config_path) if config_path.exists() else read(case/'run_config.json')
-            skill_name=('episode-protocol-v12-' if config['schema']=='1.2.0' else 'episode-protocol-v11-')+request['stage']
+            skill_name=('episode-protocol-v12-' if config['schema'] in {NORMALIZATION_SCHEMA, FINALIZATION_SCHEMA} else 'episode-protocol-v11-')+request['stage']
             messages=request['request']['messages']
             injected=[m['content'] for m in messages if (m.get('content') or '').startswith('[skill: '+skill_name+']')]
             matching=[(p,s) for p,s in sessions if s.get('name')==skill_name and any(s.get('text')==x for x in injected)]
@@ -213,8 +221,9 @@ def audit(root, output):
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pilot',required=True,type=Path);parser.add_argument('--output',required=True,type=Path)
+    parser.add_argument('--ledger',type=Path,help='Original shared ledger for a v1.2 pilot artifact directory')
     args=parser.parse_args(argv)
-    print(json.dumps(audit(args.pilot,args.output),ensure_ascii=False))
+    print(json.dumps(audit(args.pilot,args.output,ledger_path=args.ledger),ensure_ascii=False))
 
 
 if __name__=='__main__':raise SystemExit(main())

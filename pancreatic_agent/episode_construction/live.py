@@ -10,6 +10,7 @@ import dataclasses
 import fcntl
 import hashlib
 import json
+import math
 import os
 import time
 from collections import Counter
@@ -28,23 +29,28 @@ from scripts.cohort_construction.p2_checkpoint_harness.tokens import TokenMeter
 from scripts.cohort_construction.p2_auto_checkpoint.fhir_io import _deidentify_imported_sources
 
 from .binding import SourceBinding, BindingError, assert_model_surface
+from .budget import DEFAULT_EPISODE_BUDGET, LEGACY_STAGE_INPUT_TOKENS, ORIGINAL_CASE_TOKEN_CAP, EpisodeBudget
 from .registry import RuleRegistry, StageSkills, STAGES
 from .runtime import ConstructionInput, RecordedResponse, SourceRecord, canonical, digest
-from .semantic import (SourceInventoryAssessment, DiscoveryStatement, DomainProjection,
+from .semantic import (SourceInventoryAssessment, DiscoveryStatement, DiscoveryStatementV12, DomainProjection,
     CPAdjudication, LifecycleProposal, RelationJudgment, TemporalAssessment, MaterialProposal)
 from .pipeline import run_construction
-from .normalization import (ConstructionInputV12, NormalizationRegistry, CPNormalization,
+from .normalization import (ConstructionInputV12Finalization, FinalizationRegistry, CPNormalizationV12,
     CPAdjudicationV12, NormalizationEvidence)
 from .runtime import BoundStatement
 from .semantic import Citation
 
 SCHEMAS = dict(zip(STAGES, (SourceInventoryAssessment, DiscoveryStatement, DomainProjection,
     CPAdjudication, LifecycleProposal, RelationJudgment, TemporalAssessment, MaterialProposal)))
-CASE_REQUEST_CAP = 40
-CASE_TOKEN_CAP = 500_000
-GLOBAL_REQUEST_CAP = 120
-GLOBAL_TOKEN_CAP = 1_500_000
+CASE_REQUEST_CAP = DEFAULT_EPISODE_BUDGET.case_request_cap
+CASE_TOKEN_CAP = DEFAULT_EPISODE_BUDGET.case_token_cap
+GLOBAL_REQUEST_CAP = DEFAULT_EPISODE_BUDGET.global_request_cap
+GLOBAL_TOKEN_CAP = DEFAULT_EPISODE_BUDGET.global_token_cap
 
+LIVE_SYSTEM_PROMPT=("你是PDAC回顾性Episode构建的本阶段Agent。临床判断只由你依据许可原文提出。"
+            "程序分配来源与候选句柄、执行引用核验与状态持久化。各阶段职责见本次加载的Skill。"
+            "禁止将候选行动当医生Q2 Reference。原文可能包含未来病程；严格回放资格独立门禁。"
+            "请结束时使用final.items逐项输出，不调用record_relation（本阶段没有该工具）。")
 
 def save_json(path, value, *, immutable=False):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
@@ -182,14 +188,17 @@ def budget_envelope(repository):
     """
     patients=[r[0] for r in repository.connection.execute('SELECT DISTINCT patient_id FROM runs')]
     totals={p:usage_totals(repository,patient_id=p) for p in patients}
-    return {"accounted_token_envelope":sum(CASE_TOKEN_CAP if t['unknown_usage_invocations'] else t['reported_tokens'] for t in totals.values()),
+    return {"accounted_token_envelope":sum(max(ORIGINAL_CASE_TOKEN_CAP,t['reported_tokens']) if t['unknown_usage_invocations'] else t['reported_tokens'] for t in totals.values()),
         "quarantined_patients":[p for p,t in totals.items() if t['unknown_usage_invocations']],
-        "unknown_case_token_reserve":CASE_TOKEN_CAP,"usage_settled":False if any(t['unknown_usage_invocations'] for t in totals.values()) else True}
+        "unknown_case_token_reserve":ORIGINAL_CASE_TOKEN_CAP,"usage_settled":False if any(t['unknown_usage_invocations'] for t in totals.values()) else True}
 
 
 class GatewayTransport:
     """Synchronous Agent adapter; all network calls remain in UnifiedModelGateway."""
-    def __init__(self, gateway, context, scope, config_hash, model, out, *, contract_prefix="EPISODE11", request_prefix="EP11"):
+    def __init__(self, gateway, context, scope, config_hash, model, out, *, contract_prefix="EPISODE11", request_prefix="EP11",
+                 limits: EpisodeBudget = DEFAULT_EPISODE_BUDGET):
+        limits.validate_provider(gateway.provider_profile, model)
+        self.limits = limits
         self.contract_prefix, self.request_prefix = contract_prefix, request_prefix
         self.gateway,self.repository,self.context = gateway,gateway.repository,context
         self.scope,self.config_hash,self.model = scope,config_hash,model
@@ -207,7 +216,7 @@ class GatewayTransport:
         rid=digest([self.context.run_id,self.stage,self.unit,task,wire_messages])
         request=ModelRequest.model_validate_json(canonical(dict(request_id=self.request_prefix+"-"+rid,
             messages=wire_messages, model=self.model, temperature=0,
-            max_output_tokens=10_000,timeout_seconds=240.0,
+            max_output_tokens=self.limits.max_output_tokens,timeout_seconds=240.0,
             output_contract=self.contract_prefix+"_"+self.stage.replace("-","_").upper(),response_mode="JSON_OBJECT")),strict=True)
         self.gateway.bind_source_request(request,self.context,self.scope,self.config_hash)
         req_hash=digest(request.model_dump(mode="json"))
@@ -260,10 +269,14 @@ class GatewayTransport:
         # One exclusive pilot executor; query durable Gateway counts before
         # every dispatch. Unknown usage stops subsequent dispatch conservatively.
         estimated_context=self.meter.measure(messages)
-        if estimated_context+12_000>131_072:
+        if estimated_context>self.limits.request_input_tokens:
             raise PilotBudgetStop("FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
-        reservation=max(estimated_context*2, len(canonical(messages)))+10_000
-        for patient,rcap,tcap in ((self.context.patient_id,CASE_REQUEST_CAP,CASE_TOKEN_CAP),(None,GLOBAL_REQUEST_CAP,GLOBAL_TOKEN_CAP)):
+        reservation=max(estimated_context*2, len(canonical(messages)))+self.limits.max_output_tokens
+        limits_by_scope = (
+            (self.context.patient_id, self.limits.case_request_cap, self.limits.case_token_cap),
+            (None, self.limits.global_request_cap, self.limits.global_token_cap),
+        )
+        for patient,rcap,tcap in limits_by_scope:
             totals=usage_totals(self.repository,patient_id=patient)
             if totals["unknown_usage_invocations"] and patient: raise PilotBudgetStop("UNKNOWN_USAGE_REQUIRES_RECONCILIATION")
             if totals["supplier_requests"]>=rcap: raise PilotBudgetStop("SUPPLIER_REQUEST_CAP")
@@ -272,7 +285,8 @@ class GatewayTransport:
 
 
 class SourceTools:
-    def __init__(self,binding):
+    def __init__(self,binding,*,limits: EpisodeBudget = DEFAULT_EPISODE_BUDGET):
+        self.limits=limits
         self.binding=binding
         self.public={"S%04d"%i:h for i,h in enumerate(binding.sources,1)}
         self.reverse={v:k for k,v in self.public.items()}
@@ -282,9 +296,11 @@ class SourceTools:
         if h not in self.public: raise ToolError("UNKNOWN_SOURCE_HANDLE")
         return self.binding.require(self.public[h])
 
-    def read(self,source_handle,start=0,length=6000):
+    def read(self,source_handle,start=0,length=None):
         source=self.source(source_handle)
-        if start<0 or length<1 or length>6000 or start>len(source.text): raise ToolError("INVALID_SOURCE_PAGE")
+        max_read=self.limits.source_read_characters
+        if length is None:length=max_read
+        if start<0 or length<1 or length>max_read or start>len(source.text): raise ToolError("INVALID_SOURCE_PAGE")
         end=min(len(source.text),start+length)
         self.coverage.append({"source_handle":source_handle,"start":start,"end":end,"channel":"TOOL_READ"})
         return {"start":start,"end":end,"total_characters":len(source.text),
@@ -321,19 +337,21 @@ class SourceTools:
                 "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":30}}},run=self.list_sources))
         registry.register(Tool(name="read_source",description="Read a permitted source by semantic handle with character paging.",
             input_schema={"type":"object","additionalProperties":False,"required":["source_handle"],"properties":{
-                "source_handle":{"type":"string"},"start":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1,"maximum":6000}}},run=self.read))
+                "source_handle":{"type":"string"},"start":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1,"maximum":self.limits.source_read_characters}}},run=self.read))
         registry.register(Tool(name="search_sources",description="Exact search across all permitted source bodies; paginated excerpts, no temporal permission inferred.",
             input_schema={"type":"object","additionalProperties":False,"required":["query"],"properties":{
                 "query":{"type":"string","maxLength":200},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":12}}},run=self.search))
 
-    def batches(self,max_characters=60000):
+    def batches(self,max_characters=None):
+        if max_characters is None:max_characters=self.limits.discovery_batch_characters
+        page_characters=self.limits.source_page_characters
         batch=[]; n=0
         for handle,internal in self.public.items():
             source=self.binding.require(internal)
             # Split long documents without dropping characters; quotes still
             # bind to the same source and cannot cross a missing page.
-            for start in range(0,max(1,len(source.text)),18000):
-                end=min(len(source.text),start+18000)
+            for start in range(0,max(1,len(source.text)),page_characters):
+                end=min(len(source.text),start+page_characters)
                 item={**self.metadata(source, handle),
                     "start":start,"end":end,"total_characters":len(source.text),"text":source.text[start:end]}
                 cost=len(canonical(item))
@@ -345,12 +363,12 @@ class SourceTools:
 def translate(value,mapping):
     """Only complete semantic handle values are substituted; never quote text."""
     if isinstance(value,list):return [translate(x,mapping) for x in value]
-    if isinstance(value,dict):return {k:(v if k in {"quote","text","description","reason","explanation","decision_question","note"} else translate(v,mapping)) for k,v in value.items()}
+    if isinstance(value,dict):return {k:(v if k in {"quote","text","source_title","clinical_source_type","statement","description","reason","explanation","brief_rationale","other_question_label","other_question_definition","decision_question","note"} else translate(v,mapping)) for k,v in value.items()}
     if isinstance(value,str):return mapping.get(value,value)
     return value
 
 
-def compact_chunks(rows,max_chars=32000):
+def compact_chunks(rows,max_chars=DEFAULT_EPISODE_BUDGET.candidate_batch_characters):
     chunk=[];size=0
     for row in rows:
         n=len(canonical(row))
@@ -359,39 +377,92 @@ def compact_chunks(rows,max_chars=32000):
     if chunk:yield chunk
 
 
+@dataclasses.dataclass(frozen=True)
+class EpisodePilotAuthorization:
+    """Local run authorization anchored to the existing request ledger."""
+
+    authorized_by: str
+    expires_at: float
+    ledger_path: Path
+    delivery_sha256_by_alias: dict[str, str]
+
+    def check(self, alias, sources, ingress, repository):
+        previous_pilot = repository.connection.execute(
+            "SELECT 1 FROM runs WHERE run_id GLOB 'episode11-20261204-*' LIMIT 1"
+        ).fetchone()
+        if (
+            previous_pilot is None
+            or not self.authorized_by.strip()
+            or not math.isfinite(self.expires_at)
+            or self.expires_at <= time.time()
+            or repository.database.resolve() != self.ledger_path.resolve()
+            or self.delivery_sha256_by_alias.get(alias) != ingress.get("delivery_file_sha256")
+            or not ingress.get("delivery_file_sha256")
+            or ingress.get("patient_alias") != alias
+            or ingress.get("redaction_idempotence") != "PASS"
+            or ingress.get("deidentification", {}).get("resources_imported") != len(sources)
+            or ingress.get("new_body_manifest") != [
+                {"source_id": source.source_id, "source_version": source.source_version,
+                 "body_sha256": source.text_sha256} for source in sources
+            ]
+            or any(not source.authorized or source.authorization_basis != self.authorized_by for source in sources)
+        ):
+            raise ValueError("EP12_PILOT_AUTHORIZATION_OR_INGRESS_MISMATCH")
+
+
 class LiveCase:
     def __init__(self,*,alias,sources,ingress,root,out,repository,gateway,model,resume=False,
-        protocol="1.1", data_origin="HISTORICAL_REAL_CLINICAL", enable_transition_analysis=False):
+        protocol="1.1", data_origin="HISTORICAL_REAL_CLINICAL", enable_transition_analysis=False,
+        budget: EpisodeBudget = DEFAULT_EPISODE_BUDGET,
+        pilot_authorization: EpisodePilotAuthorization | None = None):
         if protocol not in {"1.1", "1.2"}:
             raise ValueError("UNKNOWN_EPISODE_PROTOCOL")
         self.normalization = protocol == "1.2"
+        if gateway.repository is not repository:
+            raise ValueError("EPISODE_GATEWAY_LEDGER_MISMATCH")
         if self.normalization and usage_totals(repository, patient_id=alias)["unknown_usage_invocations"]:
             raise ModelInvocationUnresolved("QUARANTINED_PATIENT_NO_REPLACEMENT_RUN")
-        if self.normalization and data_origin != "SYNTHETIC":
-            raise ValueError("EP12_SYNTHETIC_ONLY_PENDING_REVIEW")
+        real_pilot = self.normalization and data_origin != "SYNTHETIC"
+        if real_pilot:
+            if pilot_authorization is None:
+                raise ValueError("EP12_PILOT_RUN_AUTHORIZATION_REQUIRED")
+            pilot_authorization.check(alias, sources, ingress, repository)
         self.data_origin, self.enable_transition_analysis = data_origin, enable_transition_analysis
         self.schemas = dict(SCHEMAS)
         if self.normalization:
-            self.schemas.update({"domain-projection":CPNormalization,"cp-adjudication":CPAdjudicationV12})
+            self.schemas.update({"discovery":DiscoveryStatementV12,"domain-projection":CPNormalizationV12,"cp-adjudication":CPAdjudicationV12})
+        budget.validate_provider(gateway.provider_profile, model)
+        self.limits=budget
+        self.task_input_token_limit=budget.request_input_tokens
+        if not self.normalization and budget.effective_request_tokens == DEFAULT_EPISODE_BUDGET.effective_request_tokens:
+            self.task_input_token_limit=min(self.task_input_token_limit, LEGACY_STAGE_INPUT_TOKENS)
         self.alias,self.sources,self.ingress=alias,sources,ingress
         self.root,self.out=Path(root),Path(out); self.out.mkdir(parents=True,exist_ok=True)
         self.repository,self.gateway,self.model=repository,gateway,model
-        self.registry=NormalizationRegistry() if self.normalization else RuleRegistry();self.skills=StageSkills(self.registry)
-        self.binding=SourceBinding(alias,sources);self.source_tools=SourceTools(self.binding)
+        self.registry=FinalizationRegistry() if self.normalization else RuleRegistry();self.skills=StageSkills(self.registry)
+        self.binding=SourceBinding(alias,sources);self.source_tools=SourceTools(self.binding,limits=budget)
         self.protocol_version=self.registry.protocol_version
         self.schema_version=self.registry.version
         self.contract_prefix="EPISODE12" if self.normalization else "EPISODE11"
         self.normalization_evidence=json.loads((self.out/"normalization_evidence.json").read_text()) if (self.out/"normalization_evidence.json").exists() else {}
-        base_run_id=("episode12-synthetic-" if self.normalization else "episode11-20261204-")+alias
+        budget_id = "episode12-pilot" if real_pilot else (
+            "episode12-synthetic" if self.normalization else "episode11-pilot-three-cases"
+        )
+        base_run_id = (budget_id if self.normalization else "episode11-20261204") + "-" + alias
+        self.source_scope_hash=digest([s.model_dump(mode="json") for s in sources])
+        self.configured_skills={st:self.skills.load(st)[1] for st in STAGES}
         config={"protocol":self.protocol_version,"schema":self.schema_version,"registry":self.registry.sha256,
-            "skills":{st:self.skills.load(st)[1]["skill_sha256"] for st in STAGES},
-            "case_request_cap":CASE_REQUEST_CAP,"case_token_cap":CASE_TOKEN_CAP,
-            "global_request_cap":GLOBAL_REQUEST_CAP,"global_token_cap":GLOBAL_TOKEN_CAP,
-            "model":model,"discovery_batch_characters":60000,"max_output_tokens":10000,
-            "adapter_revision":"LIVE_BINDING_2",
+            "skills":{st:item["skill_sha256"] for st,item in self.configured_skills.items()},
+            "model":model,"budget":dataclasses.asdict(budget),
+            "task_input_token_limit":self.task_input_token_limit,
+            "adapter_revision":"LIVE_BINDING_3",
+            "system_prompt_sha256":digest(LIVE_SYSTEM_PROMPT),
+            "source_scope_sha256":self.source_scope_hash,
+            "provider_profile":gateway.provider_profile,
             "unknown_outcome_policy":"QUARANTINE_PATIENT_RESERVE_FULL_ORIGINAL_CASE_TOKEN_CEILING",
             "request_contract_sources":{str(p):hashlib.sha256((self.root/p).read_bytes()).hexdigest() for p in (
                 Path("pancreatic_agent/episode_construction/live.py"),
+                Path("pancreatic_agent/episode_construction/budget.py"),
                 Path("scripts/cohort_construction/p2_checkpoint_harness/agent.py"),
                 Path("scripts/cohort_construction/p2_checkpoint_harness/session.py")) if (self.root/p).exists()},
             "stage_schemas":{st:digest(sc.model_json_schema()) for st,sc in self.schemas.items()}}
@@ -399,35 +470,44 @@ class LiveCase:
             config.update(enable_transition_analysis=enable_transition_analysis,
                 data_origin=data_origin, normalization_assets=self.registry.asset_hashes,
                 scope_profile_sha256=self.registry.profile_sha256,
-                effective_prompts={st:self.skills.load(st)[1]["prompt_sha256"] for st in STAGES})
+                effective_prompts={st:item["prompt_sha256"] for st,item in self.configured_skills.items()})
+        if real_pilot:
+            config.update(pilot_authorized_by=pilot_authorization.authorized_by,
+                pilot_authorization_expiry=pilot_authorization.expires_at)
         self.config_hash=digest(config)
         original_path=self.out/"run_config.json"
         original=json.loads(original_path.read_text()) if original_path.exists() else None
         if original is not None and digest(original)!=self.config_hash and not resume:
             raise ValueError("CONFIG_REVISION_REQUIRES_EXPLICIT_RESUME")
-        self.run_id=base_run_id if original is None or digest(original)==self.config_hash else base_run_id+"-cfg-"+self.config_hash[:12]
+        self.run_id=base_run_id
+        if self.normalization or (original is not None and digest(original)!=self.config_hash):
+            self.run_id += "-cfg-"+self.config_hash[:12]
         if original is not None:save_json(self.out/"run_configs"/(digest(original)+".json"),original,immutable=True)
         else:save_json(original_path,config,immutable=True)
         save_json(self.out/"run_configs"/(self.config_hash+".json"),config,immutable=True)
-        self.source_scope_hash=digest([s.model_dump(mode="json") for s in sources])
         save_json(self.out/"run_lineage"/(self.config_hash+".json"),{
             "run_id":self.run_id,"config_sha256":self.config_hash,"source_scope_sha256":self.source_scope_hash,
             "parent_config_sha256":digest(original) if original is not None and digest(original)!=self.config_hash else None,
-            "shared_budget_patient_id":alias,"old_completed_task_policy":"REUSE_ONLY_IDENTICAL_TASK_INPUT_AND_SCHEMA_WITH_EXPLICIT_DONOR_RECEIPT"},immutable=True)
-        repository.ensure_run(self.run_id,alias,"D_evo",max_model_requests=CASE_REQUEST_CAP)
+            "shared_budget_patient_id":alias,"old_completed_task_policy":"REUSE_ONLY_IDENTICAL_TASK_INPUT_SCHEMA_PROMPT_SOURCES_AND_WIRE_CONFIGURATION"},immutable=True)
+        repository.ensure_run(self.run_id,alias,"D_evo",max_model_requests=budget.case_request_cap)
         ctx=InvocationContext(patient_id=alias,purpose="D_evo",condition="EPISODE_CONSTRUCTION_RETROSPECTIVE",
-            repetition=0,run_id=self.run_id,budget_id="episode12-synthetic" if self.normalization else "episode11-pilot-three-cases",cache_namespace="pending")
+            repetition=0,run_id=self.run_id,budget_id=budget_id,cache_namespace="pending")
         self.context=ctx.model_copy(update={"cache_namespace":expected_cache_namespace(ctx)})
         self.scope=[{"source_handle":h,"patient_alias":alias,"body_sha256":s.text_sha256,
             "source_version":s.source_version,"deidentification_receipt_sha256":digest(ingress),
             "authorization_basis":s.authorization_basis} for h,s in self.binding.sources.items()]
+        authorized_by = pilot_authorization.authorized_by if real_pilot else (
+            "SYNTHETIC_OFFLINE_CONTROL" if self.normalization else "PI_USER_20261204_LIVE_EPISODE_PILOT"
+        )
+        expires_at = pilot_authorization.expires_at if real_pilot else time.time() + 7 * 86400
         gateway.start_source_construction(self.context,self.scope,model,
             [self.contract_prefix+"_"+s.replace("-","_").upper() for s in STAGES],self.config_hash,
-            resume=resume and repository.has_run_authorization(self.run_id),authorized_by="SYNTHETIC_OFFLINE_CONTROL" if self.normalization else "PI_USER_20261204_LIVE_EPISODE_PILOT",expires_at=time.time()+7*86400)
+            resume=resume and repository.has_run_authorization(self.run_id),authorized_by=authorized_by,expires_at=expires_at)
         self.transport=GatewayTransport(gateway,self.context,self.scope,self.config_hash,model,self.out/"requests",contract_prefix=self.contract_prefix,
-            request_prefix="EP12" if self.normalization else "EP11")
-        config=HarnessConfig(context_window=131072,output_reservation=10000,headroom_tokens=2000,
-            max_requests=CASE_REQUEST_CAP,max_total_tokens=CASE_TOKEN_CAP,max_steps_per_turn=6,max_inline_tool_tokens=12000)
+            request_prefix="EP12" if self.normalization else "EP11",limits=budget)
+        config=HarnessConfig(context_window=budget.effective_request_tokens,output_reservation=budget.max_output_tokens,
+            headroom_tokens=budget.headroom_tokens,max_requests=budget.case_request_cap,max_total_tokens=budget.case_token_cap,
+            max_steps_per_turn=6,max_inline_tool_tokens=budget.max_inline_tool_tokens)
         self.harness=Harness(case_id=alias,run_dir=self.out/"harness",cache_dir=self.out/"unused-cache",
             transport=self.transport,config=config,skills_dirs=[self.registry.skills_root])
         self.harness.case_budget=GatewayLedgerBudget(**dataclasses.asdict(self.harness.case_budget))
@@ -439,7 +519,7 @@ class LiveCase:
     def rebuild(self):
         extra={"normalization_evidence":self.normalization_evidence,
             "enable_transition_analysis":self.enable_transition_analysis} if self.normalization else {}
-        inp=(ConstructionInputV12 if self.normalization else ConstructionInput)(
+        inp=(ConstructionInputV12Finalization if self.normalization else ConstructionInput)(
             **extra,patient_alias=self.alias,data_origin=self.data_origin,sources=self.sources,
             responses=self.responses,input_provenance=[{"live_run_id":self.run_id,"ingress_receipt_sha256":digest(self.ingress),
                 "time_exposure":"RETROSPECTIVE_FULL_COURSE_NOT_AS_OF"}])
@@ -454,6 +534,10 @@ class LiveCase:
         directory=self.out/"tasks";directory.mkdir(exist_ok=True)
         task_path=directory/(stage+"-"+unit+".json")
         schema=self.schemas[stage]
+        skill_body,local=self.skills.load(stage)
+        prompt_keys=("skill_sha256","prompt_sha256")
+        if any(local[k]!=self.configured_skills[stage][k] for k in prompt_keys):
+            raise ValueError("TASK_SKILL_CHANGED_SINCE_RUN_CONFIGURATION")
         if stage == "domain-projection" and self.normalization:
             self.task_parent_handles={e["candidate_handle"] for e in payload["events"]}
             self.normalization_catalog=NormalizationEvidence(
@@ -462,7 +546,7 @@ class LiveCase:
         public_payload=translate(payload,self.handles); assert_model_surface(public_payload)
         task_input={"stage":stage,"input":public_payload,"item_schema":schema.model_json_schema(),
             "clinical_reference":self.registry.model_rules() if stage in {"domain-projection","cp-adjudication"} else None}
-        if TokenMeter().measure_text(canonical(task_input))>100_000:
+        if TokenMeter().measure_text(canonical(task_input))>self.task_input_token_limit:
             raise PilotBudgetStop("STAGE_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
         key=digest(task_input)
         if task_path.exists():
@@ -471,11 +555,12 @@ class LiveCase:
             if value["receipt"].get("schema_sha256")!=digest(schema.model_json_schema()):
                 raise ValueError("COMPLETED_TASK_SCHEMA_CHANGED_REQUIRES_EXPLICIT_MIGRATION")
             receipt=dict(value["receipt"])
-            if receipt.get("run_id")!=self.run_id:
-                receipt.update(reused_completed_task=True,donor_run_id=receipt.get("run_id","episode11-20261204-"+self.alias),
-                    current_run_id=self.run_id,reuse_basis="IDENTICAL_TASK_INPUT_AND_ITEM_SCHEMA_WITH_SAME_IMMUTABLE_SOURCES",
-                    skill_version_scope="ORIGINAL_DONOR_INJECTION_RECEIPT_NOT_REVISED_SKILL_USE")
-                save_json(self.out/"task_reuse"/(stage+"-"+unit+"-"+self.config_hash[:12]+".json"),receipt,immutable=True)
+            if any(receipt.get(k)!=local[k] for k in prompt_keys):
+                raise ValueError("COMPLETED_TASK_SKILL_CHANGED_USE_NEW_EXPERIMENT_OUTPUT")
+            if receipt.get("source_scope_sha256")!=self.source_scope_hash:
+                raise ValueError("COMPLETED_TASK_SOURCE_PROJECTION_CHANGED")
+            if receipt.get("config_sha256")!=self.config_hash or receipt.get("run_id")!=self.run_id:
+                raise ValueError("COMPLETED_TASK_WIRE_CONFIGURATION_CHANGED")
             self.stage_receipts.append(receipt)
             self.invalid.extend(value.get("invalid",[]))
             return value["items"]
@@ -503,15 +588,10 @@ class LiveCase:
                     "properties":{"candidate_handle":{"type":"string"},"source_handle":{"type":"string"},
                         "quote":{"type":"string","minLength":1},"occurrence":{"type":"integer","minimum":1}}},
                 run=self.bind_candidate_quote))
-        system=("你是PDAC回顾性Episode构建的本阶段Agent。临床判断只由你依据许可原文提出。"
-            "程序分配来源与候选句柄、执行引用核验与状态持久化。各阶段职责见本次加载的Skill。"
-            "禁止将候选行动当医生Q2 Reference。原文可能包含未来病程；严格回放资格独立门禁。"
-            "请结束时使用final.items逐项输出，不调用record_relation（本阶段没有该工具）。")
-        agent=self.harness.agent(registry=registry,system_prompt=system,session=session)
+        agent=self.harness.agent(registry=registry,system_prompt=LIVE_SYSTEM_PROMPT,session=session)
         agent.compaction=None  # bounded task batches; no implicit summary request
         skill=self.harness.skills.load(self.registry.skill_prefix+stage)
-        if self.normalization:
-            skill.body=self.skills.load(stage)[0]
+        skill.body=skill_body
         injected="[skill: %s]\n\n%s"%(skill.name,skill.body)
         session.append(S.SKILL_LOAD,{"name":skill.name,"text":injected})
         first=len(self.transport.receipts)
@@ -543,7 +623,7 @@ class LiveCase:
             returned={r["candidate_handle"] for r in bound}
             for h in sorted(self.task_parent_handles - returned):
                 public=self.handles[h]
-                if not any(r.get("raw",{}).get("candidate_handle")==public for r in invalid):
+                if not any(r["raw"].get("candidate_handle")==public for r in invalid if isinstance(r.get("raw"),dict)):
                     invalid.append({"stage":stage,"unit":unit,"raw":{"candidate_handle":public},"code":"MISSING_NORMALIZATION_PARENT"})
         # Local repair only: valid siblings remain untouched. One explicit
         # corrective turn; raw rejected candidates remain in the permanent log.
@@ -575,7 +655,14 @@ class LiveCase:
                             allowed={tuple(r["raw"].get(k) for k in fields) for r in invalid if isinstance(r.get("raw"),dict)}
                             if target not in allowed:raise ValueError("REPAIR_TARGET_OUTSIDE_REJECTED_ITEMS")
                         if stage=="discovery":
-                            permitted={c.get("source_handle") for r in invalid for c in r.get("raw",{}).get("citations",[]) if isinstance(c,dict)}
+                            permitted={
+                                citation.get("source_handle")
+                                for rejected in invalid
+                                if isinstance(rejected.get("raw"), dict)
+                                and isinstance(rejected["raw"].get("citations"), list)
+                                for citation in rejected["raw"]["citations"]
+                                if isinstance(citation, dict)
+                            }
                             if any(c.get("source_handle") not in permitted for c in row.get("citations",[])):
                                 raise ValueError("REPAIR_SOURCE_OUTSIDE_REJECTED_ITEMS")
                         bound.append(normalized)
@@ -590,7 +677,6 @@ class LiveCase:
         requests=[json.loads(p.read_text()) for p in (self.out/"requests").glob("*.request.json")
             if json.loads(p.read_text()).get("stage")==stage and json.loads(p.read_text()).get("unit")==unit]
         after=any(injected in m["content"] for p in requests for m in p["request"]["messages"] if m.get("content"))
-        _,local=self.skills.load(stage)
         receipt={**local,"unit":unit,"catalog_present":skill.name in self.harness.skills.names(),
             "loaded":after,"injected":True,"injected_content_sha256":hashlib.sha256(injected.encode()).hexdigest(),
             "injected_body_sha256":hashlib.sha256(skill.body.encode()).hexdigest(),"request_after_load":after,
@@ -679,14 +765,14 @@ class LiveCase:
         self.record("discovery",rows)
         rows=[]
         events=self.result["model_inputs"]["domain-projection"]["events"]
-        for i,chunk in enumerate(compact_chunks(events),1):rows.extend(self.task("domain-projection",str(i).zfill(3),{"events":chunk}))
+        for i,chunk in enumerate(compact_chunks(events,self.limits.candidate_batch_characters),1):rows.extend(self.task("domain-projection",str(i).zfill(3),{"events":chunk}))
         if not events:self.stage_receipts.append({"stage":"domain-projection","real_requests":0,"skip_reason":"NO_SOURCE_BOUND_DISCOVERY_EVENTS","loaded":False,"injected":False})
         self.record("domain-projection",rows)
         rows=[];all_choices=self.result["model_inputs"]["cp-adjudication"]["candidates"]
         # Cross-batch identity context persists as a compact global directory;
         # every candidate retains exact evidence and can retrieve any source.
         directory=[{k:c[k] for k in ("candidate_handle","decision_question","opportunity_type","evidence_summary")} for c in all_choices]
-        for i,chunk in enumerate(compact_chunks(all_choices),1):rows.extend(self.task("cp-adjudication",str(i).zfill(3),{"candidates":chunk,"all_candidate_directory":directory}))
+        for i,chunk in enumerate(compact_chunks(all_choices,self.limits.candidate_batch_characters),1):rows.extend(self.task("cp-adjudication",str(i).zfill(3),{"candidates":chunk,"all_candidate_directory":directory}))
         if not all_choices:self.stage_receipts.append({"stage":"cp-adjudication","real_requests":0,"skip_reason":"NO_SOURCE_BOUND_CANDIDATES","loaded":False,"injected":False})
         self.record("cp-adjudication",rows)
         for stage in STAGES[4:]:
