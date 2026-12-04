@@ -1,0 +1,120 @@
+{
+  "$defs": {
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_handle": {
+          "minLength": 1,
+          "title": "Source Handle",
+          "type": "string"
+        },
+        "quote": {
+          "description": "同一许可原文中逐字连续引文。",
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "重复引文的1起始位置序号。",
+          "title": "Occurrence"
+        }
+      },
+      "required": [
+        "source_handle",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "candidate_handle": {
+      "description": "作为边界/继续依据的临床候选句柄。",
+      "title": "Candidate Handle",
+      "type": "string"
+    },
+    "semantic_disposition": {
+      "enum": [
+        "START",
+        "CONTINUE",
+        "CLOSE",
+        "CENSOR",
+        "REOPEN",
+        "UNKNOWN"
+      ],
+      "title": "Semantic Disposition",
+      "type": "string"
+    },
+    "previous_boundary_handle": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Previous Boundary Handle"
+    },
+    "candidate_relationships": {
+      "description": "明确归入该尝试的机会句柄。",
+      "items": {
+        "type": "string"
+      },
+      "title": "Candidate Relationships",
+      "type": "array"
+    },
+    "boundary_basis": {
+      "enum": [
+        "GOAL_ACTIVATED",
+        "GOAL_CONTINUES",
+        "GOAL_TERMINATED",
+        "OPERATION_COMPLETED",
+        "EXPLORATION_COMPLETED",
+        "OBSERVATION_END",
+        "UNKNOWN"
+      ],
+      "title": "Boundary Basis",
+      "type": "string"
+    },
+    "citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Citations",
+      "type": "array"
+    },
+    "reason": {
+      "minLength": 1,
+      "title": "Reason",
+      "type": "string"
+    },
+    "uncertainties": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Uncertainties",
+      "type": "array"
+    }
+  },
+  "required": [
+    "candidate_handle",
+    "semantic_disposition",
+    "boundary_basis",
+    "reason"
+  ],
+  "title": "LifecycleProposal",
+  "type": "object"
+}

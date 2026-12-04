@@ -1,0 +1,1476 @@
+{
+  "registry_version": "1.0.0",
+  "protocol_version": "PDAC_DECISION_EPISODE_PROTOCOL_v1.0",
+  "classification": "ENGINEERING",
+  "clinical_approval": "MISSING",
+  "sources": [
+    {
+      "source_id": "NCCN-PDAC-4.2026",
+      "title": "NCCN Pancreatic Adenocarcinoma",
+      "version": "4.2026",
+      "publication_date": "2026-09-11",
+      "local_path": "references/guidelines/NCCN_Pancreatic_Adenocarcinoma_v4.2026_2026-09-11.pdf",
+      "sha256": "b1a6cdd172e62b569c5e6268a0a0db33d0f387fc86ca1a37e34897c5d97f8fb9",
+      "status": "LOCAL_SOURCE_READ"
+    },
+    {
+      "source_id": "PDAC-NAT-CONSENSUS",
+      "title": "MISSING",
+      "version": "MISSING",
+      "source_section": "MISSING",
+      "status": "MISSING"
+    }
+  ],
+  "semantics": {
+    "path_is_mandatory_sequence": false,
+    "guideline_actions_are_unique_answers": false,
+    "new_evidence_required_for_cp": false,
+    "episode_lifecycle_origin": "RESEARCH_OPERATIONAL_DEFINITION"
+  },
+  "fallback": {
+    "retain_management_kinds": [
+      "MANAGEMENT_INTENT",
+      "ACTUAL_DECISION",
+      "CONDITIONAL_PLAN",
+      "REASSESSMENT",
+      "CLINICAL_STATUS_CHANGE",
+      "TREATMENT_RESPONSE_TOXICITY",
+      "PATIENT_PREFERENCE",
+      "CLINICAL_BARRIER"
+    ],
+    "no_rule_match_status": "REVIEW_REQUIRED"
+  },
+  "rules": [
+    {
+      "rule_id": "PDAC-DEEP-INITIAL_STAGING",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-1",
+        "PANC-1A",
+        "PANC-A 1/8–2/8"
+      ],
+      "clinical_phase": "INITIAL_STAGING",
+      "decision_domain": "DIAGNOSTIC_STAGING",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "INITIAL_STAGING_NEEDED",
+              "PDAC_SUSPECTED",
+              "STAGING_QUESTION_OPEN"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "INITIAL_STAGING"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "INITIAL_STAGING"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "当前诊断与分期还需要哪些证据才能推进根治路径评估？",
+      "scope": "CURATIVE_PATH_OPPORTUNITY",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "PDAC-DEEP-BASELINE_RESECTABILITY",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-C",
+        "PANC-A 1/8"
+      ],
+      "clinical_phase": "BASELINE_RESECTABILITY",
+      "decision_domain": "ANATOMIC_RESECTABILITY",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "BASELINE_RESECTABILITY_NEEDED",
+              "VASCULAR_RELATION_QUESTION_OPEN"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "BASELINE_RESECTABILITY"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "BASELINE_RESECTABILITY"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "当前解剖、肿瘤生物学及患者条件如何支持或限制根治性切除路径？",
+      "scope": "CURATIVE_PATH_OPPORTUNITY",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "PDAC-DEEP-INITIAL_TREATMENT_SELECTION",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-2",
+        "PANC-2A",
+        "PANC-3"
+      ],
+      "clinical_phase": "INITIAL_TREATMENT",
+      "decision_domain": "TREATMENT_STRATEGY",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "INITIAL_TREATMENT_SELECTION",
+              "TREATMENT_QUESTION_OPEN"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "INITIAL_TREATMENT"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "INITIAL_TREATMENT"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "当前初始管理路径有哪些合理选择及条件？",
+      "scope": "CURATIVE_PATH_OPPORTUNITY",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "PDAC-DEEP-NAT_INITIATION",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-3",
+        "PANC-4",
+        "PANC-G 1/13"
+      ],
+      "clinical_phase": "NAT",
+      "decision_domain": "SYSTEMIC_TREATMENT",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "NAT_INITIATION_CONSIDERED"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "NAT"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "NAT"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "是否及如何启动新辅助治疗，需要满足哪些前提？",
+      "scope": "CURATIVE_PATH_OPPORTUNITY",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "PDAC-DEEP-NAT_CONTINUATION_MODIFICATION",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-4",
+        "PANC-D 1/5–3/5"
+      ],
+      "clinical_phase": "NAT_REASSESSMENT",
+      "decision_domain": "SYSTEMIC_TREATMENT",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "NAT_CONTINUATION_REVIEW",
+              "TOXICITY",
+              "TREATMENT_RESPONSE",
+              "TREATMENT_INTERRUPTION",
+              "PATIENT_PREFERENCE_CHANGE"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "NAT_REASSESSMENT"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "NAT_REASSESSMENT"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "继续、暂缓、调整或停止当前治疗有哪些合理选择？",
+      "scope": "CURATIVE_PATH_OPPORTUNITY",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "PDAC-DEEP-POST_NAT_RESTAGING",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-4",
+        "PANC-A 1/8–2/8",
+        "PANC-D"
+      ],
+      "clinical_phase": "POST_NAT",
+      "decision_domain": "RESTAGING",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "POST_NAT_RESTAGING_DUE",
+              "PLANNED_NAT_REASSESSMENT"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "POST_NAT"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "POST_NAT"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "治疗后应如何再分期并重新评价下一步管理？",
+      "scope": "CURATIVE_PATH_OPPORTUNITY",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "PDAC-DEEP-OPERATIVE_CANDIDACY",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-D 1/5–3/5",
+        "PANC-E"
+      ],
+      "clinical_phase": "PREOPERATIVE",
+      "decision_domain": "OPERATIVE_CANDIDACY",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "OPERATIVE_CANDIDACY_REVIEW",
+              "PATIENT_CONDITION_CHANGE"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "PREOPERATIVE"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "PREOPERATIVE"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "当前是否具备推进手术或探查的条件？",
+      "scope": "CURATIVE_PATH_OPPORTUNITY",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "PDAC-DEEP-PREOPERATIVE_OPTIMIZATION",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-B",
+        "PANC-D 1/5"
+      ],
+      "clinical_phase": "PREOPERATIVE",
+      "decision_domain": "PATIENT_OPTIMIZATION",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "OPTIMIZATION_NEEDED",
+              "CLINICAL_BARRIER",
+              "PATIENT_CONDITION_CHANGE"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "PREOPERATIVE"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "PREOPERATIVE"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "推进手术前应处理哪些可逆障碍，何时再评估？",
+      "scope": "CURATIVE_PATH_OPPORTUNITY",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "PDAC-DEEP-SURGICAL_EXPLORATION",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-8",
+        "PANC-E"
+      ],
+      "clinical_phase": "SURGICAL_EXPLORATION",
+      "decision_domain": "SURGICAL_STRATEGY",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "EXPLORATION_CONSIDERED",
+              "INTRAOPERATIVE_DECISION",
+              "EXPLORATION_COMPLETED"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "SURGICAL_EXPLORATION"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "SURGICAL_EXPLORATION"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "是否探查及探查所见后有哪些合理处置？",
+      "scope": "CURATIVE_PATH_OPPORTUNITY",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "rule_id": "PDAC-DEEP-POSTOPERATIVE_OUTCOME_BOUNDARY",
+      "source_guideline": "NCCN Pancreatic Adenocarcinoma",
+      "source_version": "4.2026",
+      "source_section": [
+        "PANC-5",
+        "PANC-5A",
+        "PANC-F",
+        "PANC-E 2/3"
+      ],
+      "clinical_phase": "POSTOPERATIVE",
+      "decision_domain": "OUTCOME_BOUNDARY",
+      "trigger_conditions": {
+        "any_of": [
+          {
+            "signals_any": [
+              "OPERATION_COMPLETED",
+              "POSTOPERATIVE_OUTCOME_REVIEW"
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "POSTOPERATIVE"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "ACTUAL_DECISION",
+                  "REASSESSMENT",
+                  "CONDITIONAL_PLAN",
+                  "MANAGEMENT_INTENT"
+                ]
+              }
+            ]
+          },
+          {
+            "all_of": [
+              {
+                "clinical_phases_any": [
+                  "POSTOPERATIVE"
+                ]
+              },
+              {
+                "event_kinds_any": [
+                  "DIAGNOSTIC_EVIDENCE"
+                ]
+              },
+              {
+                "any_of": [
+                  {
+                    "signals_any": [
+                      "DECISION_MILESTONE",
+                      "OPEN_QUESTION"
+                    ]
+                  },
+                  {
+                    "has_decision_question": true
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "candidate_opportunity_types": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT"
+      ],
+      "required_source_basis": [
+        "EXACT_CONTIGUOUS_QUOTE",
+        "PATIENT_SOURCE_VERSION_BINDING",
+        "PATIENT_SPECIFIC_TRIGGER_OR_MILESTONE"
+      ],
+      "exclusion_conditions": {
+        "any_of": [
+          {
+            "scopes_any": [
+              "NO"
+            ]
+          }
+        ]
+      },
+      "uncertainty_handling": "保留候选及缺口；规则命中不等于CP成立。缺少前置依据的BEFORE标UNANCHORED；缺少语义裁定或时间不删节点。",
+      "rule_version": "1.0.0",
+      "decision_question": "本次尝试的实施结果与后续管理边界是什么？",
+      "scope": "OUTCOME_CONTEXT",
+      "source_status": "LOCAL_SOURCE_READ",
+      "nat_consensus_source_status": "MISSING",
+      "opportunity_projection": {
+        "BEFORE_ACQUISITION": {
+          "signals_any": [
+            "ACQUISITION_CONSIDERED",
+            "ACQUISITION_NEEDED"
+          ]
+        },
+        "AFTER_EVIDENCE_ARRIVAL": {
+          "all_of": [
+            {
+              "event_kinds_any": [
+                "DIAGNOSTIC_EVIDENCE"
+              ]
+            },
+            {
+              "any_of": [
+                {
+                  "signals_any": [
+                    "DECISION_MILESTONE",
+                    "OPEN_QUESTION"
+                  ]
+                },
+                {
+                  "has_decision_question": true
+                }
+              ]
+            }
+          ]
+        },
+        "MANAGEMENT_REASSESSMENT": {
+          "any_of": [
+            {
+              "event_kinds_any": [
+                "MANAGEMENT_INTENT",
+                "ACTUAL_DECISION",
+                "CONDITIONAL_PLAN",
+                "REASSESSMENT",
+                "CLINICAL_STATUS_CHANGE",
+                "TREATMENT_RESPONSE_TOXICITY",
+                "PATIENT_PREFERENCE",
+                "CLINICAL_BARRIER"
+              ]
+            },
+            {
+              "signals_any": [
+                "PLANNED_NAT_REASSESSMENT",
+                "TREATMENT_INTERRUPTION"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

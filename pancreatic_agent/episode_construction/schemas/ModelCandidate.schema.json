@@ -1,0 +1,156 @@
+{
+  "$defs": {
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_handle": {
+          "minLength": 1,
+          "title": "Source Handle",
+          "type": "string"
+        },
+        "quote": {
+          "description": "同一许可原文中逐字连续引文。",
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "重复引文的1起始位置序号。",
+          "title": "Occurrence"
+        }
+      },
+      "required": [
+        "source_handle",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    },
+    "Trigger": {
+      "additionalProperties": false,
+      "properties": {
+        "trigger_type": {
+          "default": "UNKNOWN",
+          "minLength": 1,
+          "title": "Trigger Type",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "signals": {
+          "description": "有引文支持的临床概念，按加载规则词汇解释。",
+          "items": {
+            "type": "string"
+          },
+          "title": "Signals",
+          "type": "array"
+        },
+        "citations": {
+          "items": {
+            "$ref": "#/$defs/Citation"
+          },
+          "title": "Citations",
+          "type": "array"
+        }
+      },
+      "title": "Trigger",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "candidate_handle": {
+      "title": "Candidate Handle",
+      "type": "string"
+    },
+    "opportunity_type": {
+      "title": "Opportunity Type",
+      "type": "string"
+    },
+    "cp_origin": {
+      "title": "Cp Origin",
+      "type": "string"
+    },
+    "clinical_phase": {
+      "title": "Clinical Phase",
+      "type": "string"
+    },
+    "decision_domain": {
+      "title": "Decision Domain",
+      "type": "string"
+    },
+    "decision_question": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Decision Question"
+    },
+    "problem_track": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Problem Track"
+    },
+    "trigger": {
+      "$ref": "#/$defs/Trigger"
+    },
+    "evidence_summary": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Evidence Summary",
+      "type": "array"
+    },
+    "candidate_relationships": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Candidate Relationships",
+      "type": "array"
+    },
+    "uncertainties": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Uncertainties",
+      "type": "array"
+    }
+  },
+  "required": [
+    "candidate_handle",
+    "opportunity_type",
+    "cp_origin",
+    "clinical_phase",
+    "decision_domain",
+    "decision_question",
+    "problem_track",
+    "trigger",
+    "evidence_summary"
+  ],
+  "title": "ModelCandidate",
+  "type": "object"
+}

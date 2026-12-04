@@ -1,0 +1,1193 @@
+"""The canonical offline construction path. No transport, client or model SDK.
+
+Semantic statements are supplied as recorded responses. The program checks
+bindings and executes proposals; it never manufactures the missing judgments.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter, defaultdict
+from datetime import datetime
+
+from pydantic import ValidationError
+
+from . import PROTOCOL_VERSION, SCHEMA_VERSION
+from .binding import BindingError, SourceBinding, assert_model_surface
+from .registry import RuleRegistry, StageSkills, matches
+from .runtime import (
+    BoundStatement,
+    ConstructionInput,
+    Opportunity,
+    Receipt,
+    VerifiedTime,
+    canonical,
+    digest,
+    identity,
+)
+from .semantic import (
+    Citation,
+    ClinicalContext,
+    CPAdjudication,
+    DiscoveryStatement,
+    LifecycleProposal,
+    ModelCandidate,
+    RelationJudgment,
+    Trigger,
+)
+
+
+def _instant(clock: VerifiedTime) -> datetime | None:
+    if clock.status != "VERIFIED":
+        return None
+    return datetime.fromisoformat(clock.value)
+
+
+def _row_key(stage: str, row: dict) -> str:
+    if stage == "discovery":
+        return digest(row)
+    if stage == "transition":
+        return identity(
+            "link",
+            row.get("from_handle"),
+            row.get("to_handle"),
+            row.get("relation_type"),
+        )
+    return row.get("candidate_handle", "MISSING")
+
+
+def read_stage(responses, stage: str) -> tuple[list[dict], list[dict], list[dict]]:
+    """Append-only raw journal; targeted revisions cannot change other items."""
+    rows, conflicts, journal, issues, accepted_hashes = {}, set(), [], [], set()
+    response_keys, current_response = {}, {}
+    for response in (r for r in responses if r.stage == stage):
+        sha = hashlib.sha256(response.response_text.encode()).hexdigest()
+        entry = {
+            **response.model_dump(mode="json"),
+            "response_sha256": sha,
+            "status": "REJECTED",
+        }
+        journal.append(entry)
+        try:
+            items = json.loads(response.response_text)
+            if not isinstance(items, list) or any(
+                not isinstance(x, dict) for x in items
+            ):
+                raise ValueError("DEEP-C04: response must be a JSON array of objects")
+            keys = [_row_key(stage, row) for row in items]
+            if stage != "discovery" and len(keys) != len(set(keys)):
+                raise ValueError("DEEP-C14: duplicate semantic handles in one response")
+            if response.replaces_response_sha256:
+                previous = response.replaces_response_sha256
+                targets = response.target_handles
+                if (
+                    previous not in accepted_hashes
+                    or not targets
+                    or len(targets) != len(set(targets))
+                    or (stage != "discovery" and set(keys) != set(targets))
+                    or (stage == "discovery" and len(items) != len(targets))
+                    or not set(targets) <= response_keys[previous]
+                    or any(current_response.get(key) != previous for key in targets)
+                ):
+                    raise ValueError(
+                        "DEEP-C05: targeted revision scope or predecessor invalid"
+                    )
+                for index, key in enumerate(targets):
+                    rows[key] = (
+                        items[index]
+                        if stage == "discovery"
+                        else next(row for row in items if _row_key(stage, row) == key)
+                    )
+                    conflicts.discard(key)
+                    current_response[key] = sha
+            else:
+                for key, row in zip(keys, items):
+                    if key in rows and canonical(row) != canonical(rows[key]):
+                        conflicts.add(key)
+                    elif key not in rows:
+                        rows[key] = row
+                    current_response[key] = sha
+            accepted_hashes.add(sha)
+            response_keys[sha] = (
+                set(response.target_handles)
+                if response.replaces_response_sha256
+                else set(keys)
+            )
+            entry["status"] = "RECORDED"
+        except (ValueError, KeyError) as exc:
+            entry["issue"] = str(exc)
+            issues.append({"stage": stage, "code": str(exc), "response_sha256": sha})
+    for key in sorted(conflicts):
+        issues.append(
+            {
+                "stage": stage,
+                "code": "DEEP-C06: conflicting unrevised semantic rows",
+                "handle": key,
+                "retained_raw": rows[key],
+            }
+        )
+    return [rows[k] for k in sorted(rows) if k not in conflicts], journal, issues
+
+
+def parse_rows(rows, schema, stage, issues):
+    parsed = []
+    for row in rows:
+        try:
+            parsed.append(schema.model_validate(row))
+        except ValidationError as exc:
+            issues.append(
+                {
+                    "stage": stage,
+                    "code": "DEEP-C07: semantic schema rejected",
+                    "details": str(exc),
+                    "retained_raw": row,
+                }
+            )
+    return parsed
+
+
+def bind_discovery(rows, binding: SourceBinding, issues) -> list[BoundStatement]:
+    events = {}
+    for row in rows:
+        try:
+            anchors = binding.bind_many(row.citations)
+            binding.bind_many(row.trigger.citations)
+            # Only exact input copies are collapsed. Repeated text at another
+            # position/version is a different event until semantic adjudication.
+            key = identity(
+                "event",
+                binding.patient_id,
+                row.model_dump(mode="json"),
+                [a.anchor_id for a in anchors],
+            )
+            if key in events:
+                old = events[key]
+                events[key] = old.model_copy(
+                    update={"input_occurrences": old.input_occurrences + 1}
+                )
+            else:
+                events[key] = BoundStatement(
+                    event_id=key,
+                    candidate_handle=identity("candidate", key),
+                    semantic=row,
+                    anchors=anchors,
+                    mechanical_receipt=Receipt(status="PASS"),
+                )
+        except BindingError as exc:
+            issues.append(
+                {
+                    "stage": "discovery",
+                    "code": str(exc),
+                    "retained_raw": row.model_dump(mode="json"),
+                }
+            )
+    return [events[key] for key in sorted(events)]
+
+
+def project_opportunities(
+    events, contexts, seeds, binding, registry, issues
+) -> list[Opportunity]:
+    projected = {}
+
+    def put(
+        *,
+        event_handles,
+        kind,
+        origin,
+        phase,
+        domain,
+        question,
+        trigger,
+        anchors,
+        rule_ids=(),
+        status="SOURCE_BOUND_CANDIDATE",
+        uncertainty=(),
+        migration=(),
+    ):
+        # A domain/type is an index, not proof that two clinical questions are
+        # the same opportunity. Collapse only identical contextual projections.
+        key = identity(
+            "opportunity",
+            binding.patient_id,
+            sorted(event_handles),
+            kind,
+            origin,
+            phase,
+            domain,
+            question,
+            trigger.model_dump(mode="json"),
+            sorted(a.anchor_id for a in anchors),
+            status,
+        )
+        candidate = Opportunity(
+            checkpoint_id=identity("cp", key),
+            candidate_handle=key,
+            patient_id=binding.patient_id,
+            opportunity_type=kind,
+            cp_origin=origin,
+            clinical_phase=phase,
+            decision_domain=domain,
+            decision_question=question,
+            trigger=trigger,
+            event_handles=sorted(event_handles),
+            anchors=anchors,
+            rule_ids=sorted(rule_ids),
+            projection_status=status,
+            uncertainties=list(uncertainty),
+            required_source_ids=sorted({a.source_id for a in anchors}),
+            migration=list(migration),
+        )
+        if key in projected:
+            prior = projected[key]
+            candidate = prior.model_copy(
+                update={"rule_ids": sorted(set(prior.rule_ids) | set(rule_ids))}
+            )
+        projected[key] = candidate
+
+    # Context must identify the candidate it applies to; future/global patient
+    # context cannot silently enter every earlier opportunity.
+    by_event = defaultdict(list)
+    for raw in contexts:
+        try:
+            target = raw["candidate_handle"]
+            context = ClinicalContext.model_validate(
+                {k: v for k, v in raw.items() if k != "candidate_handle"}
+            )
+            if not context.trigger.citations:
+                raise BindingError("DEEP-P01: clinical context needs source basis")
+            binding.bind_many(context.trigger.citations)
+            if target not in {e.candidate_handle for e in events}:
+                raise BindingError("DEEP-P02: context target unknown")
+            by_event[target].append(context)
+        except (KeyError, ValidationError, BindingError) as exc:
+            issues.append(
+                {"stage": "domain-projection", "code": str(exc), "retained_raw": raw}
+            )
+    for event in events:
+        row = event.semantic
+        if row.scope == "NO":
+            continue  # remains in discovery, never erased
+        applicable_contexts = [None, *by_event[event.candidate_handle]]
+        matched_any = False
+        for context in applicable_contexts:
+            trigger = context.trigger if context else row.trigger
+            phase = context.clinical_phase if context else row.clinical_phase
+            question = context.decision_question if context else row.decision_question
+            facts = {
+                "clinical_phase": phase,
+                "event_kind": row.event_kind,
+                "scope": row.scope,
+                "decision_question": question,
+                "signals": trigger.signals if trigger.citations else [],
+            }
+            for rule in registry.applicable(facts):
+                for kind, condition in rule["opportunity_projection"].items():
+                    if kind not in rule["candidate_opportunity_types"] or not matches(
+                        condition, facts
+                    ):
+                        continue
+                    # Asking whether to acquire more evidence is one opportunity,
+                    # not a second generic reassessment from the same rule/event.
+                    if kind == "MANAGEMENT_REASSESSMENT" and matches(
+                        rule["opportunity_projection"]["BEFORE_ACQUISITION"], facts
+                    ):
+                        continue
+                    matched_any = True
+                    anchor_map = {
+                        a.anchor_id: a
+                        for a in event.anchors + binding.bind_many(trigger.citations)
+                    }
+                    status = "SOURCE_BOUND_CANDIDATE"
+                    uncertainty = [*row.uncertainties]
+                    if kind == "BEFORE_ACQUISITION":
+                        # A later report citing only itself cannot attest a prior
+                        # clinical trigger, even if a model labels it a milestone.
+                        trigger_sources = {c.source_handle for c in trigger.citations}
+                        report_sources = {c.source_handle for c in row.citations}
+                        if not trigger.citations or (
+                            row.event_kind == "DIAGNOSTIC_EVIDENCE"
+                            and trigger_sources <= report_sources
+                        ):
+                            status = "UNANCHORED_OPPORTUNITY_CANDIDATE"
+                            uncertainty.append("MISSING_PREACQUISITION_BASIS")
+                    if row.scope == "UNCERTAIN":
+                        uncertainty.append("SCOPE_UNCERTAIN")
+                    put(
+                        event_handles=[event.candidate_handle],
+                        kind=kind,
+                        origin="DOCUMENTED_MANAGEMENT"
+                        if row.event_kind == "ACTUAL_DECISION"
+                        else "RESEARCH_OPPORTUNITY",
+                        phase=phase if phase != "UNKNOWN" else rule["clinical_phase"],
+                        domain=rule["decision_domain"],
+                        question=question or rule["decision_question"],
+                        trigger=trigger,
+                        anchors=[anchor_map[k] for k in sorted(anchor_map)],
+                        rule_ids=[rule["rule_id"]],
+                        status=status,
+                        uncertainty=uncertainty,
+                    )
+        if (
+            not matched_any
+            and row.event_kind
+            in registry.document["fallback"]["retain_management_kinds"]
+        ):
+            put(
+                event_handles=[event.candidate_handle],
+                kind="MANAGEMENT_REASSESSMENT",
+                origin="UNRESOLVED",
+                phase=row.clinical_phase,
+                domain=row.decision_domain,
+                question=row.decision_question,
+                trigger=row.trigger,
+                anchors=binding.bind_many([*row.citations, *row.trigger.citations]),
+                status="REVIEW_REQUIRED",
+                uncertainty=["MISSING_RULE_SPECIFIC_SEMANTICS", *row.uncertainties],
+            )
+    for seed in seeds:
+        anchors = []
+        for citation in seed.citations:
+            try:
+                anchors.extend(binding.bind_many([Citation.model_validate(citation)]))
+            except (BindingError, ValidationError) as exc:
+                issues.append(
+                    {
+                        "stage": "domain-projection",
+                        "legacy_id": seed.legacy_id,
+                        "code": str(exc),
+                    }
+                )
+        put(
+            event_handles=[identity("legacy-seed", seed.legacy_id)],
+            kind=seed.opportunity_type,
+            origin=seed.cp_origin,
+            phase=seed.clinical_phase,
+            domain="UNKNOWN",
+            question=seed.decision_question,
+            trigger=Trigger(
+                description="历史候选，仅保留原身份；新协议语义触发 MISSING"
+            ),
+            anchors=anchors,
+            status="UNANCHORED_OPPORTUNITY_CANDIDATE"
+            if seed.opportunity_type == "BEFORE_ACQUISITION"
+            else "LEGACY_SEED_REVIEW_REQUIRED",
+            uncertainty=[
+                "MISSING_NEW_PROTOCOL_ADJUDICATION",
+                "MISSING_PROBLEM_TRACK",
+                "MISSING_RULE_SPECIFIC_SEMANTICS",
+            ],
+            migration=[
+                {
+                    "legacy_id": seed.legacy_id,
+                    "input_sha256": seed.input_sha256,
+                    "historical_status": seed.historical_status,
+                    "historical_reason": seed.historical_reason,
+                    "classification": "AGENT_PROVISIONAL",
+                    "operation": "PRESERVE_LEGACY_CANDIDATE",
+                }
+            ],
+        )
+    return [projected[k] for k in sorted(projected)]
+
+
+def _track_key(row):
+    if (
+        row.problem_track
+        and row.problem_track != "UNKNOWN"
+        and row.decision_domain != "UNKNOWN"
+    ):
+        return row.decision_domain, row.problem_track
+    return None
+
+
+def comparator_candidates(candidates: list[Opportunity], handle: str) -> list[dict]:
+    current = next(c for c in candidates if c.candidate_handle == handle)
+    track = _track_key(current)
+    if track is None:
+        return []
+    results = []
+    now = _instant(current.boundary)
+    for other in candidates:
+        if (
+            other.candidate_handle == handle
+            or _track_key(other) != track
+            or other.semantic_disposition != "KEEP_CP"
+            or other.mechanical_receipt.status != "PASS"
+        ):
+            continue
+        then = _instant(other.boundary)
+        if now is not None and then is not None and then >= now:
+            continue
+        results.append(
+            {
+                "candidate_handle": other.candidate_handle,
+                "ordering_status": "EARLIER"
+                if now is not None and then is not None
+                else "UNKNOWN",
+            }
+        )
+    return sorted(results, key=lambda r: r["candidate_handle"])
+
+
+def adjudicate(candidates, rows, binding, boundaries, issues):
+    by_handle = {c.candidate_handle: c for c in candidates}
+    for row in rows:
+        current = by_handle.get(row.candidate_handle)
+        if current is None:
+            issues.append(
+                {
+                    "stage": "cp-adjudication",
+                    "code": "DEEP-C08: candidate unknown",
+                    "retained_raw": row.model_dump(mode="json"),
+                }
+            )
+            continue
+        try:
+            if (
+                row.related_candidate_handle
+                and row.related_candidate_handle not in by_handle
+            ):
+                raise BindingError("DEEP-C09: related candidate unknown")
+            if row.related_candidate_handle == row.candidate_handle:
+                raise BindingError("DEEP-C10: cannot attach/duplicate to self")
+            extra = binding.bind_many([*row.citations, *row.trigger.citations])
+            # Literal source binding does not decide if this is a real decision.
+            if row.cp_origin == "DOCUMENTED_MANAGEMENT" and not row.citations:
+                raise BindingError(
+                    "DEEP-C11: documented management source basis missing"
+                )
+            anchors = {a.anchor_id: a for a in current.anchors + extra}
+            by_handle[row.candidate_handle] = current.model_copy(
+                update={
+                    "semantic_disposition": row.semantic_disposition,
+                    "agent_semantic_status": "AGENT_PROVISIONAL",
+                    "adjudication": row,
+                    "cp_origin": row.cp_origin,
+                    "clinical_phase": row.clinical_phase,
+                    "decision_domain": row.decision_domain,
+                    "decision_question": row.decision_question,
+                    "problem_track": row.problem_track,
+                    "problem_track_id": identity(
+                        "track", binding.patient_id, *_track_key(row)
+                    )
+                    if _track_key(row)
+                    else None,
+                    "trigger": row.trigger,
+                    "evidence_change_status": row.evidence_change_status,
+                    "management_change_status": row.management_change_status,
+                    "anchors": [anchors[k] for k in sorted(anchors)],
+                    "required_source_ids": sorted(
+                        {a.source_id for a in anchors.values()}
+                    ),
+                }
+            )
+        except BindingError as exc:
+            issues.append(
+                {
+                    "stage": "cp-adjudication",
+                    "handle": row.candidate_handle,
+                    "code": str(exc),
+                    "retained_raw": row.model_dump(mode="json"),
+                }
+            )
+            by_handle[row.candidate_handle] = current.model_copy(
+                update={"mechanical_receipt": Receipt(status="FAIL", issues=[str(exc)])}
+            )
+    for handle, current in list(by_handle.items()):
+        boundary = boundaries.get(handle, VerifiedTime(role="DECISION_BOUNDARY"))
+        if boundary.role != "DECISION_BOUNDARY":
+            raise BindingError("DEEP-B01: CP boundary role mismatch")
+        by_handle[handle] = current.model_copy(update={"boundary": boundary})
+    candidates = [by_handle[h] for h in sorted(by_handle)]
+    for current in candidates:
+        row = current.adjudication
+        if not row or not row.comparator_candidate_handle:
+            continue
+        allowed = {
+            r["candidate_handle"]
+            for r in comparator_candidates(candidates, current.candidate_handle)
+        }
+        if row.comparator_candidate_handle not in allowed:
+            issues.append(
+                {
+                    "stage": "cp-adjudication",
+                    "handle": current.candidate_handle,
+                    "code": "DEEP-C12: comparator outside same track/earlier candidates",
+                }
+            )
+            by_handle[current.candidate_handle] = current.model_copy(
+                update={
+                    "mechanical_receipt": Receipt(status="FAIL", issues=["DEEP-C12"])
+                }
+            )
+    # Semantic duplicate aliases are kept as rows with every source, while the
+    # identity map points to one terminal opportunity. Cycles never get merged.
+    aliases = {}
+    for current in candidates:
+        current = by_handle[current.candidate_handle]
+        row = current.adjudication
+        if not row or row.semantic_disposition != "DUPLICATE_OF":
+            continue
+        seen, target = {current.candidate_handle}, row.related_candidate_handle
+        while (
+            target in by_handle
+            and by_handle[target].adjudication
+            and by_handle[target].semantic_disposition == "DUPLICATE_OF"
+        ):
+            if target in seen or by_handle[target].mechanical_receipt.status != "PASS":
+                target = None
+                break
+            seen.add(target)
+            target = by_handle[target].adjudication.related_candidate_handle
+        if (
+            target not in by_handle
+            or target in seen
+            or by_handle[target].semantic_disposition != "KEEP_CP"
+            or by_handle[target].mechanical_receipt.status != "PASS"
+            or current.mechanical_receipt.status != "PASS"
+        ):
+            issues.append(
+                {
+                    "stage": "cp-adjudication",
+                    "handle": current.candidate_handle,
+                    "code": "DEEP-C13: unresolved duplicate identity target/cycle",
+                }
+            )
+        else:
+            aliases[current.candidate_handle] = target
+    return [by_handle[h] for h in sorted(by_handle)], aliases
+
+
+def organize_lifecycle(rows, candidates, events, binding, goal_course_id, issues):
+    known = {c.candidate_handle: c for c in candidates}
+    known_events = {e.candidate_handle for e in events}
+    pending, applied, episodes, action_to_episode, unresolved = (
+        list(rows),
+        {},
+        [],
+        {},
+        [],
+    )
+    successors = Counter(
+        row.previous_boundary_handle for row in rows if row.previous_boundary_handle
+    )
+    for row in list(pending):
+        if (
+            row.previous_boundary_handle
+            and successors[row.previous_boundary_handle] > 1
+        ):
+            pending.remove(row)
+            item = {
+                "semantic_proposal": row.model_dump(mode="json"),
+                "boundary_status": "REVIEW_REQUIRED",
+                "code": "DEEP-L14: branched lifecycle predecessor; explicit ordering required",
+            }
+            unresolved.append(item)
+            issues.append({"stage": "episode-lifecycle", **item})
+    while pending:
+        progress = False
+        for row in list(pending):
+            prev = row.previous_boundary_handle
+            if (
+                prev
+                and prev not in applied
+                and any(r.candidate_handle == prev for r in pending)
+            ):
+                continue
+            pending.remove(row)
+            progress = True
+            try:
+                if (
+                    row.candidate_handle not in known
+                    and row.candidate_handle not in known_events
+                ):
+                    raise BindingError("DEEP-L01: lifecycle event unknown")
+                if any(h not in known for h in row.candidate_relationships):
+                    raise BindingError("DEEP-L02: member unknown")
+                anchors = binding.bind_many(row.citations)
+                if row.semantic_disposition == "UNKNOWN" or not anchors:
+                    raise BindingError(
+                        "DEEP-L03: boundary remains UNKNOWN/REVIEW_REQUIRED"
+                    )
+                previous_episode = action_to_episode.get(prev)
+                operation = row.semantic_disposition
+                conflicts = [
+                    h
+                    for h in row.candidate_relationships
+                    if any(
+                        h in e["member_candidate_handles"]
+                        for e in episodes
+                        if e is not previous_episode or operation in {"START", "REOPEN"}
+                    )
+                ]
+                if conflicts:
+                    raise BindingError("DEEP-L12: ambiguous cross-attempt membership")
+                if operation in {"START", "REOPEN"}:
+                    if row.boundary_basis != "GOAL_ACTIVATED":
+                        raise BindingError("DEEP-L04: activation basis required")
+                    if operation == "START" and (prev is not None or episodes):
+                        raise BindingError(
+                            "DEEP-L05: existing attempt needs explicit continuation/reopening"
+                        )
+                    if operation == "REOPEN" and (
+                        not previous_episode
+                        or previous_episode["lifecycle_status"] != "CLOSED"
+                    ):
+                        raise BindingError(
+                            "DEEP-L06: reopening requires prior clinical closure"
+                        )
+                    episode = {
+                        "episode_id": identity(
+                            "episode", binding.patient_id, row.candidate_handle
+                        ),
+                        "goal_course_id": goal_course_id,
+                        "classification": "AGENT_PROVISIONAL",
+                        "boundary_status": "SOURCE_BOUND_PROVISIONAL",
+                        "lifecycle_status": "OPEN",
+                        "predecessor_episode_id": previous_episode["episode_id"]
+                        if previous_episode
+                        else None,
+                        "start": {
+                            "anchors": [a.model_dump(mode="json") for a in anchors],
+                            "reason": row.reason,
+                        },
+                        "end": None,
+                        "censor": None,
+                        "member_candidate_handles": [],
+                        "boundary_history": [],
+                        "independent_research_eligibility": "NOT_GRANTED",
+                    }
+                    episodes.append(episode)
+                else:
+                    if previous_episode is None:
+                        raise BindingError(
+                            "DEEP-L07: explicit predecessor attempt missing"
+                        )
+                    episode = previous_episode
+                    if episode["lifecycle_status"] == "CLOSED":
+                        raise BindingError(
+                            "DEEP-L08: closed attempt requires REOPEN with new activation"
+                        )
+                    if operation == "CONTINUE":
+                        if row.boundary_basis != "GOAL_CONTINUES":
+                            raise BindingError("DEEP-L09: continuation basis mismatch")
+                        episode["lifecycle_status"] = "OPEN"
+                    elif operation == "CLOSE":
+                        if row.boundary_basis not in {
+                            "GOAL_TERMINATED",
+                            "OPERATION_COMPLETED",
+                            "EXPLORATION_COMPLETED",
+                        }:
+                            raise BindingError(
+                                "DEEP-L10: explicit clinical termination/completion required"
+                            )
+                        episode["lifecycle_status"] = "CLOSED"
+                        episode["end"] = {
+                            "anchors": [a.model_dump(mode="json") for a in anchors],
+                            "reason": row.reason,
+                        }
+                    elif operation == "CENSOR":
+                        if row.boundary_basis != "OBSERVATION_END":
+                            raise BindingError(
+                                "DEEP-L11: censor is observation end, not goal termination"
+                            )
+                        episode["lifecycle_status"] = "CENSORED"
+                        episode["censor"] = {
+                            "anchors": [a.model_dump(mode="json") for a in anchors],
+                            "reason": row.reason,
+                        }
+                episode["member_candidate_handles"] = sorted(
+                    set(episode["member_candidate_handles"])
+                    | set(row.candidate_relationships)
+                )
+                episode["boundary_history"].append(
+                    {
+                        "semantic_proposal": row.model_dump(mode="json"),
+                        "anchors": [a.model_dump(mode="json") for a in anchors],
+                        "mechanical_receipt": {"status": "PASS"},
+                    }
+                )
+                applied[row.candidate_handle] = row
+                action_to_episode[row.candidate_handle] = episode
+            except BindingError as exc:
+                item = {
+                    "semantic_proposal": row.model_dump(mode="json"),
+                    "boundary_status": "REVIEW_REQUIRED",
+                    "code": str(exc),
+                }
+                unresolved.append(item)
+                issues.append({"stage": "episode-lifecycle", **item})
+        if not progress:
+            for row in pending:
+                item = {
+                    "semantic_proposal": row.model_dump(mode="json"),
+                    "boundary_status": "REVIEW_REQUIRED",
+                    "code": "DEEP-L13: predecessor cycle/unresolved",
+                }
+                unresolved.append(item)
+                issues.append({"stage": "episode-lifecycle", **item})
+            break
+    assigned = {h for e in episodes for h in e["member_candidate_handles"]}
+    return episodes, unresolved, sorted(set(known) - assigned)
+
+
+def construct_relations(rows, candidates, binding, issues):
+    by_handle = {c.candidate_handle: c for c in candidates}
+    relations = []
+    for row in rows:
+        errors = []
+        anchors = []
+        try:
+            for h in (row.from_handle, row.to_handle):
+                if h not in by_handle:
+                    binding.require(h)  # explicit evidence→CP links are preserved
+            if row.from_handle == row.to_handle:
+                raise BindingError("DEEP-TC01: self relation")
+            anchors = binding.bind_many(
+                row.citations + row.ordering_citations + row.dependency_citations
+            )
+            if row.semantic_status == "SUPPORTED" and not row.citations:
+                raise BindingError(
+                    "DEEP-TC02: supported relationship needs source basis"
+                )
+            if row.ordering_status == "SUPPORTED" and not row.ordering_citations:
+                raise BindingError("DEEP-TC03: ordering basis missing")
+            if row.relation_type == "EVIDENCE_USED_BY" and (
+                row.dependency_status != "USED" or not row.dependency_citations
+            ):
+                raise BindingError(
+                    "DEEP-TC04: evidence availability does not attest use"
+                )
+        except BindingError as exc:
+            errors.append(str(exc))
+        left, right = by_handle.get(row.from_handle), by_handle.get(row.to_handle)
+        blockers = []
+        if not left or not right:
+            blockers.append("NOT_CP_TO_CP")
+        else:
+            if any(
+                c.semantic_disposition != "KEEP_CP"
+                or c.mechanical_receipt.status != "PASS"
+                for c in (left, right)
+            ):
+                blockers.append("ENDPOINT_NOT_KEPT_OR_MECHANICALLY_BLOCKED")
+            if _track_key(left) is None or _track_key(left) != _track_key(right):
+                blockers.append("DIFFERENT_OR_UNKNOWN_PROBLEM_TRACK")
+        if row.relation_type not in {"REASSESSMENT_OF", "MANAGEMENT_CHANGE"}:
+            blockers.append("AUXILIARY_RELATION_ONLY")
+        if row.semantic_status != "SUPPORTED":
+            blockers.append("AGENT_RELATION_NOT_SUPPORTED")
+        if row.ordering_status != "SUPPORTED":
+            blockers.append("ORDERING_UNRESOLVED")
+        if (
+            left
+            and right
+            and _instant(left.boundary)
+            and _instant(right.boundary)
+            and _instant(left.boundary) >= _instant(right.boundary)
+        ):
+            errors.append("DEEP-TC05: verified CP order contradicts relation")
+        relations.append(
+            {
+                "relation_id": identity(
+                    "relation", binding.patient_id, row.model_dump(mode="json")
+                ),
+                "from_checkpoint_id": left.checkpoint_id if left else None,
+                "to_checkpoint_id": right.checkpoint_id if right else None,
+                "semantic_proposal": row.model_dump(mode="json"),
+                "anchors": [a.model_dump(mode="json") for a in anchors],
+                "mechanical_receipt": Receipt(
+                    status="FAIL" if errors else "PASS", issues=errors
+                ).model_dump(mode="json"),
+                "agent_semantic_status": row.semantic_status,
+                "classification": "AGENT_PROVISIONAL",
+                "research_definition_status": "CANDIDATE_SUPPORTED"
+                if not errors and not blockers
+                else "NOT_ESTABLISHED",
+                "blockers": blockers + errors,
+                "independent_research_eligibility": "NOT_GRANTED",
+                "formal_transition": False,
+            }
+        )
+        for error in errors:
+            issues.append(
+                {
+                    "stage": "transition",
+                    "code": error,
+                    "retained_raw": row.model_dump(mode="json"),
+                }
+            )
+    return sorted(relations, key=lambda r: r["relation_id"])
+
+
+def temporal_material(candidate, binding, acquisition_boundary=None):
+    problems, safe = [], []
+    cutoff = _instant(candidate.boundary)
+    if cutoff is None:
+        problems.append("MISSING_VERIFIED_DECISION_BOUNDARY")
+    if candidate.projection_status == "UNANCHORED_OPPORTUNITY_CANDIDATE":
+        problems.append("MISSING_PREACQUISITION_BASIS")
+    if candidate.mechanical_receipt.status != "PASS":
+        problems.append("MECHANICAL_BINDING_BLOCKED")
+    if not candidate.anchors:
+        problems.append("MISSING_SOURCE_ANCHORS")
+    if candidate.opportunity_type == "BEFORE_ACQUISITION":
+        acquisition = _instant(acquisition_boundary) if acquisition_boundary else None
+        if acquisition is None:
+            problems.append("MISSING_VERIFIED_ACQUISITION_BOUNDARY")
+        elif cutoff and cutoff >= acquisition:
+            problems.append("PREACQUISITION_BOUNDARY_NOT_EARLIER")
+    required = set(candidate.required_source_ids)
+    for handle, source in sorted(binding.sources.items()):
+        if not source.authorized:
+            if source.source_id in required:
+                problems.append("REQUIRED_SOURCE_UNAUTHORIZED")
+            continue
+        when = _instant(source.availability)
+        if when is None:
+            problems.append("SOURCE_AVAILABILITY_UNVERIFIED:" + handle)
+            continue
+        if cutoff and when <= cutoff:
+            safe.append({"source_handle": handle, "text": source.text})
+        elif source.source_id in required:
+            problems.append("REQUIRED_SOURCE_AFTER_BOUNDARY:" + handle)
+    known_source_ids = {s.source_id for s in binding.sources.values()}
+    authorized_source_ids = {
+        s.source_id for s in binding.sources.values() if s.authorized
+    }
+    clocks = [candidate.boundary, *[s.availability for s in binding.sources.values()]]
+    if acquisition_boundary:
+        clocks.append(acquisition_boundary)
+    for clock in clocks:
+        if any(sid not in known_source_ids for sid in clock.supporting_source_ids):
+            problems.append("TIME_VERIFICATION_SOURCE_NOT_IN_INVENTORY")
+        if any(sid not in authorized_source_ids for sid in clock.supporting_source_ids):
+            problems.append("TIME_VERIFICATION_SOURCE_UNAUTHORIZED")
+        if clock.verification_origin == "INDEPENDENT_SOURCE_REVIEW":
+            if set(clock.supporting_source_ids) != {
+                a.source_id for a in clock.supporting_anchors
+            }:
+                problems.append("TIME_VERIFICATION_ANCHOR_COVERAGE_MISMATCH")
+            for anchor in clock.supporting_anchors:
+                try:
+                    if anchor.patient_id != binding.patient_id:
+                        raise BindingError("DEEP-B04: cross-patient time proof")
+                    binding.cite_anchor(anchor.model_dump(mode="json"))
+                except BindingError:
+                    problems.append("TIME_VERIFICATION_ANCHOR_INVALID")
+    return {
+        "candidate_handle": candidate.candidate_handle,
+        "checkpoint_id": candidate.checkpoint_id,
+        "temporal_status": "PASS" if not problems else "REVIEW_REQUIRED",
+        "blockers": sorted(set(problems)),
+        # A blocked preview is empty, including hidden data and attachments.
+        "researcher_temporal_preview": safe if not problems else [],
+        "material_scope": "TEMPORAL_RESEARCHER_PREVIEW_ONLY",
+        "independent_research_eligibility": "NOT_GRANTED",
+        "doctor_release": False,
+        "release_blockers": [
+            "MISSING_INDEPENDENT_CLINICAL_REVIEW",
+            "MISSING_FROZEN_FORM_AND_MASK_POLICY",
+        ],
+        "consumer_contract": {
+            "checkpoint_id": candidate.checkpoint_id,
+            "material_version": SCHEMA_VERSION,
+            "form_version": "MISSING",
+            "permitted_content_sha256": digest(safe) if not problems else None,
+            "response_schema": "MISSING",
+            "fhir_html_release_status": "NOT_CREATED",
+        },
+    }
+
+
+def relation_temporal_status(relation, candidates, materials, binding):
+    """A relationship's own cited evidence must precede its target boundary."""
+    proposal = relation["semantic_proposal"]
+    problems = []
+    for key in ("from_handle", "to_handle"):
+        material = materials.get(proposal[key])
+        if not material or material["temporal_status"] != "PASS":
+            problems.append("ENDPOINT_TEMPORAL_UNRESOLVED:" + key)
+    target = candidates.get(proposal["to_handle"])
+    cutoff = _instant(target.boundary) if target else None
+    if cutoff is None:
+        problems.append("MISSING_TARGET_DECISION_BOUNDARY")
+    for anchor in relation["anchors"]:
+        try:
+            citation = binding.cite_anchor(anchor)
+            source = binding.require(citation.source_handle)
+            available = _instant(source.availability)
+            if available is None:
+                problems.append("RELATION_SOURCE_AVAILABILITY_UNVERIFIED")
+            elif cutoff and available > cutoff:
+                problems.append("RELATION_SOURCE_AFTER_TARGET_BOUNDARY")
+        except BindingError:
+            problems.append("RELATION_SOURCE_BINDING_INVALID")
+    return {
+        "temporal_status": "PASS" if not problems else "REVIEW_REQUIRED",
+        "temporal_blockers": sorted(set(problems)),
+    }
+
+
+def _model_candidate(c: Opportunity) -> dict:
+    return ModelCandidate(
+        candidate_handle=c.candidate_handle,
+        opportunity_type=c.opportunity_type,
+        cp_origin=c.cp_origin,
+        clinical_phase=c.clinical_phase,
+        decision_domain=c.decision_domain,
+        decision_question=c.decision_question,
+        problem_track=c.problem_track,
+        trigger=c.trigger,
+        evidence_summary=[],
+        uncertainties=c.uncertainties,
+    ).model_dump(mode="json")
+
+
+def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -> dict:
+    registry = registry or RuleRegistry()
+    skills = skills or StageSkills(registry)
+    # Loading is mandatory and actually performed even for empty replay stages.
+    loaded = {
+        stage: skills.load(stage)
+        for stage in ("discovery", "cp-adjudication", "episode-lifecycle", "transition")
+    }
+    binding = SourceBinding(inputs.patient_alias, inputs.sources)
+    issues, journal, receipts, model_inputs = [], [], [], {}
+    stage_rows = {}
+    for stage in loaded:
+        rows, history, local_issues = read_stage(inputs.responses, stage)
+        stage_rows[stage] = rows
+        journal.extend(history)
+        issues.extend(local_issues)
+    discovery = parse_rows(
+        stage_rows["discovery"], DiscoveryStatement, "discovery", issues
+    )
+    events = bind_discovery(discovery, binding, issues)
+    candidates = project_opportunities(
+        events, inputs.clinical_context, inputs.legacy_seeds, binding, registry, issues
+    )
+    pre_adjudication = candidates
+    adjudications = parse_rows(
+        stage_rows["cp-adjudication"], CPAdjudication, "cp-adjudication", issues
+    )
+    candidates, aliases = adjudicate(
+        candidates, adjudications, binding, inputs.checkpoint_boundaries, issues
+    )
+    goal_id = identity(
+        "goal-course", inputs.patient_alias, "PDAC_CURATIVE_RESECTION_PATH"
+    )
+    lifecycle = parse_rows(
+        stage_rows["episode-lifecycle"], LifecycleProposal, "episode-lifecycle", issues
+    )
+    episodes, unknown_boundaries, unassigned = organize_lifecycle(
+        lifecycle, candidates, events, binding, goal_id, issues
+    )
+    relations = construct_relations(
+        parse_rows(stage_rows["transition"], RelationJudgment, "transition", issues),
+        candidates,
+        binding,
+        issues,
+    )
+    materials = [
+        temporal_material(
+            c, binding, inputs.acquisition_boundaries.get(c.candidate_handle)
+        )
+        for c in candidates
+    ]
+    material_by_handle = {m["candidate_handle"]: m for m in materials}
+    candidate_by_handle = {c.candidate_handle: c for c in candidates}
+    for relation in relations:
+        relation.update(
+            relation_temporal_status(
+                relation, candidate_by_handle, material_by_handle, binding
+            )
+        )
+    model_inputs["discovery"] = {"sources": binding.model_sources()}
+    for stage, choices in (
+        ("cp-adjudication", pre_adjudication),
+        ("episode-lifecycle", candidates),
+        ("transition", candidates),
+    ):
+        model_inputs[stage] = {
+            "candidates": [
+                _model_candidate(c)
+                | {
+                    "evidence_summary": [
+                        {
+                            "source_handle": binding.handle(
+                                a.source_id, a.source_version
+                            ),
+                            "quote": a.exact_quote,
+                            "occurrence": binding.cite_anchor(
+                                a.model_dump(mode="json")
+                            ).occurrence,
+                        }
+                        for a in c.anchors
+                    ]
+                }
+                for c in choices
+            ]
+        }
+        if stage == "cp-adjudication":
+            # Source statements permit reasoning about prior intent, symptoms,
+            # plans and reports without requiring a CP for every evidence item.
+            model_inputs[stage]["sources"] = binding.model_sources()
+        if stage == "episode-lifecycle":
+            model_inputs[stage]["clinical_events"] = [
+                {
+                    "candidate_handle": e.candidate_handle,
+                    "trigger": e.semantic.trigger.model_dump(mode="json"),
+                    "evidence_summary": [
+                        c.model_dump(mode="json") for c in e.semantic.citations
+                    ],
+                }
+                for e in events
+            ]
+        if stage == "transition":
+            for item in model_inputs[stage]["candidates"]:
+                item["candidate_relationships"] = comparator_candidates(
+                    candidates, item["candidate_handle"]
+                )
+    assert_model_surface(model_inputs)
+    for stage, (prompt, skill_receipt) in loaded.items():
+        receipts.append(
+            {
+                **skill_receipt,
+                "input_sha256": digest(model_inputs[stage]),
+                "output_sha256": digest(stage_rows[stage]),
+                "response_count": sum(r.stage == stage for r in inputs.responses),
+                "semantic_execution": "RECORDED_RESPONSE_CONSUMED"
+                if stage_rows[stage]
+                else "MISSING",
+                "model_consumption_of_loaded_skill": "NOT_ATTESTED_BY_OFFLINE_REPLAY",
+                "real_model_requests": 0,
+            }
+        )
+    problem_tracks = {
+        c.problem_track_id: {
+            "problem_track_id": c.problem_track_id,
+            "decision_domain": c.decision_domain,
+            "problem_track": c.problem_track,
+            "classification": "AGENT_PROVISIONAL",
+        }
+        for c in candidates
+        if c.problem_track_id
+    }
+    # Nothing below this point is a formal v2.1 Layer 2 release object.
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
+        "classification": "ENGINEERING",
+        "patient_alias": inputs.patient_alias,
+        "data_origin": inputs.data_origin,
+        "registry_sha256": registry.sha256,
+        "registry_version": registry.version,
+        "source_receipts": registry.source_receipts,
+        "source_inventory": [
+            {
+                "source_handle": h,
+                "patient_id": s.patient_id,
+                "source_id": s.source_id,
+                "source_version": s.source_version,
+                "source_sha256": hashlib.sha256(s.text.encode()).hexdigest(),
+                "authorized": s.authorized,
+                "availability": s.availability.model_dump(mode="json"),
+                "clocks": s.clocks,
+                "file_handle": s.file_handle,
+            }
+            for h, s in sorted(binding.sources.items())
+        ],
+        "discovery": [e.model_dump(mode="json") for e in events],
+        "clinical_context": inputs.clinical_context,
+        "clinical_evidence": [
+            {
+                "evidence_id": identity("evidence", e.event_id),
+                "event_handle": e.candidate_handle,
+                "anchors": [a.model_dump(mode="json") for a in e.anchors],
+                "classification": "AGENT_PROVISIONAL",
+                "evidence_assertion": e.semantic.evidence_assertion,
+                "availability_status": "NOT_INFERRED_FROM_REPORT",
+            }
+            for e in events
+            if e.semantic.event_kind == "DIAGNOSTIC_EVIDENCE"
+        ],
+        "goal_course": {
+            "goal_course_id": goal_id,
+            "management_goal": "PDAC_CURATIVE_RESECTION_PATH",
+            "activation_status": "SOURCE_BOUND_PROVISIONAL"
+            if episodes
+            else "REVIEW_REQUIRED",
+            "legacy_containers": inputs.legacy_containers,
+            "classification": "ENGINEERING",
+        },
+        "opportunities": [c.model_dump(mode="json") for c in candidates],
+        "identity_aliases": aliases,
+        "problem_tracks": [problem_tracks[k] for k in sorted(problem_tracks)],
+        "episodes": episodes,
+        "episode_membership": [
+            {
+                "episode_id": e["episode_id"],
+                "candidate_handle": h,
+                "checkpoint_id": next(
+                    c.checkpoint_id for c in candidates if c.candidate_handle == h
+                ),
+                "membership_status": "SOURCE_BOUND_AGENT_PROVISIONAL",
+            }
+            for e in episodes
+            for h in e["member_candidate_handles"]
+        ],
+        "unresolved_boundaries": unknown_boundaries,
+        "unassigned_candidates": unassigned,
+        "relations": relations,
+        "legacy_transition_migration": [
+            {
+                "legacy": old,
+                "operation": "PRESERVE_NOT_REBUILT",
+                "new_relation_id": None,
+                "reason": "MISSING_NEW_PROTOCOL_RELATION_ADJUDICATION",
+            }
+            for old in inputs.legacy_transitions
+        ],
+        "materials": materials,
+        "raw_response_journal": journal,
+        "stage_receipts": receipts,
+        "issues": issues,
+        "input_provenance": inputs.input_provenance,
+        "independent_clinical": "MISSING",
+        "real_model_requests": 0,
+        "independent_eligibility_grants": 0,
+        "physician_tasks_created": 0,
+        "counts": {
+            "sources": len(binding.sources),
+            "discovery": len(events),
+            "scope": dict(Counter(e.semantic.scope for e in events)),
+            "opportunities": len(candidates),
+            "projection_status": dict(Counter(c.projection_status for c in candidates)),
+            "cp_dispositions": dict(
+                Counter(c.semantic_disposition for c in candidates)
+            ),
+            "episodes": len(episodes),
+            "relations": len(relations),
+            "temporal_pass": sum(m["temporal_status"] == "PASS" for m in materials),
+            "research_transition_candidates": sum(
+                r["research_definition_status"] == "CANDIDATE_SUPPORTED"
+                for r in relations
+            ),
+        },
+    }
+    result["semantic_content_sha256"] = digest(
+        {
+            k: result[k]
+            for k in (
+                "opportunities",
+                "episodes",
+                "relations",
+                "problem_tracks",
+                "identity_aliases",
+            )
+        }
+    )
+    result["content_sha256"] = digest(result)
+    return {**result, "model_inputs": model_inputs}

@@ -1,0 +1,641 @@
+{
+  "$defs": {
+    "BoundAnchor": {
+      "additionalProperties": false,
+      "properties": {
+        "anchor_id": {
+          "title": "Anchor Id",
+          "type": "string"
+        },
+        "patient_id": {
+          "title": "Patient Id",
+          "type": "string"
+        },
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "source_version": {
+          "title": "Source Version",
+          "type": "string"
+        },
+        "source_sha256": {
+          "title": "Source Sha256",
+          "type": "string"
+        },
+        "coordinate_unit": {
+          "const": "UNICODE_CODEPOINT",
+          "default": "UNICODE_CODEPOINT",
+          "title": "Coordinate Unit",
+          "type": "string"
+        },
+        "start": {
+          "title": "Start",
+          "type": "integer"
+        },
+        "end": {
+          "title": "End",
+          "type": "integer"
+        },
+        "exact_quote": {
+          "title": "Exact Quote",
+          "type": "string"
+        }
+      },
+      "required": [
+        "anchor_id",
+        "patient_id",
+        "source_id",
+        "source_version",
+        "source_sha256",
+        "start",
+        "end",
+        "exact_quote"
+      ],
+      "title": "BoundAnchor",
+      "type": "object"
+    },
+    "CPAdjudication": {
+      "additionalProperties": false,
+      "properties": {
+        "candidate_handle": {
+          "title": "Candidate Handle",
+          "type": "string"
+        },
+        "semantic_disposition": {
+          "enum": [
+            "KEEP_CP",
+            "ATTACH_SUPPORT",
+            "CONTEXT_ONLY",
+            "DUPLICATE_OF",
+            "OUT_OF_SCOPE",
+            "UNRESOLVED"
+          ],
+          "title": "Semantic Disposition",
+          "type": "string"
+        },
+        "cp_origin": {
+          "enum": [
+            "DOCUMENTED_MANAGEMENT",
+            "RESEARCH_OPPORTUNITY",
+            "UNRESOLVED"
+          ],
+          "title": "Cp Origin",
+          "type": "string"
+        },
+        "clinical_phase": {
+          "default": "UNKNOWN",
+          "title": "Clinical Phase",
+          "type": "string"
+        },
+        "decision_domain": {
+          "default": "UNKNOWN",
+          "title": "Decision Domain",
+          "type": "string"
+        },
+        "problem_track": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "持续临床问题的语义身份；无依据时null。",
+          "title": "Problem Track"
+        },
+        "decision_question": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decision Question"
+        },
+        "trigger": {
+          "$ref": "#/$defs/Trigger"
+        },
+        "opportunity_test": {
+          "$ref": "#/$defs/DecisionOpportunityTest"
+        },
+        "evidence_change_status": {
+          "default": "UNKNOWN",
+          "enum": [
+            "NEW",
+            "CHANGED",
+            "UNCHANGED",
+            "UNKNOWN",
+            "NOT_APPLICABLE"
+          ],
+          "title": "Evidence Change Status",
+          "type": "string"
+        },
+        "management_change_status": {
+          "default": "UNKNOWN",
+          "enum": [
+            "NEW",
+            "CHANGED",
+            "UNCHANGED",
+            "UNKNOWN",
+            "NOT_APPLICABLE"
+          ],
+          "title": "Management Change Status",
+          "type": "string"
+        },
+        "related_candidate_handle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Related Candidate Handle"
+        },
+        "comparator_candidate_handle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Comparator Candidate Handle"
+        },
+        "citations": {
+          "items": {
+            "$ref": "#/$defs/Citation"
+          },
+          "title": "Citations",
+          "type": "array"
+        },
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        },
+        "uncertainties": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Uncertainties",
+          "type": "array"
+        }
+      },
+      "required": [
+        "candidate_handle",
+        "semantic_disposition",
+        "cp_origin",
+        "trigger",
+        "opportunity_test",
+        "reason"
+      ],
+      "title": "CPAdjudication",
+      "type": "object"
+    },
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_handle": {
+          "minLength": 1,
+          "title": "Source Handle",
+          "type": "string"
+        },
+        "quote": {
+          "description": "同一许可原文中逐字连续引文。",
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "重复引文的1起始位置序号。",
+          "title": "Occurrence"
+        }
+      },
+      "required": [
+        "source_handle",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    },
+    "DecisionOpportunityTest": {
+      "additionalProperties": false,
+      "properties": {
+        "trigger_status": {
+          "enum": [
+            "SUPPORTED",
+            "UNCERTAIN",
+            "UNSUPPORTED"
+          ],
+          "title": "Trigger Status",
+          "type": "string"
+        },
+        "decision_variable": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decision Variable"
+        },
+        "action_space_status": {
+          "enum": [
+            "MULTIPLE_REASONABLE",
+            "CONDITIONAL",
+            "UNKNOWN",
+            "NOT_APPLICABLE"
+          ],
+          "title": "Action Space Status",
+          "type": "string"
+        },
+        "reasonable_actions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Reasonable Actions",
+          "type": "array"
+        },
+        "distinctness": {
+          "enum": [
+            "NEW_OPPORTUNITY",
+            "SAME_OPPORTUNITY",
+            "STRICT_DUPLICATE",
+            "CONTAINS",
+            "OVERLAPS",
+            "UNKNOWN"
+          ],
+          "title": "Distinctness",
+          "type": "string"
+        },
+        "explanation": {
+          "minLength": 1,
+          "title": "Explanation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "trigger_status",
+        "decision_variable",
+        "action_space_status",
+        "distinctness",
+        "explanation"
+      ],
+      "title": "DecisionOpportunityTest",
+      "type": "object"
+    },
+    "Receipt": {
+      "additionalProperties": false,
+      "properties": {
+        "classification": {
+          "const": "ENGINEERING",
+          "default": "ENGINEERING",
+          "title": "Classification",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "REVIEW_REQUIRED"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "issues": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Issues",
+          "type": "array"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "Receipt",
+      "type": "object"
+    },
+    "Trigger": {
+      "additionalProperties": false,
+      "properties": {
+        "trigger_type": {
+          "default": "UNKNOWN",
+          "minLength": 1,
+          "title": "Trigger Type",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "signals": {
+          "description": "有引文支持的临床概念，按加载规则词汇解释。",
+          "items": {
+            "type": "string"
+          },
+          "title": "Signals",
+          "type": "array"
+        },
+        "citations": {
+          "items": {
+            "$ref": "#/$defs/Citation"
+          },
+          "title": "Citations",
+          "type": "array"
+        }
+      },
+      "title": "Trigger",
+      "type": "object"
+    },
+    "VerifiedTime": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "default": "UNKNOWN",
+          "enum": [
+            "VERIFIED",
+            "UNKNOWN",
+            "REVIEW_REQUIRED"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value"
+        },
+        "precision": {
+          "default": "UNKNOWN",
+          "enum": [
+            "SECOND",
+            "MINUTE",
+            "DAY",
+            "MONTH",
+            "UNKNOWN"
+          ],
+          "title": "Precision",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "CLINICAL_AVAILABLE",
+            "DECISION_BOUNDARY",
+            "ACQUISITION"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "verification_origin": {
+          "default": "MISSING",
+          "enum": [
+            "SYNTHETIC_CONTROL",
+            "INDEPENDENT_SOURCE_REVIEW",
+            "MISSING"
+          ],
+          "title": "Verification Origin",
+          "type": "string"
+        },
+        "basis": {
+          "default": "MISSING",
+          "title": "Basis",
+          "type": "string"
+        },
+        "supporting_source_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Supporting Source Ids",
+          "type": "array"
+        },
+        "supporting_anchors": {
+          "items": {
+            "$ref": "#/$defs/BoundAnchor"
+          },
+          "title": "Supporting Anchors",
+          "type": "array"
+        }
+      },
+      "required": [
+        "role"
+      ],
+      "title": "VerifiedTime",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "checkpoint_id": {
+      "title": "Checkpoint Id",
+      "type": "string"
+    },
+    "candidate_handle": {
+      "title": "Candidate Handle",
+      "type": "string"
+    },
+    "patient_id": {
+      "title": "Patient Id",
+      "type": "string"
+    },
+    "opportunity_type": {
+      "title": "Opportunity Type",
+      "type": "string"
+    },
+    "cp_origin": {
+      "title": "Cp Origin",
+      "type": "string"
+    },
+    "clinical_phase": {
+      "title": "Clinical Phase",
+      "type": "string"
+    },
+    "decision_domain": {
+      "title": "Decision Domain",
+      "type": "string"
+    },
+    "decision_question": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Decision Question"
+    },
+    "trigger": {
+      "$ref": "#/$defs/Trigger"
+    },
+    "event_handles": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Event Handles",
+      "type": "array"
+    },
+    "anchors": {
+      "items": {
+        "$ref": "#/$defs/BoundAnchor"
+      },
+      "title": "Anchors",
+      "type": "array"
+    },
+    "rule_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Rule Ids",
+      "type": "array"
+    },
+    "projection_status": {
+      "title": "Projection Status",
+      "type": "string"
+    },
+    "uncertainties": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Uncertainties",
+      "type": "array"
+    },
+    "problem_track_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Problem Track Id"
+    },
+    "problem_track": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Problem Track"
+    },
+    "semantic_disposition": {
+      "default": "UNRESOLVED",
+      "title": "Semantic Disposition",
+      "type": "string"
+    },
+    "agent_semantic_status": {
+      "default": "MISSING",
+      "title": "Agent Semantic Status",
+      "type": "string"
+    },
+    "adjudication": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CPAdjudication"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "evidence_change_status": {
+      "default": "UNKNOWN",
+      "title": "Evidence Change Status",
+      "type": "string"
+    },
+    "management_change_status": {
+      "default": "UNKNOWN",
+      "title": "Management Change Status",
+      "type": "string"
+    },
+    "boundary": {
+      "$ref": "#/$defs/VerifiedTime"
+    },
+    "required_source_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Required Source Ids",
+      "type": "array"
+    },
+    "mechanical_receipt": {
+      "$ref": "#/$defs/Receipt"
+    },
+    "independent_research_eligibility": {
+      "const": "NOT_GRANTED",
+      "default": "NOT_GRANTED",
+      "title": "Independent Research Eligibility",
+      "type": "string"
+    },
+    "independent_clinical": {
+      "const": "MISSING",
+      "default": "MISSING",
+      "title": "Independent Clinical",
+      "type": "string"
+    },
+    "migration": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Migration",
+      "type": "array"
+    }
+  },
+  "required": [
+    "checkpoint_id",
+    "candidate_handle",
+    "patient_id",
+    "opportunity_type",
+    "cp_origin",
+    "clinical_phase",
+    "decision_domain",
+    "decision_question",
+    "trigger",
+    "event_handles",
+    "anchors",
+    "rule_ids",
+    "projection_status",
+    "uncertainties"
+  ],
+  "title": "Opportunity",
+  "type": "object"
+}

@@ -1,0 +1,141 @@
+{
+  "$defs": {
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_handle": {
+          "minLength": 1,
+          "title": "Source Handle",
+          "type": "string"
+        },
+        "quote": {
+          "description": "同一许可原文中逐字连续引文。",
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "重复引文的1起始位置序号。",
+          "title": "Occurrence"
+        }
+      },
+      "required": [
+        "source_handle",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "from_handle": {
+      "title": "From Handle",
+      "type": "string"
+    },
+    "to_handle": {
+      "title": "To Handle",
+      "type": "string"
+    },
+    "relation_type": {
+      "enum": [
+        "SAME_OPPORTUNITY",
+        "SUPPORTS",
+        "REFINES",
+        "EVIDENCE_AVAILABLE_FOR",
+        "EVIDENCE_USED_BY",
+        "REASSESSMENT_OF",
+        "MANAGEMENT_CHANGE",
+        "DUPLICATE_OF",
+        "CONTAINS",
+        "OVERLAPS",
+        "NO_LINK",
+        "UNCERTAIN"
+      ],
+      "title": "Relation Type",
+      "type": "string"
+    },
+    "semantic_status": {
+      "enum": [
+        "SUPPORTED",
+        "INVALID",
+        "UNRESOLVED"
+      ],
+      "title": "Semantic Status",
+      "type": "string"
+    },
+    "ordering_status": {
+      "default": "UNKNOWN",
+      "enum": [
+        "SUPPORTED",
+        "CONTRADICTED",
+        "UNKNOWN"
+      ],
+      "title": "Ordering Status",
+      "type": "string"
+    },
+    "dependency_status": {
+      "default": "UNKNOWN",
+      "enum": [
+        "USED",
+        "AVAILABLE_ONLY",
+        "NONE",
+        "UNKNOWN"
+      ],
+      "title": "Dependency Status",
+      "type": "string"
+    },
+    "citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Citations",
+      "type": "array"
+    },
+    "ordering_citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Ordering Citations",
+      "type": "array"
+    },
+    "dependency_citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Dependency Citations",
+      "type": "array"
+    },
+    "reason": {
+      "minLength": 1,
+      "title": "Reason",
+      "type": "string"
+    },
+    "uncertainties": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Uncertainties",
+      "type": "array"
+    }
+  },
+  "required": [
+    "from_handle",
+    "to_handle",
+    "relation_type",
+    "semantic_status",
+    "reason"
+  ],
+  "title": "RelationJudgment",
+  "type": "object"
+}

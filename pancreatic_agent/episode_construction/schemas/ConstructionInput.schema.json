@@ -1,0 +1,456 @@
+{
+  "$defs": {
+    "BoundAnchor": {
+      "additionalProperties": false,
+      "properties": {
+        "anchor_id": {
+          "title": "Anchor Id",
+          "type": "string"
+        },
+        "patient_id": {
+          "title": "Patient Id",
+          "type": "string"
+        },
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "source_version": {
+          "title": "Source Version",
+          "type": "string"
+        },
+        "source_sha256": {
+          "title": "Source Sha256",
+          "type": "string"
+        },
+        "coordinate_unit": {
+          "const": "UNICODE_CODEPOINT",
+          "default": "UNICODE_CODEPOINT",
+          "title": "Coordinate Unit",
+          "type": "string"
+        },
+        "start": {
+          "title": "Start",
+          "type": "integer"
+        },
+        "end": {
+          "title": "End",
+          "type": "integer"
+        },
+        "exact_quote": {
+          "title": "Exact Quote",
+          "type": "string"
+        }
+      },
+      "required": [
+        "anchor_id",
+        "patient_id",
+        "source_id",
+        "source_version",
+        "source_sha256",
+        "start",
+        "end",
+        "exact_quote"
+      ],
+      "title": "BoundAnchor",
+      "type": "object"
+    },
+    "LegacySeed": {
+      "additionalProperties": false,
+      "properties": {
+        "legacy_id": {
+          "title": "Legacy Id",
+          "type": "string"
+        },
+        "opportunity_type": {
+          "title": "Opportunity Type",
+          "type": "string"
+        },
+        "cp_origin": {
+          "title": "Cp Origin",
+          "type": "string"
+        },
+        "clinical_phase": {
+          "default": "UNKNOWN",
+          "title": "Clinical Phase",
+          "type": "string"
+        },
+        "decision_question": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decision Question"
+        },
+        "citations": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Citations",
+          "type": "array"
+        },
+        "historical_status": {
+          "default": "MISSING",
+          "title": "Historical Status",
+          "type": "string"
+        },
+        "historical_reason": {
+          "default": "MISSING",
+          "title": "Historical Reason",
+          "type": "string"
+        },
+        "input_sha256": {
+          "title": "Input Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "legacy_id",
+        "opportunity_type",
+        "cp_origin",
+        "input_sha256"
+      ],
+      "title": "LegacySeed",
+      "type": "object"
+    },
+    "RecordedResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "stage": {
+          "enum": [
+            "discovery",
+            "cp-adjudication",
+            "episode-lifecycle",
+            "transition"
+          ],
+          "title": "Stage",
+          "type": "string"
+        },
+        "response_text": {
+          "description": "原始录制响应字节的UTF-8文本；不由程序重写。",
+          "title": "Response Text",
+          "type": "string"
+        },
+        "origin": {
+          "enum": [
+            "RECORDED_AGENT",
+            "SYNTHETIC",
+            "HISTORICAL_IMPORT"
+          ],
+          "title": "Origin",
+          "type": "string"
+        },
+        "model": {
+          "default": "MISSING",
+          "title": "Model",
+          "type": "string"
+        },
+        "prompt_sha256": {
+          "default": "MISSING",
+          "title": "Prompt Sha256",
+          "type": "string"
+        },
+        "run_id": {
+          "default": "MISSING",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "replaces_response_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Replaces Response Sha256"
+        },
+        "target_handles": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Target Handles",
+          "type": "array"
+        }
+      },
+      "required": [
+        "stage",
+        "response_text",
+        "origin"
+      ],
+      "title": "RecordedResponse",
+      "type": "object"
+    },
+    "SourceRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "patient_id": {
+          "title": "Patient Id",
+          "type": "string"
+        },
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "source_version": {
+          "title": "Source Version",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "source_type": {
+          "default": "UNKNOWN",
+          "title": "Source Type",
+          "type": "string"
+        },
+        "text_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Sha256"
+        },
+        "authorized": {
+          "default": false,
+          "title": "Authorized",
+          "type": "boolean"
+        },
+        "authorization_basis": {
+          "default": "MISSING",
+          "title": "Authorization Basis",
+          "type": "string"
+        },
+        "availability": {
+          "$ref": "#/$defs/VerifiedTime"
+        },
+        "clocks": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Clocks",
+          "type": "array"
+        },
+        "file_handle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "File Handle"
+        }
+      },
+      "required": [
+        "patient_id",
+        "source_id",
+        "source_version",
+        "text"
+      ],
+      "title": "SourceRecord",
+      "type": "object"
+    },
+    "VerifiedTime": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "default": "UNKNOWN",
+          "enum": [
+            "VERIFIED",
+            "UNKNOWN",
+            "REVIEW_REQUIRED"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value"
+        },
+        "precision": {
+          "default": "UNKNOWN",
+          "enum": [
+            "SECOND",
+            "MINUTE",
+            "DAY",
+            "MONTH",
+            "UNKNOWN"
+          ],
+          "title": "Precision",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "CLINICAL_AVAILABLE",
+            "DECISION_BOUNDARY",
+            "ACQUISITION"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "verification_origin": {
+          "default": "MISSING",
+          "enum": [
+            "SYNTHETIC_CONTROL",
+            "INDEPENDENT_SOURCE_REVIEW",
+            "MISSING"
+          ],
+          "title": "Verification Origin",
+          "type": "string"
+        },
+        "basis": {
+          "default": "MISSING",
+          "title": "Basis",
+          "type": "string"
+        },
+        "supporting_source_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Supporting Source Ids",
+          "type": "array"
+        },
+        "supporting_anchors": {
+          "items": {
+            "$ref": "#/$defs/BoundAnchor"
+          },
+          "title": "Supporting Anchors",
+          "type": "array"
+        }
+      },
+      "required": [
+        "role"
+      ],
+      "title": "VerifiedTime",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0",
+      "default": "1.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "protocol_version": {
+      "const": "PDAC_DECISION_EPISODE_PROTOCOL_v1.0",
+      "default": "PDAC_DECISION_EPISODE_PROTOCOL_v1.0",
+      "title": "Protocol Version",
+      "type": "string"
+    },
+    "patient_alias": {
+      "pattern": "^(SCALE-\\d{2}|SYNTHETIC-[A-Za-z0-9_-]+)$",
+      "title": "Patient Alias",
+      "type": "string"
+    },
+    "data_origin": {
+      "enum": [
+        "SYNTHETIC",
+        "HISTORICAL_REAL_CLINICAL"
+      ],
+      "title": "Data Origin",
+      "type": "string"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/$defs/SourceRecord"
+      },
+      "title": "Sources",
+      "type": "array"
+    },
+    "responses": {
+      "items": {
+        "$ref": "#/$defs/RecordedResponse"
+      },
+      "title": "Responses",
+      "type": "array"
+    },
+    "clinical_context": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Clinical Context",
+      "type": "array"
+    },
+    "legacy_seeds": {
+      "items": {
+        "$ref": "#/$defs/LegacySeed"
+      },
+      "title": "Legacy Seeds",
+      "type": "array"
+    },
+    "legacy_containers": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Legacy Containers",
+      "type": "array"
+    },
+    "legacy_transitions": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Legacy Transitions",
+      "type": "array"
+    },
+    "checkpoint_boundaries": {
+      "additionalProperties": {
+        "$ref": "#/$defs/VerifiedTime"
+      },
+      "title": "Checkpoint Boundaries",
+      "type": "object"
+    },
+    "acquisition_boundaries": {
+      "additionalProperties": {
+        "$ref": "#/$defs/VerifiedTime"
+      },
+      "title": "Acquisition Boundaries",
+      "type": "object"
+    },
+    "input_provenance": {
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Input Provenance",
+      "type": "array"
+    }
+  },
+  "required": [
+    "patient_alias",
+    "data_origin",
+    "sources"
+  ],
+  "title": "ConstructionInput",
+  "type": "object"
+}
