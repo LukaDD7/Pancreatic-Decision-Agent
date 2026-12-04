@@ -13,9 +13,11 @@ from datetime import datetime
 
 from pydantic import ValidationError
 
-from . import PROTOCOL_VERSION, SCHEMA_VERSION
+from . import SCHEMA_VERSION
 from .binding import BindingError, SourceBinding, assert_model_surface
 from .registry import RuleRegistry, StageSkills, STAGES
+from .normalization import (ConstructionInputV12, NormalizationRegistry, CPAdjudicationV12,
+    NormalizedOpportunity, normalize_candidates, FROZEN_COMMIT)
 from .runtime import (
     BoundStatement,
     ConstructionInput,
@@ -46,11 +48,11 @@ def _instant(clock: VerifiedTime) -> datetime | None:
     return datetime.fromisoformat(clock.value)
 
 
-def _row_key(stage: str, row: dict) -> str:
+def _row_key(stage: str, row: dict, normalization=False) -> str:
     if stage == "discovery":
         return digest(row)
     if stage == "domain-projection":
-        return identity("projection", row)
+        return row.get("candidate_handle", "MISSING") if normalization else identity("projection", row)
     if stage == "source-inventory":
         return digest(row)
     if stage == "transition":
@@ -63,7 +65,7 @@ def _row_key(stage: str, row: dict) -> str:
     return row.get("candidate_handle", "MISSING")
 
 
-def read_stage(responses, stage: str) -> tuple[list[dict], list[dict], list[dict]]:
+def read_stage(responses, stage: str, *, normalization=False) -> tuple[list[dict], list[dict], list[dict]]:
     """Append-only raw journal; targeted revisions cannot change other items."""
     rows, conflicts, journal, issues, accepted_hashes = {}, set(), [], [], set()
     response_keys, current_response = {}, {}
@@ -81,8 +83,8 @@ def read_stage(responses, stage: str) -> tuple[list[dict], list[dict], list[dict
                 not isinstance(x, dict) for x in items
             ):
                 raise ValueError("DEEP-C04: response must be a JSON array of objects")
-            keys = [_row_key(stage, row) for row in items]
-            if response.replaces_response_sha256 and stage != "discovery" and len(keys) != len(set(keys)):
+            keys = [_row_key(stage, row, normalization) for row in items]
+            if (response.replaces_response_sha256 or (normalization and stage == "domain-projection")) and stage != "discovery" and len(keys) != len(set(keys)):
                 raise ValueError("DEEP-C14: duplicate semantic handles in one response")
             if response.replaces_response_sha256:
                 previous = response.replaces_response_sha256
@@ -103,7 +105,7 @@ def read_stage(responses, stage: str) -> tuple[list[dict], list[dict], list[dict
                     rows[key] = (
                         items[index]
                         if stage == "discovery"
-                        else next(row for row in items if _row_key(stage, row) == key)
+                        else next(row for row in items if _row_key(stage, row, normalization) == key)
                     )
                     conflicts.discard(key)
                     current_response[key] = sha
@@ -395,7 +397,8 @@ def adjudicate(candidates, rows, binding, boundaries, issues):
                     "adjudication": row,
                     **{field: getattr(row, field) for field in (
                         "cp_origin", "clinical_phase", "decision_domain",
-                        "decision_question", "problem_track", "trigger"
+                        "decision_question", "problem_track", "trigger",
+                        "opportunity_type", "preacquisition_basis_status"
                     ) if field in supplied},
                     "problem_track_id": None,
                     "semantic_review_status": "AGENT_PROVISIONAL" if
@@ -471,7 +474,7 @@ def adjudicate(candidates, rows, binding, boundaries, issues):
     return [by_handle[h] for h in sorted(by_handle)], aliases
 
 
-def organize_lifecycle(rows, candidates, events, binding, goal_course_id, issues, aliases=None):
+def organize_lifecycle(rows, candidates, events, binding, goal_course_id, issues, aliases=None, *, normalization=False):
     known = {c.candidate_handle:c for c in candidates}
     known_events = {e.candidate_handle for e in events}
     aliases = aliases or {}
@@ -501,7 +504,7 @@ def organize_lifecycle(rows, candidates, events, binding, goal_course_id, issues
                     raise BindingError("DEEP-L03: boundary remains UNKNOWN/REVIEW_REQUIRED")
                 operation = row.semantic_disposition
                 previous = applied.get(prev)
-                proposed, retained = [], []
+                proposed, retained, context = [], [], []
                 for h in row.candidate_relationships:
                     canonical_h = aliases.get(h, h)
                     lineage = [h]
@@ -514,10 +517,19 @@ def organize_lifecycle(rows, candidates, events, binding, goal_course_id, issues
                         "lineage":lineage, "association_status":"RETAINED_AGENT_PROVISIONAL" if eligible else "PROPOSED_ONLY",
                         "disposition":known[h].semantic_disposition})
                     if eligible: retained.append(canonical_h)
+                    elif normalization:
+                        candidate = known[h]
+                        if (candidate.semantic_disposition in {"CONTEXT_ONLY", "ATTACH_SUPPORT", "DUPLICATE_OF"}
+                            and candidate.mechanical_receipt.status == "PASS" and candidate.adjudication):
+                            context.append(h)
+                            proposed[-1]["association_status"] = "CONTEXT_SOURCE_BOUND_AGENT_PROVISIONAL"
                 # Validate conflicts before touching any Episode state/history.
                 if any(h in e["member_candidate_handles"] for h in retained for e in episodes
                        if e is not previous or operation in {"START", "REOPEN"}):
                     raise BindingError("DEEP-L12: ambiguous cross-attempt membership")
+                if normalization and any(h in e.get("context_candidate_handles", []) for h in context for e in episodes
+                    if e is not previous or operation in {"START", "REOPEN"}):
+                    raise BindingError("EP12-L01: ambiguous cross-attempt context association")
                 if operation in {"START", "REOPEN"}:
                     if row.boundary_basis != "GOAL_ACTIVATED":
                         raise BindingError("DEEP-L04: activation basis required")
@@ -555,6 +567,8 @@ def organize_lifecycle(rows, candidates, events, binding, goal_course_id, issues
                     episode["lifecycle_state"] = operation
                 episode["member_candidate_handles"] = sorted(set(episode["member_candidate_handles"]) | set(retained))
                 episode["proposed_associations"].extend(proposed)
+                if normalization:
+                    episode["context_candidate_handles"] = sorted(set(episode.get("context_candidate_handles", [])) | set(context))
                 for track in row.problem_tracks:
                     ta = binding.bind_many(track.citations)
                     members = [aliases.get(h,h) for h in track.candidate_handles]
@@ -595,7 +609,7 @@ def organize_lifecycle(rows, candidates, events, binding, goal_course_id, issues
                 item={"semantic_proposal":row.model_dump(mode="json"),"boundary_status":"REVIEW_REQUIRED","code":"DEEP-L13: predecessor cycle/unresolved"}
                 unresolved.append(item); issues.append({"stage":"episode-lifecycle",**item})
             break
-    assigned={h for e in episodes for h in e["member_candidate_handles"]}
+    assigned={h for e in episodes for h in [*e["member_candidate_handles"], *e.get("context_candidate_handles", [])]}
     return episodes, unresolved, sorted(set(known)-assigned)
 
 
@@ -714,6 +728,13 @@ def temporal_material(candidate, binding, acquisition_boundary=None):
         problems.append("MECHANICAL_BINDING_BLOCKED")
     if not candidate.anchors:
         problems.append("MISSING_SOURCE_ANCHORS")
+    if isinstance(candidate, NormalizedOpportunity):
+        if candidate.opportunity_type == "UNKNOWN":
+            problems.append("OPPORTUNITY_ACQUISITION_POSITION_UNRESOLVED")
+        if candidate.opportunity_type == "BEFORE_ACQUISITION" and (
+            candidate.preacquisition_basis_status != "SUPPORTED" or not candidate.adjudication
+            or not candidate.adjudication.citations):
+            problems.append("MISSING_PREACQUISITION_BASIS")
     if candidate.opportunity_type == "BEFORE_ACQUISITION":
         acquisition = _instant(acquisition_boundary) if acquisition_boundary else None
         if acquisition is None:
@@ -774,7 +795,7 @@ def temporal_material(candidate, binding, acquisition_boundary=None):
         ],
         "consumer_contract": {
             "checkpoint_id": candidate.checkpoint_id,
-            "material_version": SCHEMA_VERSION,
+            "material_version": "1.2.0" if isinstance(candidate, NormalizedOpportunity) else SCHEMA_VERSION,
             "form_version": "MISSING",
             "permitted_content_sha256": digest(safe) if not problems else None,
             "response_schema": "MISSING",
@@ -813,7 +834,7 @@ def relation_temporal_status(relation, candidates, materials, binding):
 
 
 def _model_candidate(c: Opportunity) -> dict:
-    return ModelCandidate(
+    value = ModelCandidate(
         candidate_handle=c.candidate_handle,
         opportunity_type=c.opportunity_type,
         cp_origin=c.cp_origin,
@@ -831,10 +852,22 @@ def _model_candidate(c: Opportunity) -> dict:
         related_candidate_handle=c.adjudication.related_candidate_handle if c.adjudication else None,
         comparator_candidate_handle=c.adjudication.comparator_candidate_handle if c.adjudication else None,
     ).model_dump(mode="json")
+    if isinstance(c, NormalizedOpportunity):
+        value.pop("clinical_phase")
+        value.pop("decision_domain")
+        value["normalization"] = {k:v for k,v in (c.normalization or {}).items() if k != "candidate_handle"}
+        if c.normalization_provenance.get("source_unitization") == "SPLIT_INTO_MULTIPLE_CANDIDATES":
+            value["classification_basis"] = "Split question and evidence are component-specific; role, phase, pathway relevance and certainty were shared by the parent. Assess this component independently."
+    return value
 
 
 def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -> dict:
-    registry = registry or RuleRegistry()
+    normalization = isinstance(inputs, ConstructionInputV12)
+    registry = registry or (NormalizationRegistry() if normalization else RuleRegistry())
+    if bool(registry.normalization) != normalization:
+        raise ValueError("EP12-N04: input/registry protocol mismatch")
+    if normalization and (inputs.clinical_context or inputs.legacy_seeds):
+        raise ValueError("EP12-N05: legacy projections require explicit v1.2 normalization")
     skills = skills or StageSkills(registry)
     # This is a local content read, never evidence of model skill consumption.
     loaded = {stage: skills.load(stage) for stage in STAGES}
@@ -842,7 +875,7 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
     issues, journal, receipts, model_inputs = [], [], [], {}
     stage_rows = {}
     for stage in loaded:
-        rows, history, local_issues = read_stage(inputs.responses, stage)
+        rows, history, local_issues = read_stage(inputs.responses, stage, normalization=normalization)
         stage_rows[stage] = rows
         journal.extend(history)
         issues.extend(local_issues)
@@ -850,12 +883,16 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
         stage_rows["discovery"], DiscoveryStatement, "discovery", issues
     )
     events = bind_discovery(discovery, binding, issues)
-    candidates = project_opportunities(
-        events, [*inputs.clinical_context, *stage_rows["domain-projection"]], inputs.legacy_seeds, binding, registry, issues
-    )
+    if normalization:
+        candidates, evidence_catalog = normalize_candidates(events, stage_rows["domain-projection"],
+            binding, registry, issues, inputs.normalization_evidence)
+    else:
+        candidates = project_opportunities(
+            events, [*inputs.clinical_context, *stage_rows["domain-projection"]], inputs.legacy_seeds, binding, registry, issues
+        )
     pre_adjudication = candidates
     adjudications = parse_rows(
-        stage_rows["cp-adjudication"], CPAdjudication, "cp-adjudication", issues
+        stage_rows["cp-adjudication"], CPAdjudicationV12 if normalization else CPAdjudication, "cp-adjudication", issues
     )
     candidates, aliases = adjudicate(
         candidates, adjudications, binding, inputs.checkpoint_boundaries, issues
@@ -867,10 +904,10 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
         stage_rows["episode-lifecycle"], LifecycleProposal, "episode-lifecycle", issues
     )
     episodes, unknown_boundaries, unassigned = organize_lifecycle(
-        lifecycle, candidates, events, binding, goal_id, issues, aliases
+        lifecycle, candidates, events, binding, goal_id, issues, aliases, normalization=normalization
     )
     relations = construct_relations(
-        parse_rows(stage_rows["transition"], RelationJudgment, "transition", issues),
+        parse_rows(stage_rows["transition"] if not normalization or inputs.enable_transition_analysis else [], RelationJudgment, "transition", issues),
         candidates,
         binding,
         issues,
@@ -893,12 +930,14 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
     model_inputs["discovery"] = {"sources": binding.model_sources()}
     model_inputs["source-inventory"] = {"source_count":len(binding.sources)}
     model_inputs["domain-projection"] = {"events":[{"event_handle":e.candidate_handle,**e.semantic.model_dump(mode="json")} for e in events]}
-    model_inputs["temporal-eligibility"] = {"candidates":[_model_candidate(c) for c in candidates]}
-    model_inputs["research-material-projection"] = model_inputs["temporal-eligibility"]
+    if normalization:
+        model_inputs["domain-projection"] = {"events":evidence_catalog.inputs(initial_only=True)}
     for stage, choices in (
         ("cp-adjudication", pre_adjudication),
         ("episode-lifecycle", candidates),
         ("transition", candidates),
+        ("temporal-eligibility", candidates),
+        ("research-material-projection", candidates),
     ):
         model_inputs[stage] = {
             "candidates": [
@@ -950,6 +989,8 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
                 item["candidate_relationships"] = comparator_candidates(
                     candidates, item["candidate_handle"], episodes
                 )
+    if normalization and not inputs.enable_transition_analysis:
+        model_inputs["transition"] = {"optional_analysis": "DISABLED"}
     assert_model_surface(model_inputs)
     for stage, (prompt, skill_receipt) in loaded.items():
         receipts.append(
@@ -986,13 +1027,11 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
         material["agent_temporal_proposals"]=[r for r in bound_assessments["temporal-eligibility"] if r["candidate_handle"]==h]
         material["agent_source_selection_proposals"]=[r for r in bound_assessments["research-material-projection"] if r["candidate_handle"]==h]
         material["proposal_consumer"]="RESEARCHER_MATERIAL_REVIEW_QUEUE_NOT_DOCTOR_RELEASE"
-    for stage in ("temporal-eligibility","research-material-projection"):
-        model_inputs[stage]["candidates"]=model_inputs["transition"]["candidates"]
     problem_tracks = {t["problem_track_id"]:t for e in episodes for t in e["problem_tracks"]}
     # Nothing below this point is a formal v2.1 Layer 2 release object.
     result = {
-        "schema_version": SCHEMA_VERSION,
-        "protocol_version": PROTOCOL_VERSION,
+        "schema_version": inputs.schema_version,
+        "protocol_version": inputs.protocol_version,
         "classification": "ENGINEERING",
         "patient_alias": inputs.patient_alias,
         "data_origin": inputs.data_origin,
@@ -1109,5 +1148,17 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
             )
         }
     )
+    if normalization:
+        result["normalization_contract"] = {"package_commit": FROZEN_COMMIT,
+            "package_version":"0.1.1", "asset_sha256":registry.asset_hashes,
+            "scope_profile_sha256":registry.profile_sha256,
+            "scope_status":registry.profile["status"]}
+        result["transition_analysis"] = "ENABLED" if inputs.enable_transition_analysis else "DISABLED_OPTIONAL"
+        result["environment_exclusions"] = [{"event_handle":e.candidate_handle,
+            "reason":e.semantic.reason, "raw_event_preserved":True} for e in events if e.semantic.scope == "NO"]
+        result["episode_context_associations"] = [{"episode_id":e["episode_id"],
+            "candidate_handle":h, "association_status":"CONTEXT_SOURCE_BOUND_AGENT_PROVISIONAL"}
+            for e in episodes for h in e["context_candidate_handles"]]
+        result["counts"]["research_scope_roles"] = dict(Counter(c.research_scope["role"] for c in candidates))
     result["content_sha256"] = digest(result)
     return {**result, "model_inputs": model_inputs}

@@ -61,6 +61,8 @@ def main(argv=None):
     selections = ["tests/episode_construction"]
     if args.scope in {"harness", "all"}:
         selections.append("scripts/cohort_construction/p2_checkpoint_harness/tests")
+    if args.scope == "new":
+        selections.append("tests/test_pdac_cp_normalization_contract_assets.py")
     if args.scope == "all":
         selections = ["tests", "scripts/cohort_construction/p2_checkpoint_harness/tests",
             "scripts/cohort_construction/p2_auto_checkpoint/tests"]
@@ -101,7 +103,7 @@ def main(argv=None):
     paths = [
         *sorted((root / "pancreatic_agent/episode_construction").rglob("*.py")),
         *sorted(
-            (root / "pancreatic_agent/episode_construction/schemas").glob("*.json")
+            (root / "pancreatic_agent/episode_construction/schemas").rglob("*.json")
         ),
         *sorted(
             (
@@ -109,6 +111,11 @@ def main(argv=None):
                 / "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1"
             ).rglob("SKILL.md")
         ),
+        *sorted((root / "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.2").rglob("SKILL.md")),
+        *sorted(p for p in (root / "configs/pdac_cp_normalization/v0.1").iterdir() if p.is_file()),
+        root / "tests/test_pdac_cp_normalization_contract_assets.py",
+        root / "scripts/cohort_construction/p2_checkpoint_harness/run_episode_protocol.py",
+        root / "scripts/cohort_construction/p2_checkpoint_harness/generate_episode_v12_contracts.py",
         root / "configs/pdac_decision_episode_rules.v1.1.json",
         root
         / "scripts/cohort_construction/p2_checkpoint_harness/run_episode_live.py",
