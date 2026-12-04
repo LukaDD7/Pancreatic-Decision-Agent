@@ -68,6 +68,7 @@ def finalization_plan(path, ledger_root):
     authorization = EpisodePilotAuthorization(
         authorized_by=document["authorized_by"], expires_at=float(document["expires_at"]),
         ledger_path=ledger, delivery_sha256_by_alias=digests,
+        budget_sha256=document.get("budget_sha256"),
     )
     return aliases, {case["patient_alias"]: case["selection_basis"] for case in cases}, authorization
 

@@ -861,6 +861,9 @@ def _model_candidate(c: Opportunity) -> dict:
         if c.normalization_provenance.get("contract_version"):
             # Selected quotes are carried as citations, without stage-local handles.
             value["normalization"].pop("evidence_refs", None)
+            if value["opportunity_test"]:
+                value["opportunity_test"].pop("action_space_status", None)
+                value["opportunity_test"].pop("reasonable_actions", None)
         if c.normalization_provenance.get("source_unitization") == "SPLIT_INTO_MULTIPLE_CANDIDATES":
             value["classification_basis"] = "Split question and evidence are component-specific; role, phase, pathway relevance and certainty were shared by the parent. Assess this component independently."
     return value

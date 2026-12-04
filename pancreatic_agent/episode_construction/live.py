@@ -385,13 +385,17 @@ class EpisodePilotAuthorization:
     expires_at: float
     ledger_path: Path
     delivery_sha256_by_alias: dict[str, str]
+    budget_sha256: str | None = None
 
-    def check(self, alias, sources, ingress, repository):
+    def check(self, alias, sources, ingress, repository, budget):
         previous_pilot = repository.connection.execute(
             "SELECT 1 FROM runs WHERE run_id GLOB 'episode11-20261204-*' LIMIT 1"
         ).fetchone()
+        budget_sha256 = digest(dataclasses.asdict(budget))
         if (
-            previous_pilot is None
+            (self.budget_sha256 != budget_sha256 if self.budget_sha256 is not None
+             else budget != DEFAULT_EPISODE_BUDGET)
+            or previous_pilot is None
             or not self.authorized_by.strip()
             or not math.isfinite(self.expires_at)
             or self.expires_at <= time.time()
@@ -426,7 +430,7 @@ class LiveCase:
         if real_pilot:
             if pilot_authorization is None:
                 raise ValueError("EP12_PILOT_RUN_AUTHORIZATION_REQUIRED")
-            pilot_authorization.check(alias, sources, ingress, repository)
+            pilot_authorization.check(alias, sources, ingress, repository, budget)
         self.data_origin, self.enable_transition_analysis = data_origin, enable_transition_analysis
         self.schemas = dict(SCHEMAS)
         if self.normalization:

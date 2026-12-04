@@ -1,6 +1,7 @@
 """Offline acceptance for the active Episode 1.2.1 agent interfaces."""
 
 from copy import deepcopy
+from dataclasses import asdict, replace
 import hashlib
 import json
 import time
@@ -14,7 +15,7 @@ from pancreatic_agent.episode_construction.normalization import (
     ConstructionInputV12Finalization, FinalizationRegistry,
 )
 from pancreatic_agent.episode_construction.pipeline import run_construction
-from pancreatic_agent.episode_construction.runtime import SourceRecord, canonical
+from pancreatic_agent.episode_construction.runtime import SourceRecord, canonical, digest
 from pancreatic_agent.episode_construction.semantic import Citation, DiscoveryStatementV12
 from pancreatic_agent.sequential.model_gateway import StaticProviderAdapter, UnifiedModelGateway
 from pancreatic_agent.sequential.persistence import ArtifactRepository, RunRepository
@@ -29,7 +30,7 @@ DISCOVERY = {"statement": "治疗后复评时，临床团队决定暂缓切除�
              "event_kind": "ACTUAL_DECISION", "scope": "YES",
              "citations": [{"source_handle": "S0001", "quote": QUOTE}]}
 SPLIT_CASES = {
-    "DQ12": ("记录 NAT 后有明显毒性。", "MDT 明确终止根治意图。", "终止根治意图是独立管理决定。"),
+    "DQ12": ("NAT 出现严重毒性后，治疗团队决定下一周期减量。", "MDT 明确终止根治意图。", "终止根治意图是独立管理决定。"),
     "DQ10": ("记录 NAT 后有明显毒性。", "MDT 决定暂缓切除，先处理毒性。", "暂缓切除是独立管理决定。"),
 }
 
@@ -145,8 +146,10 @@ def split_example(question):
     event, = preliminary["discovery"]
     model_event, = preliminary["model_inputs"]["domain-projection"]["events"]
     ref_by_quote = {row["quote"]: row["evidence_ref"] for row in model_event["evidence"]}
+    assert model_event["source_metadata"][0]["clinical_source_type"] == "MDT会议纪要"
+    treatment_role = "POTENTIAL_DECISION_OPPORTUNITY" if question == "DQ12" else "SUPPORTING_EVIDENCE_OR_EVENT"
     expected = {"candidate_handle": "E0001", "units": [
-        {"primary_question_id": "DQ07", "candidate_role": "SUPPORTING_EVIDENCE_OR_EVENT",
+        {"primary_question_id": "DQ07", "candidate_role": treatment_role,
          "pathway_relevance": "NAT_OR_TREATMENT_CONTEXT", "evidence_refs": [ref_by_quote[treatment]]},
         {"primary_question_id": question, "candidate_role": "POTENTIAL_DECISION_OPPORTUNITY",
          "pathway_relevance": "DIRECT_CURATIVE_RESECTION_PATHWAY", "evidence_refs": [ref_by_quote[decision]],
@@ -244,7 +247,13 @@ def test_ep12_f06_real_pilot_requires_run_authorization(tmp_path):
         with pytest.raises(ValueError, match="PILOT_AUTHORIZATION_OR_INGRESS_MISMATCH"):
             live.LiveCase(**args, pilot_authorization=grant)
         original.repository.ensure_run("episode11-20261204-SCALE-01", "SCALE-01", "D_evo", max_model_requests=40)
-        authorized = live.LiveCase(**args, pilot_authorization=grant)
+        different_budget = replace(live.DEFAULT_EPISODE_BUDGET, global_token_cap=2_000_000)
+        with pytest.raises(ValueError, match="PILOT_AUTHORIZATION_OR_INGRESS_MISMATCH"):
+            live.LiveCase(**args, pilot_authorization=grant, budget=different_budget)
+        authorized = live.LiveCase(
+            **args, budget=different_budget,
+            pilot_authorization=replace(grant, budget_sha256=digest(asdict(different_budget))),
+        )
         authorized.harness.close()
         assert live.usage_totals(original.repository)["supplier_requests"] == 0
     finally:

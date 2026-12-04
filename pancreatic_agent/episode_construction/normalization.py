@@ -339,6 +339,15 @@ class NormalizationEvidence:
                 "discovery_statement": e.semantic.model_dump(
                     mode="json", exclude={"citations"} if isinstance(e.semantic, DiscoveryStatementV12) else None,
                 ),
+                **({
+                    "source_metadata": [
+                        self.binding.require(handle).model_metadata(handle)
+                        for handle in dict.fromkeys(
+                            self.binding.handle(anchor.source_id, anchor.source_version)
+                            for anchor in e.anchors
+                        )
+                    ],
+                } if isinstance(e.semantic, DiscoveryStatementV12) else {}),
                 "evidence": [
                     {
                         "evidence_ref": ref,

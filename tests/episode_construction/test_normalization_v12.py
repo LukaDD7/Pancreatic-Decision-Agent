@@ -757,7 +757,9 @@ def test_live_wire_contract_seven_requests_and_optional_transition(tmp_path):
             for m in r["request"]["messages"]
             if m.get("content", "").startswith('{"clinical_reference":')
         )
-        assert task["input"]["candidates"][0]["evidence_summary"]
+        candidate = task["input"]["candidates"][0]
+        assert candidate["evidence_summary"]
+        assert not {"action_space_status", "reasonable_actions"} & candidate["opportunity_test"].keys()
     original = (tmp_path / "case/tasks/domain-projection-001.json").read_bytes()
     assert case.task(
         "domain-projection",
