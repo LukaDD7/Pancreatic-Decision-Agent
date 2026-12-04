@@ -60,6 +60,7 @@ Transition 默认禁用，skip 回执记录零请求；启用时仍是下游分�
 | EP12-LIVE-001 | 一批两个 `bind_candidate_quote` 工具调用并发分配句柄并写同一临时文件，可得到 FileNotFoundError 或不稳定工具反馈，恢复请求无法复用。首次异常在工具反馈，根因在规范化工具的有状态写入。仅此槽设置 `parallel_reads=1`，未改共享 Harness | `test_live_split_quote_tool_interruption_resumes_without_new_requests`：两条独立引文、两个稳定子身份；中断后恢复，完成请求/响应字节不变，新增请求为零 |
 | EP12-AUTH-001 | 既有来源构建授权只接受 EPISODE11 前缀，新槽 wire 会在模型调用前拒绝。只在同一门禁加入 EPISODE12 前缀 | `test_v12_authorization_keeps_source_identity_contract_and_release_gates` 四组拒绝对照：患者、来源/配置、契约及正式释放限制；实际七请求 wire 阳性对照 |
 | EP12-AUDIT-001 | 审计器硬编码 v1.1 Skill 名称及“CP/Episode/Transition 未运行”，会误述 v1.2 实际注入和合成调用。改为按配置选择版本，依据逐阶段结果说明状态，合成调用单独计数 | `test_live_wire_contract_seven_requests_and_optional_transition` 对实际合成 ledger、请求、Skill session 做审计，七次调用均正确识别，真实模型调用为零 |
+| EP12-PILOT-001 | v1.2.1 基线的 LiveCase 缺少阶段停止入口，调用 `run(stop_after="discovery")` 得到 `TypeError`。现有任务持久化支持在同一配置下继续，CLI 增加 `--stop-after` 并保存对应阶段的结果快照 | `test_live_wire_contract_seven_requests_and_optional_transition`。连续运行对照完成七次合成请求。分段运行在 Discovery 后检查账本中只有两次请求，重开账本后继续至 Lifecycle，核对运行 ID、Discovery 快照和完成任务原样保留 |
 
 架构映射的 EP12-MAP-001…006 及其根因、修复、回归在 [architecture-map.md](architecture-map.md) 登记。工程修复不作为模型认知提升或临床准确率改善证据。
 

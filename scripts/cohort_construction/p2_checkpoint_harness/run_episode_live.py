@@ -13,7 +13,7 @@ import re
 
 from pancreatic_agent.episode_construction.budget import DEFAULT_EPISODE_BUDGET, EpisodeBudget
 from pancreatic_agent.episode_construction.live import (
-    EpisodePilotAuthorization, LiveCase, SourceTools, budget_envelope,
+    PILOT_STOP_STAGES, EpisodePilotAuthorization, LiveCase, SourceTools, budget_envelope,
     prepare_sources, save_json, usage_totals,
 )
 from pancreatic_agent.episode_construction.binding import SourceBinding
@@ -81,6 +81,8 @@ def main(argv=None):
         help='Private JSON with cases: patient_alias and original-source selection_basis; required for a new plan')
     parser.add_argument('--execute',action='store_true')
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--stop-after', choices=PILOT_STOP_STAGES,
+        help='Persist the specified stage result and pause before the next stage. Resume with the same authorization and budget.')
     parser.add_argument('--protocol',choices=['1.1','1.2'],default='1.1')
     parser.add_argument('--pilot-authorization-file',type=Path,
         help='Private v1.2 run authorization for selected delivery hashes and the existing pilot ledger')
@@ -139,6 +141,9 @@ def main(argv=None):
             thinking=settings.thinking,fresh_client_per_request=True)
         gateway=UnifiedModelGateway(adapter,repository=repository,max_attempts=1)
         outcomes=[]
+        completion_status = "COMPLETED"
+        if args.stop_after:
+            completion_status += "_THROUGH_" + args.stop_after.upper().replace("-", "_")
         try:
             for alias,sources,ingress in prepared:
                 if usage_totals(repository,patient_id=alias)['unknown_usage_invocations']:
@@ -150,8 +155,8 @@ def main(argv=None):
                     out=output/alias,repository=repository,gateway=gateway,model=settings.model,resume=args.resume,
                     protocol=args.protocol,budget=budget,pilot_authorization=authorization)
                 try:
-                    result=case.run()
-                    outcomes.append({'patient_alias':alias,'status':'COMPLETED','counts':result['counts']})
+                    result=case.run(stop_after=args.stop_after)
+                    outcomes.append({'patient_alias':alias,'status':completion_status,'counts':result['counts']})
                 except Exception as exc:
                     # Preserve exact local traceback privately; never put any
                     # credential object or source text into console exceptions.
@@ -169,7 +174,7 @@ def main(argv=None):
                         'budget_envelope':budget_envelope(repository)})
         finally:
             save_json(output/'pilot_usage.json',usage_totals(repository));repository.close()
-        return 0 if len(outcomes)==len(aliases) and all(r['status']=='COMPLETED' for r in outcomes) else 2
+        return 0 if len(outcomes)==len(aliases) and all(r['status']==completion_status for r in outcomes) else 2
 
 
 if __name__=='__main__':raise SystemExit(main())

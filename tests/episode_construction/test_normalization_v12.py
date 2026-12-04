@@ -681,7 +681,9 @@ def observation(items):
     )
 
 
-def test_live_wire_contract_seven_requests_and_optional_transition(tmp_path):
+@pytest.mark.parametrize("pause_and_resume", [False, True], ids=["continuous", "stage-resume"])
+def test_live_wire_contract_seven_requests_and_optional_transition(tmp_path, pause_and_resume):
+    """EP12-PILOT-001 covers a stop and resume across separate ledger sessions."""
     from pancreatic_agent.episode_construction.live import usage_totals
 
     discovery = {
@@ -704,18 +706,49 @@ def test_live_wire_contract_seven_requests_and_optional_transition(tmp_path):
         citations=discovery["citations"],
         reason="Explicit synthetic attempt",
     )
-    case = make_case(
-        tmp_path,
-        [
-            observation([{"observation": "Synthetic inventory"}]),
-            observation([discovery]),
-            observation([norm]),
-            observation([cp]),
-            observation([life]),
-            observation([]),
-            observation([]),
-        ],
-    )
+    observations = [
+        observation([{"observation": "Synthetic inventory"}]),
+        observation([discovery]),
+        observation([norm]),
+        observation([cp]),
+        observation([life]),
+        observation([]),
+        observation([]),
+    ]
+    if pause_and_resume:
+        case_dir = tmp_path / "case"
+        case = make_case(tmp_path, observations[:2])
+        try:
+            paused = case.run(stop_after="discovery")
+            assert [r["stage"] for r in paused["live_stage_receipts"]] == [
+                "source-inventory", "discovery",
+            ]
+            assert usage_totals(case.repository, case.run_id)["supplier_requests"] == 2
+            assert paused["source_coverage"]["fully_presented_sources"] == 1
+            assert paused["discovery"][0]["semantic"]["statement"] == discovery["statement"]
+            assert not (case_dir / "result.json").exists()
+            discovery_result = (case_dir / "discovery_result.json").read_bytes()
+            discovery_task = (case_dir / "tasks/discovery-001.json").read_bytes()
+        finally:
+            case.harness.close()
+            case.repository.close()
+
+        resumed = make_case(tmp_path, observations[2:5], resume=True)
+        try:
+            lifecycle = resumed.run(stop_after="episode-lifecycle")
+            assert resumed.run_id == case.run_id
+            assert usage_totals(resumed.repository, resumed.run_id)["supplier_requests"] == 5
+            assert lifecycle["live_stage_receipts"][-1]["stage"] == "episode-lifecycle"
+            assert lifecycle["discovery"] == paused["discovery"]
+            assert len(lifecycle["episode_membership"]) == 1
+            assert (case_dir / "discovery_result.json").read_bytes() == discovery_result
+            assert (case_dir / "tasks/discovery-001.json").read_bytes() == discovery_task
+        finally:
+            resumed.harness.close()
+            resumed.repository.close()
+        case = make_case(tmp_path, observations[5:], resume=True)
+    else:
+        case = make_case(tmp_path, observations)
     result = case.run()
     assert usage_totals(case.repository)["supplier_requests"] == 7
     assert len(result["episode_membership"]) == 1

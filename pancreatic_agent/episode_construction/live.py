@@ -46,6 +46,7 @@ CASE_REQUEST_CAP = DEFAULT_EPISODE_BUDGET.case_request_cap
 CASE_TOKEN_CAP = DEFAULT_EPISODE_BUDGET.case_token_cap
 GLOBAL_REQUEST_CAP = DEFAULT_EPISODE_BUDGET.global_request_cap
 GLOBAL_TOKEN_CAP = DEFAULT_EPISODE_BUDGET.global_token_cap
+PILOT_STOP_STAGES = STAGES[1:5]
 
 LIVE_SYSTEM_PROMPT=("你是PDAC回顾性Episode构建的本阶段Agent。临床判断只由你依据许可原文提出。"
             "程序分配来源与候选句柄、执行引用核验与状态持久化。各阶段职责见本次加载的Skill。"
@@ -754,7 +755,9 @@ class LiveCase:
         self.rebuild()
         save_json(self.out/"responses.json",[r.model_dump(mode="json") for r in self.responses])
 
-    def run(self):
+    def run(self, *, stop_after=None):
+        if stop_after is not None and stop_after not in PILOT_STOP_STAGES:
+            raise ValueError("INVALID_PILOT_STOP_STAGE")
         inventory={"total_sources":len(self.sources),"clinical_source_types":dict(Counter(s.clinical_source_type or "UNKNOWN" for s in self.sources)),
             "source_character_count":sum(len(s.text) for s in self.sources),"availability":"UNVERIFIED",
             "task":"评估覆盖与建议检索。完整来源随后逐批进入Discovery，不以数量判断临床机会。"}
@@ -767,11 +770,15 @@ class LiveCase:
             save_json(self.out/"source_coverage.json",self.coverage())
             print(self.alias,"discovery",i,"/",len(batches),"bound_events",len(rows),flush=True)
         self.record("discovery",rows)
+        if stop_after == "discovery":
+            return self._save_run_result(stop_after)
         rows=[]
         events=self.result["model_inputs"]["domain-projection"]["events"]
         for i,chunk in enumerate(compact_chunks(events,self.limits.candidate_batch_characters),1):rows.extend(self.task("domain-projection",str(i).zfill(3),{"events":chunk}))
         if not events:self.stage_receipts.append({"stage":"domain-projection","real_requests":0,"skip_reason":"NO_SOURCE_BOUND_DISCOVERY_EVENTS","loaded":False,"injected":False})
         self.record("domain-projection",rows)
+        if stop_after == "domain-projection":
+            return self._save_run_result(stop_after)
         rows=[];all_choices=self.result["model_inputs"]["cp-adjudication"]["candidates"]
         # Cross-batch identity context persists as a compact global directory;
         # every candidate retains exact evidence and can retrieve any source.
@@ -779,7 +786,10 @@ class LiveCase:
         for i,chunk in enumerate(compact_chunks(all_choices,self.limits.candidate_batch_characters),1):rows.extend(self.task("cp-adjudication",str(i).zfill(3),{"candidates":chunk,"all_candidate_directory":directory}))
         if not all_choices:self.stage_receipts.append({"stage":"cp-adjudication","real_requests":0,"skip_reason":"NO_SOURCE_BOUND_CANDIDATES","loaded":False,"injected":False})
         self.record("cp-adjudication",rows)
-        for stage in STAGES[4:]:
+        if stop_after == "cp-adjudication":
+            return self._save_run_result(stop_after)
+        remaining_stages = STAGES[4:5] if stop_after == "episode-lifecycle" else STAGES[4:]
+        for stage in remaining_stages:
             if stage == "transition" and self.normalization and not self.enable_transition_analysis:
                 self.stage_receipts.append({"stage":stage,"real_requests":0,
                     "skip_reason":"OPTIONAL_DOWNSTREAM_ANALYSIS_DISABLED","loaded":False,"injected":False})
@@ -796,12 +806,17 @@ class LiveCase:
                     "sources_available_by_tool":"All retrospective sources only; no as-of access granted."}
             self.record(stage,self.task(stage,"01",payload))
             print(self.alias,stage,self.result["counts"],flush=True)
+        return self._save_run_result(stop_after)
+
+    def _save_run_result(self, stop_after):
         result={k:v for k,v in self.result.items() if k!="model_inputs"}
         result.update(live_run_id=self.run_id,real_model_requests=usage_totals(self.repository,patient_id=self.alias)["supplier_requests"],
             live_stage_receipts=self.stage_receipts,local_repair_journal=self.invalid,
             time_exposure="RETROSPECTIVE_FULL_COURSE_NOT_AS_OF",source_coverage=self.coverage())
         result.pop("content_sha256",None);result["content_sha256"]=digest(result)
-        save_json(self.out/"result.json",result)
+        result_path = self.out / (f"{stop_after}_result.json" if stop_after else "result.json")
+        if stop_after is None or not result_path.exists():
+            save_json(result_path, result, immutable=stop_after is not None)
         save_json(self.out/"usage.json",usage_totals(self.repository,patient_id=self.alias))
         save_json(self.out/"handle_bindings.json",self.handles)
         save_json(self.out/"harness_summary.json",self.harness.close())
