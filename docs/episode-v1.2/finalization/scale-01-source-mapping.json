@@ -1,0 +1,62 @@
+{
+  "case_alias": "SCALE-01",
+  "validation_mode": "local_prepare_sources_and_source_tools",
+  "external_model_calls": 0,
+  "temporary_ingress_artifacts_removed": true,
+  "source_tool_limits_characters": {
+    "serialized_discovery_batch_target": 60000,
+    "discovery_body_page": 18000,
+    "tool_read_body_page": 6000
+  },
+  "delivery": {
+    "source_rows": 688,
+    "distinct_source_version_pairs": 688,
+    "rows_with_clinical_type": 688,
+    "distinct_clinical_types": 192,
+    "original_channel_rows": 688,
+    "rows_with_explicit_title": 0
+  },
+  "prepared_sources": {
+    "source_records": 688,
+    "rows_with_clinical_type": 688,
+    "distinct_clinical_types": 192,
+    "rows_with_type_matching_delivery": 688,
+    "rows_with_channel_matching_delivery": 688,
+    "original_channel_rows": 688,
+    "rows_with_source_title": 0,
+    "rows_with_version_matching_delivery": 688,
+    "rows_with_unchanged_body": 688,
+    "rows_with_valid_body_sha256": 688,
+    "rows_with_body_length_matching_delivery": 688,
+    "body_unicode_characters": {
+      "total": 126995,
+      "minimum": 132,
+      "median": 146.0,
+      "maximum": 2537,
+      "above_tool_read_limit": 0,
+      "above_discovery_page_limit": 0
+    }
+  },
+  "model_facing_projection": {
+    "distinct_source_handles": 688,
+    "directory_rows_with_clinical_type": 688,
+    "distinct_directory_clinical_types": 192,
+    "directory_rows_exposing_source_channel": 0,
+    "directory_rows_with_source_title": 0,
+    "discovery_batches": 7,
+    "discovery_pages_per_batch": [
+      60,
+      115,
+      115,
+      116,
+      115,
+      115,
+      52
+    ],
+    "discovery_pages_matching_directory_metadata": 688,
+    "tool_reads_matching_directory_metadata": 688,
+    "local_search_queries_checked": 688,
+    "local_search_result_rows_checked": 830,
+    "local_search_results_matching_directory_metadata": 830
+  }
+}

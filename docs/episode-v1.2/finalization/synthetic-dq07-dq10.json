@@ -1,0 +1,54 @@
+{
+  "evidence": [
+    {
+      "evidence_ref": "E0001-Q0001",
+      "quote": "记录 NAT 后有明显毒性。"
+    },
+    {
+      "evidence_ref": "E0001-Q0002",
+      "quote": "MDT 决定暂缓切除，先处理毒性。"
+    }
+  ],
+  "agent_output": {
+    "final": {
+      "items": [
+        {
+          "candidate_handle": "E0001",
+          "units": [
+            {
+              "primary_question_id": "DQ07",
+              "candidate_role": "SUPPORTING_EVIDENCE_OR_EVENT",
+              "pathway_relevance": "NAT_OR_TREATMENT_CONTEXT",
+              "evidence_refs": [
+                "E0001-Q0001"
+              ]
+            },
+            {
+              "primary_question_id": "DQ10",
+              "candidate_role": "POTENTIAL_DECISION_OPPORTUNITY",
+              "pathway_relevance": "DIRECT_CURATIVE_RESECTION_PATHWAY",
+              "evidence_refs": [
+                "E0001-Q0002"
+              ],
+              "brief_rationale": "暂缓切除是独立管理决定。"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "runtime": [
+    {
+      "primary_question_id": "DQ07",
+      "domain_id": "D4",
+      "research_scope_role": "CONTEXT_ONLY",
+      "cp_adjudication_status": "UNRESOLVED"
+    },
+    {
+      "primary_question_id": "DQ10",
+      "domain_id": "D5",
+      "research_scope_role": "PRIMARY_DECISION_CANDIDATE",
+      "cp_adjudication_status": "UNRESOLVED"
+    }
+  ]
+}
