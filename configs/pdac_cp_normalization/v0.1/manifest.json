@@ -1,0 +1,14 @@
+{
+  "package": "PDAC_CP_Normalization_v0.1.1",
+  "version": "0.1.1",
+  "base_package": "PDAC_CP_Normalization_v0.1",
+  "created": "2026-12-04",
+  "status": "CONTRACT_AUDITED_PROVISIONAL_FOR_PILOT",
+  "canonical_registry": "decision_question_registry.json",
+  "deterministic_projection": "decision_question_registry.jsonl",
+  "domains": 6,
+  "standard_questions": 14,
+  "phases": 11,
+  "examples": 12,
+  "validation_cases": 22
+}

@@ -1,0 +1,66 @@
+CLINICAL SOURCE CROSSWALK — v0.1
+
+NCCN_2026_PUBLIC_SUMMARY Ko AH et al. Pancreatic Adenocarcinoma, Version
+4.2026. JNCCN. 2026;24(10). DOI:10.6004/jnccn.2026.0046.
+https://pubmed.ncbi.nlm.nih.gov/42869082/ Registry use: High-level scope
+only: multidisciplinary diagnosis, staging and management across
+resectability groups.
+
+ESMO_2023 Conroy T et al. Pancreatic cancer: ESMO Clinical Practice
+Guideline. Ann Oncol. 2023;34(11):987-1002.
+DOI:10.1016/j.annonc.2023.08.009.
+https://www.annalsofoncology.org/article/S0923-7534(23)00824-4/fulltext
+Registry use: Imaging, MDT review, NCCN anatomical plus IAP
+biological/conditional resectability, resectable/BR/LAPC strategies and
+post-induction surgery assessment.
+
+ASCO_2019 Khorana AA et al. Potentially Curable Pancreatic
+Adenocarcinoma: ASCO Clinical Practice Guideline Update. JCO.
+2019;37(23). DOI:10.1200/JCO.19.00946.
+https://ascopubs.org/doi/10.1200/JCO.19.00946 Registry use: Initial
+staging, PS/comorbidity/goals, preoperative therapy criteria, complete
+restaging before final surgical planning.
+
+IAP_2017 Isaji S et al. International consensus on definition and
+criteria of BR-PDAC 2017. Pancreatology. 2018;18(1):2-11.
+DOI:10.1016/j.pan.2017.11.011. https://pubmed.ncbi.nlm.nih.gov/29191513/
+Registry use: ABC: anatomical, biological and conditional dimensions.
+
+JAMA_2025 Cloyd JM et al. Best Practices for Delivering Neoadjuvant
+Therapy in PDAC. JAMA Surg. 2025;160(2):172-180.
+DOI:10.1001/jamasurg.2024.5191.
+https://pmc.ncbi.nlm.nih.gov/articles/PMC11618571/ Registry use: 82
+consensus practices; before/during/after NAT; restaging q2-3 months;
+surgical assessment factors; treatment context and outcomes.
+
+ISGPS_2014 Bockhorn M et al. Borderline resectable pancreatic cancer:
+ISGPS consensus. Surgery. 2014;155(6):977-988.
+DOI:10.1016/j.surg.2014.02.001.
+https://pubmed.ncbi.nlm.nih.gov/24856119/ Registry use:
+Pancreas-protocol CT, high-volume MDT, vascular involvement, exploration
+and venous resection context.
+
+SAR_APA_2014 Al-Hawary MM et al. PDAC radiology reporting template:
+SAR/APA consensus. Gastroenterology. 2014;146(1):291-304.e1.
+DOI:10.1053/j.gastro.2013.11.004.
+https://pubmed.ncbi.nlm.nih.gov/24355035/ Registry use: Standardized
+imaging terminology and reporting to support consistent staging and
+research.
+
+NICE_NG85 NICE. Pancreatic cancer in adults: diagnosis and management.
+NG85. https://www.nice.org.uk/guidance/ng85/chapter/recommendations
+Registry use: Biliary/duodenal obstruction decisions and relationship to
+surgical fitness/timing.
+
+CROSSWALK NOTES - ESMO 2023 explicitly combines NCCN anatomical criteria
+with IAP biological/conditional dimensions. - IAP 2017 supplies the ABC
+framework; it does not define our CPs or Episodes. - ASCO 2019 supports
+baseline assessment and complete restaging before final surgical
+planning. - JAMA Surgery 2025 is a modified-Delphi best-practice
+consensus, not a formal guideline; use its before/during/after NAT
+structure as an environment reference, not as a mandate to include NAT
+delivery decisions in the current study. - SAR/APA 2014 supports
+standardized imaging-report vocabulary. - NICE NG85 informs
+pathway-enabling biliary/duodenal obstruction context. - NCCN v4.2026
+details are not extracted from the uploaded restricted PDF; only the
+public abstract-level scope is used.

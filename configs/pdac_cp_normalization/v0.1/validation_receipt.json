@@ -1,0 +1,82 @@
+{
+  "package": "PDAC_CP_Normalization_v0.1.1",
+  "base_commit": "2f089a504c0dea16bb78df95aeb72d433d6a35d4",
+  "source_archive_sha256": "ad7651ae3dc686c31287bfa64d3d2fbf0aae233834176201bbaa46f48854f434",
+  "asset_validation": {
+    "command": "python3 configs/pdac_cp_normalization/v0.1/validate_contract_assets.py",
+    "status": "PASS",
+    "domains": 6,
+    "standard_questions": 14,
+    "phases": 11,
+    "sources": 8,
+    "scope_roles": 6,
+    "examples": 12,
+    "validation_cases": 22
+  },
+  "dedicated_tests": [
+    {
+      "interpreter": "system python3 with jsonschema 4.19.2",
+      "command": "python3 -m pytest -q tests/test_pdac_cp_normalization_contract_assets.py",
+      "status": "PASS",
+      "passed": 23,
+      "failed": 0
+    },
+    {
+      "interpreter": "project .venv Python 3.14.3 with jsonschema 4.26.0",
+      "command": ".venv/bin/python -m pytest -q tests/test_pdac_cp_normalization_contract_assets.py",
+      "status": "PASS",
+      "passed": 23,
+      "failed": 0
+    }
+  ],
+  "full_project_suite": {
+    "interpreter": "project .venv Python 3.14.3 with pydantic 2.13.4",
+    "command": ".venv/bin/python -m pytest -q",
+    "status": "NOT_CLEAN_UNRELATED_TO_PACKAGE_CHANGES",
+    "passed": 540,
+    "failed": 4,
+    "failures": [
+      {
+        "tests": [
+          "tests/sequential/test_cli.py::test_cli_precheck_and_durable_probe_are_offline_and_auditable",
+          "tests/sequential/test_contracts.py::test_generated_schemas_are_current_and_draft_202012"
+        ],
+        "reason": "Existing generated-contract metadata is stale under the environment's unsupported Python/Pydantic versions; no contract generator or runtime file was changed."
+      },
+      {
+        "tests": [
+          "tests/sequential/test_metrics_stats.py::test_supportive_gee_uses_patient_cluster_exchangeable_binomial_and_robust_se",
+          "tests/sequential/test_metrics_stats.py::test_gee_refuses_to_invent_unfrozen_encoding_or_cluster_on_checkpoint"
+        ],
+        "reason": "Optional statsmodels dependency is not installed in the project virtual environment."
+      }
+    ]
+  },
+  "static_check": {
+    "command": "python -m ruff check configs/pdac_cp_normalization/v0.1/validate_contract_assets.py tests/test_pdac_cp_normalization_contract_assets.py",
+    "status": "NOT_RUN_DEPENDENCY_UNAVAILABLE",
+    "reason": "ruff is declared in the test extra but is not installed in either available environment; no dependency was added."
+  },
+  "source_integrity": {
+    "source_registry_sha256": "662c1bd0cf8f4731f8c84bc4423b4bb671709ce3927d29704d18e20dc3d00bf7",
+    "source_crosswalk_sha256": "8c8d2c63b6dc4c68f7d0a714966ef99e77d3c93df37ab363fc530225dc4f66d7",
+    "restricted_nccn_pdf_used": false
+  },
+  "repository_layout": {
+    "status": "PASS",
+    "jsonl_assets_in_zip": [
+      "decision_question_registry.jsonl",
+      "examples.jsonl",
+      "validation_cases.jsonl"
+    ],
+    "reason": "The repository safety guard rejects every tracked .jsonl suffix. The validator reads these assets from the deterministic ZIP; no asset was omitted."
+  },
+  "archive_verification": {
+    "status": "PASS",
+    "files": 17,
+    "roundtrip_asset_validation": "PASS",
+    "deterministic_rebuild": "BYTE_IDENTICAL",
+    "note": "The final archive SHA-256 is reported externally to avoid embedding a recursive archive hash."
+  },
+  "clinical_or_live_model_validation": "NOT_RUN; synthetic contract validation only"
+}

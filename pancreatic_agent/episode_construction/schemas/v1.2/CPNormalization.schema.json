@@ -1,0 +1,339 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PDAC Candidate CP Normalization Output v0.1.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "candidate_handle",
+    "candidate_role",
+    "unitization_recommendation",
+    "clinical_phase_id",
+    "primary_question_id",
+    "secondary_question_ids",
+    "pathway_relevance",
+    "evidence_refs",
+    "rationale_codes",
+    "classification_certainty"
+  ],
+  "$defs": {
+    "candidateRole": {
+      "enum": [
+        "POTENTIAL_DECISION_OPPORTUNITY",
+        "SUPPORTING_EVIDENCE_OR_EVENT",
+        "TREATMENT_CONTEXT",
+        "OUTCOME_OR_BOUNDARY",
+        "REPEATED_DOCUMENTATION",
+        "UNCERTAIN"
+      ]
+    },
+    "standardQuestionId": {
+      "enum": [
+        "DQ01",
+        "DQ02",
+        "DQ03",
+        "DQ04",
+        "DQ05",
+        "DQ06",
+        "DQ07",
+        "DQ08",
+        "DQ09",
+        "DQ10",
+        "DQ11",
+        "DQ12",
+        "DQ13",
+        "DQ14"
+      ]
+    },
+    "questionId": {
+      "enum": [
+        "DQ01",
+        "DQ02",
+        "DQ03",
+        "DQ04",
+        "DQ05",
+        "DQ06",
+        "DQ07",
+        "DQ08",
+        "DQ09",
+        "DQ10",
+        "DQ11",
+        "DQ12",
+        "DQ13",
+        "DQ14",
+        "OTHER",
+        "UNCLASSIFIABLE"
+      ]
+    },
+    "phaseId": {
+      "enum": [
+        "PH01",
+        "PH02",
+        "PH03",
+        "PH04",
+        "PH05",
+        "PH06",
+        "PH07",
+        "PH08",
+        "PH09",
+        "PH10",
+        "PH99"
+      ]
+    },
+    "pathwayRelevance": {
+      "enum": [
+        "DIRECT_CURATIVE_RESECTION_PATHWAY",
+        "ENABLES_OR_CONSTRAINS_RESECTION_PATHWAY",
+        "NAT_OR_TREATMENT_CONTEXT",
+        "OUTCOME_OR_EPISODE_BOUNDARY",
+        "UNRELATED_TO_CURATIVE_PATHWAY",
+        "UNCERTAIN"
+      ]
+    },
+    "evidenceRefs": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$"
+      }
+    },
+    "rationaleCodes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "EXPLICIT_MANAGEMENT_INTENT",
+          "EXPLICIT_DECISION_OR_PLAN",
+          "NEW_EVIDENCE_FOR_EXISTING_QUESTION",
+          "FORMAL_REASSESSMENT",
+          "TREATMENT_DELIVERY_ONLY",
+          "TOXICITY_OR_COMPLICATION_ONLY",
+          "OUTCOME_DOCUMENTED",
+          "REPEATED_COPY_FORWARD",
+          "NO_DECISION_CUE",
+          "INSUFFICIENT_CONTEXT",
+          "OTHER_REASON"
+        ]
+      }
+    }
+  },
+  "properties": {
+    "candidate_handle": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$"
+    },
+    "candidate_role": {
+      "$ref": "#/$defs/candidateRole"
+    },
+    "unitization_recommendation": {
+      "enum": [
+        "ONE_CANDIDATE",
+        "SPLIT_INTO_MULTIPLE_CANDIDATES",
+        "LINK_AS_SUPPORTING_EVENT",
+        "REPEATED_DOCUMENTATION",
+        "UNCERTAIN"
+      ]
+    },
+    "clinical_phase_id": {
+      "$ref": "#/$defs/phaseId"
+    },
+    "primary_question_id": {
+      "$ref": "#/$defs/questionId"
+    },
+    "secondary_question_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 3,
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/standardQuestionId"
+          },
+          {
+            "const": "OTHER"
+          }
+        ]
+      }
+    },
+    "pathway_relevance": {
+      "$ref": "#/$defs/pathwayRelevance"
+    },
+    "evidence_refs": {
+      "$ref": "#/$defs/evidenceRefs"
+    },
+    "rationale_codes": {
+      "$ref": "#/$defs/rationaleCodes"
+    },
+    "classification_certainty": {
+      "enum": [
+        "CLEAR",
+        "AMBIGUOUS",
+        "INSUFFICIENT_EVIDENCE"
+      ]
+    },
+    "other_question_label": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 180
+    },
+    "other_question_definition": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 500
+    },
+    "uncertainty_code": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "AMBIGUOUS_QUESTION",
+        "INSUFFICIENT_EVIDENCE",
+        "MULTIPLE_PLAUSIBLE_QUESTIONS",
+        "PHASE_UNCLEAR",
+        "PATHWAY_LINK_UNCLEAR",
+        "SOURCE_CONFLICT",
+        "OTHER_UNCERTAINTY",
+        null
+      ]
+    },
+    "brief_rationale": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "split_proposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "components"
+      ],
+      "properties": {
+        "components": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "primary_question_id",
+              "evidence_refs"
+            ],
+            "properties": {
+              "primary_question_id": {
+                "$ref": "#/$defs/standardQuestionId"
+              },
+              "evidence_refs": {
+                "$ref": "#/$defs/evidenceRefs"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "primary_question_id": {
+            "const": "OTHER"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "other_question_label",
+          "other_question_definition"
+        ],
+        "properties": {
+          "other_question_label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "other_question_definition": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "secondary_question_ids": {
+            "contains": {
+              "const": "OTHER"
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "other_question_label",
+          "other_question_definition"
+        ],
+        "properties": {
+          "other_question_label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "other_question_definition": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "primary_question_id": {
+            "const": "UNCLASSIFIABLE"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "uncertainty_code"
+        ],
+        "properties": {
+          "uncertainty_code": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "unitization_recommendation": {
+            "const": "SPLIT_INTO_MULTIPLE_CANDIDATES"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "split_proposal"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "split_proposal"
+          ]
+        }
+      }
+    }
+  ]
+}

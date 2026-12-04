@@ -1,0 +1,309 @@
+{
+  "$defs": {
+    "Citation": {
+      "additionalProperties": false,
+      "properties": {
+        "source_handle": {
+          "minLength": 1,
+          "title": "Source Handle",
+          "type": "string"
+        },
+        "quote": {
+          "description": "同一许可原文中逐字连续引文。",
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "occurrence": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "重复引文的1起始位置序号。",
+          "title": "Occurrence"
+        }
+      },
+      "required": [
+        "source_handle",
+        "quote"
+      ],
+      "title": "Citation",
+      "type": "object"
+    },
+    "DecisionOpportunityTest": {
+      "additionalProperties": false,
+      "properties": {
+        "opportunity_existence": {
+          "default": "UNKNOWN",
+          "enum": [
+            "EXISTS",
+            "ABSENT",
+            "UNKNOWN",
+            "REVIEW_REQUIRED"
+          ],
+          "title": "Opportunity Existence",
+          "type": "string"
+        },
+        "trigger_status": {
+          "default": "UNKNOWN",
+          "enum": [
+            "SUPPORTED",
+            "UNCERTAIN",
+            "UNSUPPORTED",
+            "UNKNOWN"
+          ],
+          "title": "Trigger Status",
+          "type": "string"
+        },
+        "decision_variable": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decision Variable"
+        },
+        "action_space_status": {
+          "default": "UNKNOWN",
+          "enum": [
+            "SINGLE_IDENTIFIED",
+            "MULTIPLE_IDENTIFIED",
+            "CONDITIONAL",
+            "NOT_YET_ENUMERATED",
+            "UNKNOWN",
+            "NOT_APPLICABLE"
+          ],
+          "title": "Action Space Status",
+          "type": "string"
+        },
+        "reasonable_actions": {
+          "description": "Agent proposed actions; never physician Q2 Acceptable Action Set.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Reasonable Actions",
+          "type": "array"
+        },
+        "distinctness": {
+          "default": "UNKNOWN",
+          "enum": [
+            "NEW",
+            "SAME",
+            "DUPLICATE",
+            "CONTAINS",
+            "OVERLAPS",
+            "UNKNOWN"
+          ],
+          "title": "Distinctness",
+          "type": "string"
+        },
+        "explanation": {
+          "default": "",
+          "title": "Explanation",
+          "type": "string"
+        }
+      },
+      "title": "DecisionOpportunityTest",
+      "type": "object"
+    },
+    "Trigger": {
+      "additionalProperties": false,
+      "properties": {
+        "trigger_type": {
+          "default": "UNKNOWN",
+          "minLength": 1,
+          "title": "Trigger Type",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "signals": {
+          "description": "有引文支持的临床概念，按加载规则词汇解释。",
+          "items": {
+            "type": "string"
+          },
+          "title": "Signals",
+          "type": "array"
+        },
+        "citations": {
+          "items": {
+            "$ref": "#/$defs/Citation"
+          },
+          "title": "Citations",
+          "type": "array"
+        }
+      },
+      "title": "Trigger",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "CP independence plus the opportunity's acquisition position, not DQ taxonomy.",
+  "properties": {
+    "candidate_handle": {
+      "title": "Candidate Handle",
+      "type": "string"
+    },
+    "semantic_disposition": {
+      "enum": [
+        "KEEP_CP",
+        "ATTACH_SUPPORT",
+        "CONTEXT_ONLY",
+        "DUPLICATE_OF",
+        "OUT_OF_SCOPE",
+        "UNRESOLVED"
+      ],
+      "title": "Semantic Disposition",
+      "type": "string"
+    },
+    "cp_origin": {
+      "default": "UNRESOLVED",
+      "enum": [
+        "DOCUMENTED_MANAGEMENT",
+        "RESEARCH_OPPORTUNITY",
+        "UNRESOLVED"
+      ],
+      "title": "Cp Origin",
+      "type": "string"
+    },
+    "decision_question": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Decision Question"
+    },
+    "problem_track": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Problem Track"
+    },
+    "trigger": {
+      "$ref": "#/$defs/Trigger"
+    },
+    "opportunity_test": {
+      "$ref": "#/$defs/DecisionOpportunityTest"
+    },
+    "opportunity_type": {
+      "default": "UNKNOWN",
+      "enum": [
+        "BEFORE_ACQUISITION",
+        "AFTER_EVIDENCE_ARRIVAL",
+        "MANAGEMENT_REASSESSMENT",
+        "UNKNOWN"
+      ],
+      "title": "Opportunity Type",
+      "type": "string"
+    },
+    "preacquisition_basis_status": {
+      "default": "UNRESOLVED",
+      "enum": [
+        "SUPPORTED",
+        "UNRESOLVED",
+        "NOT_APPLICABLE"
+      ],
+      "title": "Preacquisition Basis Status",
+      "type": "string"
+    },
+    "evidence_change_status": {
+      "default": "UNKNOWN",
+      "enum": [
+        "NEW",
+        "CHANGED",
+        "UNCHANGED",
+        "UNKNOWN",
+        "NOT_APPLICABLE"
+      ],
+      "title": "Evidence Change Status",
+      "type": "string"
+    },
+    "management_change_status": {
+      "default": "UNKNOWN",
+      "enum": [
+        "NEW",
+        "CHANGED",
+        "UNCHANGED",
+        "UNKNOWN",
+        "NOT_APPLICABLE"
+      ],
+      "title": "Management Change Status",
+      "type": "string"
+    },
+    "related_candidate_handle": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Related Candidate Handle"
+    },
+    "comparator_candidate_handle": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Comparator Candidate Handle"
+    },
+    "citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Citations",
+      "type": "array"
+    },
+    "reason": {
+      "minLength": 1,
+      "title": "Reason",
+      "type": "string"
+    },
+    "uncertainties": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Uncertainties",
+      "type": "array"
+    }
+  },
+  "required": [
+    "candidate_handle",
+    "semantic_disposition",
+    "opportunity_test",
+    "reason"
+  ],
+  "title": "CPAdjudicationV12",
+  "type": "object"
+}

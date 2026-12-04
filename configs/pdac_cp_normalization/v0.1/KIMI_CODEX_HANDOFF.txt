@@ -1,0 +1,36 @@
+KIMI / CODEX HANDOFF — PDAC CP NORMALIZATION v0.1.1
+
+Branch: pdac/cp-normalization-assets-v0.1.1-kimi
+Base: 2f089a504c0dea16bb78df95aeb72d433d6a35d4
+
+SCOPE
+This branch contains contract assets, synthetic examples, a deterministic
+asset validator and dedicated tests only. It does not modify Episode
+Construction, Sequential runtime, live.py, pipeline.py, semantic.py,
+Gateway or Persistence. No real model calls or patient data are used.
+
+INTEGRATION CONTRACT
+1. JSON is canonical; verify or deterministically regenerate JSONL.
+2. Runtime supplies opaque candidate/evidence handles and validates every
+   reference against the supplied set.
+3. Agent selects one primary and optional distinct secondary IDs; runtime
+   derives domain_id. OTHER and UNCLASSIFIABLE remain distinct.
+4. Discovery is not assumed atomic. SPLIT requires structured components
+   with separate evidence_refs; runtime allocates stable child handles.
+5. Apply research-scope role resolution after environment normalization.
+   Never delete context-only or excluded events from the source ledger.
+6. DQ07 context is separate from DQ12 curative-intent decisions and DQ10
+   surgery deferral. DQ08 evidence is separate from DQ09 exploration.
+7. Candidate normalization is not final KEEP_CP. No Transition,
+   comparable CP or Action Space cardinality gate is permitted.
+8. Missing subsequent documentation is censor/unknown, not an inferred
+   curative-intent exit.
+9. Do not add Action Space, clinical correctness, severity, RSI, Episode
+   membership or Transition fields to this model-facing stage.
+10. Preserve source chronology, source crosswalk and license restrictions.
+
+VALIDATION
+Run the dedicated contract tests and:
+python3 configs/pdac_cp_normalization/v0.1/validate_contract_assets.py
+The audit report and machine-readable receipt accompany the package.
+Codex review is required before any integration or merge.

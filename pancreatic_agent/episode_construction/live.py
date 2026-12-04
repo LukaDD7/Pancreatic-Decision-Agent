@@ -27,13 +27,16 @@ from scripts.cohort_construction.p2_checkpoint_harness import session as S
 from scripts.cohort_construction.p2_checkpoint_harness.tokens import TokenMeter
 from scripts.cohort_construction.p2_auto_checkpoint.fhir_io import _deidentify_imported_sources
 
-from . import SCHEMA_VERSION, PROTOCOL_VERSION
 from .binding import SourceBinding, BindingError, assert_model_surface
-from .registry import RuleRegistry, StageSkills, DEFAULT_SKILLS, STAGES
+from .registry import RuleRegistry, StageSkills, STAGES
 from .runtime import ConstructionInput, RecordedResponse, SourceRecord, canonical, digest
 from .semantic import (SourceInventoryAssessment, DiscoveryStatement, DomainProjection,
     CPAdjudication, LifecycleProposal, RelationJudgment, TemporalAssessment, MaterialProposal)
 from .pipeline import run_construction
+from .normalization import (ConstructionInputV12, NormalizationRegistry, CPNormalization,
+    CPAdjudicationV12, NormalizationEvidence)
+from .runtime import BoundStatement
+from .semantic import Citation
 
 SCHEMAS = dict(zip(STAGES, (SourceInventoryAssessment, DiscoveryStatement, DomainProjection,
     CPAdjudication, LifecycleProposal, RelationJudgment, TemporalAssessment, MaterialProposal)))
@@ -159,7 +162,8 @@ def budget_envelope(repository):
 
 class GatewayTransport:
     """Synchronous Agent adapter; all network calls remain in UnifiedModelGateway."""
-    def __init__(self, gateway, context, scope, config_hash, model, out):
+    def __init__(self, gateway, context, scope, config_hash, model, out, *, contract_prefix="EPISODE11", request_prefix="EP11"):
+        self.contract_prefix, self.request_prefix = contract_prefix, request_prefix
         self.gateway,self.repository,self.context = gateway,gateway.repository,context
         self.scope,self.config_hash,self.model = scope,config_hash,model
         self.out=Path(out); self.out.mkdir(parents=True,exist_ok=True)
@@ -174,10 +178,10 @@ class GatewayTransport:
             wire_messages[0] = {**wire_messages[0], "content":wire_messages[0]["content"]+
                 "\nAvailable read tools (JSON tool_calls protocol):\n"+canonical(tools)}
         rid=digest([self.context.run_id,self.stage,self.unit,task,wire_messages])
-        request=ModelRequest.model_validate_json(canonical(dict(request_id="EP11-"+rid,
+        request=ModelRequest.model_validate_json(canonical(dict(request_id=self.request_prefix+"-"+rid,
             messages=wire_messages, model=self.model, temperature=0,
             max_output_tokens=10_000,timeout_seconds=240.0,
-            output_contract="EPISODE11_"+self.stage.replace("-","_").upper(),response_mode="JSON_OBJECT")),strict=True)
+            output_contract=self.contract_prefix+"_"+self.stage.replace("-","_").upper(),response_mode="JSON_OBJECT")),strict=True)
         self.gateway.bind_source_request(request,self.context,self.scope,self.config_hash)
         req_hash=digest(request.model_dump(mode="json"))
         grant,_=self.repository.current_run_authorization(self.context.run_id)
@@ -332,14 +336,30 @@ def compact_chunks(rows,max_chars=32000):
 
 
 class LiveCase:
-    def __init__(self,*,alias,sources,ingress,root,out,repository,gateway,model,resume=False):
+    def __init__(self,*,alias,sources,ingress,root,out,repository,gateway,model,resume=False,
+        protocol="1.1", data_origin="HISTORICAL_REAL_CLINICAL", enable_transition_analysis=False):
+        if protocol not in {"1.1", "1.2"}:
+            raise ValueError("UNKNOWN_EPISODE_PROTOCOL")
+        self.normalization = protocol == "1.2"
+        if self.normalization and usage_totals(repository, patient_id=alias)["unknown_usage_invocations"]:
+            raise ModelInvocationUnresolved("QUARANTINED_PATIENT_NO_REPLACEMENT_RUN")
+        if self.normalization and data_origin != "SYNTHETIC":
+            raise ValueError("EP12_SYNTHETIC_ONLY_PENDING_REVIEW")
+        self.data_origin, self.enable_transition_analysis = data_origin, enable_transition_analysis
+        self.schemas = dict(SCHEMAS)
+        if self.normalization:
+            self.schemas.update({"domain-projection":CPNormalization,"cp-adjudication":CPAdjudicationV12})
         self.alias,self.sources,self.ingress=alias,sources,ingress
         self.root,self.out=Path(root),Path(out); self.out.mkdir(parents=True,exist_ok=True)
         self.repository,self.gateway,self.model=repository,gateway,model
-        self.registry=RuleRegistry();self.skills=StageSkills(self.registry)
+        self.registry=NormalizationRegistry() if self.normalization else RuleRegistry();self.skills=StageSkills(self.registry)
         self.binding=SourceBinding(alias,sources);self.source_tools=SourceTools(self.binding)
-        base_run_id="episode11-20261204-"+alias
-        config={"protocol":PROTOCOL_VERSION,"schema":SCHEMA_VERSION,"registry":self.registry.sha256,
+        self.protocol_version=self.registry.protocol_version
+        self.schema_version=self.registry.version
+        self.contract_prefix="EPISODE12" if self.normalization else "EPISODE11"
+        self.normalization_evidence=json.loads((self.out/"normalization_evidence.json").read_text()) if (self.out/"normalization_evidence.json").exists() else {}
+        base_run_id=("episode12-synthetic-" if self.normalization else "episode11-20261204-")+alias
+        config={"protocol":self.protocol_version,"schema":self.schema_version,"registry":self.registry.sha256,
             "skills":{st:self.skills.load(st)[1]["skill_sha256"] for st in STAGES},
             "case_request_cap":CASE_REQUEST_CAP,"case_token_cap":CASE_TOKEN_CAP,
             "global_request_cap":GLOBAL_REQUEST_CAP,"global_token_cap":GLOBAL_TOKEN_CAP,
@@ -350,7 +370,12 @@ class LiveCase:
                 Path("pancreatic_agent/episode_construction/live.py"),
                 Path("scripts/cohort_construction/p2_checkpoint_harness/agent.py"),
                 Path("scripts/cohort_construction/p2_checkpoint_harness/session.py")) if (self.root/p).exists()},
-            "stage_schemas":{st:digest(sc.model_json_schema()) for st,sc in SCHEMAS.items()}}
+            "stage_schemas":{st:digest(sc.model_json_schema()) for st,sc in self.schemas.items()}}
+        if self.normalization:
+            config.update(enable_transition_analysis=enable_transition_analysis,
+                data_origin=data_origin, normalization_assets=self.registry.asset_hashes,
+                scope_profile_sha256=self.registry.profile_sha256,
+                effective_prompts={st:self.skills.load(st)[1]["prompt_sha256"] for st in STAGES})
         self.config_hash=digest(config)
         original_path=self.out/"run_config.json"
         original=json.loads(original_path.read_text()) if original_path.exists() else None
@@ -367,19 +392,20 @@ class LiveCase:
             "shared_budget_patient_id":alias,"old_completed_task_policy":"REUSE_ONLY_IDENTICAL_TASK_INPUT_AND_SCHEMA_WITH_EXPLICIT_DONOR_RECEIPT"},immutable=True)
         repository.ensure_run(self.run_id,alias,"D_evo",max_model_requests=CASE_REQUEST_CAP)
         ctx=InvocationContext(patient_id=alias,purpose="D_evo",condition="EPISODE_CONSTRUCTION_RETROSPECTIVE",
-            repetition=0,run_id=self.run_id,budget_id="episode11-pilot-three-cases",cache_namespace="pending")
+            repetition=0,run_id=self.run_id,budget_id="episode12-synthetic" if self.normalization else "episode11-pilot-three-cases",cache_namespace="pending")
         self.context=ctx.model_copy(update={"cache_namespace":expected_cache_namespace(ctx)})
         self.scope=[{"source_handle":h,"patient_alias":alias,"body_sha256":s.text_sha256,
             "source_version":s.source_version,"deidentification_receipt_sha256":digest(ingress),
             "authorization_basis":s.authorization_basis} for h,s in self.binding.sources.items()]
         gateway.start_source_construction(self.context,self.scope,model,
-            ["EPISODE11_"+s.replace("-","_").upper() for s in STAGES],self.config_hash,
-            resume=resume and repository.has_run_authorization(self.run_id),authorized_by="PI_USER_20261204_LIVE_EPISODE_PILOT",expires_at=time.time()+7*86400)
-        self.transport=GatewayTransport(gateway,self.context,self.scope,self.config_hash,model,self.out/"requests")
+            [self.contract_prefix+"_"+s.replace("-","_").upper() for s in STAGES],self.config_hash,
+            resume=resume and repository.has_run_authorization(self.run_id),authorized_by="SYNTHETIC_OFFLINE_CONTROL" if self.normalization else "PI_USER_20261204_LIVE_EPISODE_PILOT",expires_at=time.time()+7*86400)
+        self.transport=GatewayTransport(gateway,self.context,self.scope,self.config_hash,model,self.out/"requests",contract_prefix=self.contract_prefix,
+            request_prefix="EP12" if self.normalization else "EP11")
         config=HarnessConfig(context_window=131072,output_reservation=10000,headroom_tokens=2000,
             max_requests=CASE_REQUEST_CAP,max_total_tokens=CASE_TOKEN_CAP,max_steps_per_turn=6,max_inline_tool_tokens=12000)
         self.harness=Harness(case_id=alias,run_dir=self.out/"harness",cache_dir=self.out/"unused-cache",
-            transport=self.transport,config=config,skills_dirs=[DEFAULT_SKILLS])
+            transport=self.transport,config=config,skills_dirs=[self.registry.skills_root])
         self.harness.case_budget=GatewayLedgerBudget(**dataclasses.asdict(self.harness.case_budget))
         self.transport.budget=self.harness.case_budget
         self.responses=[];self.stage_receipts=[];self.invalid=[]
@@ -387,7 +413,10 @@ class LiveCase:
         self.result=None
 
     def rebuild(self):
-        inp=ConstructionInput(patient_alias=self.alias,data_origin="HISTORICAL_REAL_CLINICAL",sources=self.sources,
+        extra={"normalization_evidence":self.normalization_evidence,
+            "enable_transition_analysis":self.enable_transition_analysis} if self.normalization else {}
+        inp=(ConstructionInputV12 if self.normalization else ConstructionInput)(
+            **extra,patient_alias=self.alias,data_origin=self.data_origin,sources=self.sources,
             responses=self.responses,input_provenance=[{"live_run_id":self.run_id,"ingress_receipt_sha256":digest(self.ingress),
                 "time_exposure":"RETROSPECTIVE_FULL_COURSE_NOT_AS_OF"}])
         self.result=run_construction(inp,registry=self.registry,skills=self.skills)
@@ -400,7 +429,12 @@ class LiveCase:
         """Rebuild interrupted sessions deterministically; replay exact completed requests."""
         directory=self.out/"tasks";directory.mkdir(exist_ok=True)
         task_path=directory/(stage+"-"+unit+".json")
-        schema=SCHEMAS[stage]
+        schema=self.schemas[stage]
+        if stage == "domain-projection" and self.normalization:
+            self.task_parent_handles={e["candidate_handle"] for e in payload["events"]}
+            self.normalization_catalog=NormalizationEvidence(
+                [BoundStatement.model_validate(e) for e in self.result["discovery"]],
+                self.binding, self.normalization_evidence)
         public_payload=translate(payload,self.handles); assert_model_surface(public_payload)
         task_input={"stage":stage,"input":public_payload,"item_schema":schema.model_json_schema(),
             "clinical_reference":self.registry.model_rules() if stage in {"domain-projection","cp-adjudication"} else None}
@@ -434,13 +468,26 @@ class LiveCase:
         # handles when reconstructing a completed tool step after interruption.
         registry.spill=None
         self.source_tools.install(registry)
+        if stage == "domain-projection" and self.normalization:
+            # Binding allocates evidence handles and persists their journal.
+            # Preserve emitted order and identical tool feedback on replay.
+            registry.parallel_reads=1
+            registry.register(Tool(name="bind_candidate_quote",
+                description="Bind an exact quote within this candidate's supplied evidence. Returns a permitted evidence_ref; never classifies or splits.",
+                input_schema={"type":"object","additionalProperties":False,
+                    "required":["candidate_handle","source_handle","quote"],
+                    "properties":{"candidate_handle":{"type":"string"},"source_handle":{"type":"string"},
+                        "quote":{"type":"string","minLength":1},"occurrence":{"type":"integer","minimum":1}}},
+                run=self.bind_candidate_quote))
         system=("你是PDAC回顾性Episode构建的本阶段Agent。临床判断只由你依据许可原文提出。"
             "程序分配来源与候选句柄、执行引用核验与状态持久化。各阶段职责见本次加载的Skill。"
             "禁止将候选行动当医生Q2 Reference。原文可能包含未来病程；严格回放资格独立门禁。"
             "请结束时使用final.items逐项输出，不调用record_relation（本阶段没有该工具）。")
         agent=self.harness.agent(registry=registry,system_prompt=system,session=session)
         agent.compaction=None  # bounded task batches; no implicit summary request
-        skill=self.harness.skills.load("episode-protocol-v11-"+stage)
+        skill=self.harness.skills.load(self.registry.skill_prefix+stage)
+        if self.normalization:
+            skill.body=self.skills.load(stage)[0]
         injected="[skill: %s]\n\n%s"%(skill.name,skill.body)
         session.append(S.SKILL_LOAD,{"name":skill.name,"text":injected})
         first=len(self.transport.receipts)
@@ -462,9 +509,18 @@ class LiveCase:
                 model=schema.model_validate(row)
                 normalized=translate(model.model_dump(mode="json",exclude_unset=stage=="cp-adjudication"),reverse)
                 self.validate_item(stage,normalized)
+                if self.normalization and stage == "domain-projection" and any(
+                    r["candidate_handle"] == normalized["candidate_handle"] for r in bound):
+                    raise ValueError("DUPLICATE_NORMALIZATION_PARENT")
                 bound.append(normalized)
             except (ValueError,ValidationError) as exc:
                 invalid.append({"stage":stage,"unit":unit,"index":index,"raw":row,"code":str(exc)})
+        if self.normalization and stage == "domain-projection":
+            returned={r["candidate_handle"] for r in bound}
+            for h in sorted(self.task_parent_handles - returned):
+                public=self.handles[h]
+                if not any(r.get("raw",{}).get("candidate_handle")==public for r in invalid):
+                    invalid.append({"stage":stage,"unit":unit,"raw":{"candidate_handle":public},"code":"MISSING_NORMALIZATION_PARENT"})
         # Local repair only: valid siblings remain untouched. One explicit
         # corrective turn; raw rejected candidates remain in the permanent log.
         if invalid:
@@ -477,13 +533,14 @@ class LiveCase:
                         self.validate_item(stage,normalized)
                         identity_field={"cp-adjudication":"candidate_handle",
                             "episode-lifecycle":"candidate_handle","temporal-eligibility":"candidate_handle",
-                            "research-material-projection":"candidate_handle"}.get(stage)
+                            "research-material-projection":"candidate_handle",
+                            **({"domain-projection":"candidate_handle"} if self.normalization else {})}.get(stage)
                         if identity_field and any(r.get(identity_field)==normalized.get(identity_field) for r in bound):
                             raise ValueError("REPAIR_CANNOT_REPLACE_VALID_SIBLING")
                         if identity_field:
                             allowed={r["raw"].get(identity_field) for r in invalid if isinstance(r.get("raw"),dict)}
                             if row.get(identity_field) not in allowed:raise ValueError("REPAIR_TARGET_OUTSIDE_REJECTED_ITEMS")
-                        if stage=="domain-projection":
+                        if stage=="domain-projection" and not self.normalization:
                             fields=("event_handle","opportunity_type","decision_question")
                             target=tuple(row.get(k) for k in fields)
                             allowed={tuple(r["raw"].get(k) for k in fields) for r in invalid if isinstance(r.get("raw"),dict)}
@@ -517,12 +574,30 @@ class LiveCase:
             "observed_use":"OUTPUT_SCHEMA_COMPLIANCE" if bound else "REQUEST_INJECTION_ONLY_NO_BOUND_ITEMS",
             "skill_causal_use_proven":False,"valid_items":len(bound),"rejected_original_items":len(invalid),
             "task_input_sha256":key,"note":turn.final.get("note"),"stop":turn.stop,
-            "schema_version":SCHEMA_VERSION,"schema_sha256":digest(schema.model_json_schema()),
+            "schema_version":self.schema_version,"schema_sha256":digest(schema.model_json_schema()),
             "run_id":self.run_id,"config_sha256":self.config_hash,"source_scope_sha256":self.source_scope_hash,
             "input_scope":"SUMMARY_WITH_PERMITTED_SOURCE_TOOLS" if stage!="discovery" else "CURRENT_EXACT_SOURCE_PAGES_ONLY"}
         self.stage_receipts.append(receipt);self.invalid.extend(invalid)
         save_json(task_path,{"task_input_sha256":key,"items":bound,"invalid":invalid,"receipt":receipt},immutable=True)
         return bound
+
+    def bind_candidate_quote(self,candidate_handle,source_handle,quote,occurrence=None):
+        reverse={v:k for k,v in self.handles.items()}
+        parent=reverse.get(candidate_handle)
+        if parent not in self.task_parent_handles:
+            raise ToolError("NORMALIZATION_PARENT_OUTSIDE_CURRENT_REQUEST")
+        citation=Citation(source_handle=reverse.get(source_handle,source_handle),quote=quote,occurrence=occurrence)
+        try:
+            ref=self.normalization_catalog.add(parent,citation)
+        except BindingError as exc:
+            raise ToolError(str(exc)) from exc
+        rows=self.normalization_evidence.setdefault(parent,[])
+        value=citation.model_dump(mode="json")
+        if value not in rows:
+            rows.append(value)
+            save_json(self.out/"normalization_evidence.json",self.normalization_evidence)
+            append_json(self.out/"normalization_evidence_journal.jsonl",{"parent":parent,"citation":value,"evidence_ref":ref})
+        return {"candidate_handle":candidate_handle,"evidence_ref":ref,"quote":quote}
 
     def validate_item(self,stage,row):
         def citations(value):
@@ -535,8 +610,12 @@ class LiveCase:
             elif isinstance(value,list):
                 for v in value:citations(v)
         citations(row)
-        if stage=="domain-projection" and row["event_handle"] not in {e["candidate_handle"] for e in self.result["discovery"]}:
+        if stage=="domain-projection" and not self.normalization and row["event_handle"] not in {e["candidate_handle"] for e in self.result["discovery"]}:
             raise BindingError("UNKNOWN_EVENT_HANDLE")
+        if stage=="domain-projection" and self.normalization:
+            if row["candidate_handle"] not in self.task_parent_handles:
+                raise BindingError("NORMALIZATION_PARENT_OUTSIDE_CURRENT_REQUEST")
+            self.normalization_catalog.validate(row)
         if stage in {"cp-adjudication","temporal-eligibility","research-material-projection"} and row["candidate_handle"] not in {c["candidate_handle"] for c in self.result["opportunities"]}:
             raise BindingError("UNKNOWN_CANDIDATE_HANDLE")
         if stage=="research-material-projection":
@@ -587,6 +666,11 @@ class LiveCase:
         if not all_choices:self.stage_receipts.append({"stage":"cp-adjudication","real_requests":0,"skip_reason":"NO_SOURCE_BOUND_CANDIDATES","loaded":False,"injected":False})
         self.record("cp-adjudication",rows)
         for stage in STAGES[4:]:
+            if stage == "transition" and self.normalization and not self.enable_transition_analysis:
+                self.stage_receipts.append({"stage":stage,"real_requests":0,
+                    "skip_reason":"OPTIONAL_DOWNSTREAM_ANALYSIS_DISABLED","loaded":False,"injected":False})
+                self.record(stage,[])
+                continue
             payload=self.result["model_inputs"][stage]
             if not self.result["opportunities"]:
                 self.stage_receipts.append({"stage":stage,"real_requests":0,"skip_reason":"NO_SOURCE_BOUND_CANDIDATES","loaded":False,"injected":False})

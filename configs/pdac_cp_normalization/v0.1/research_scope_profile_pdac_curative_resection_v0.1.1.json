@@ -1,0 +1,129 @@
+{
+  "profile_id": "PDAC_CURATIVE_RESECTION_CURRENT_STUDY_SCOPE",
+  "version": "0.1.1",
+  "status": "PROVISIONAL_REQUIRES_PI_CONFIRMATION",
+  "environment_retention": "ALL_NORMALIZED_CANDIDATES_RETAINED",
+  "roles": [
+    "PRIMARY_DECISION_CANDIDATE",
+    "PATHWAY_ENABLING_REVIEW",
+    "CONTEXT_ONLY",
+    "OUTCOME_OR_EPISODE_BOUNDARY",
+    "OUTCOME_ONLY",
+    "REVIEW_REQUIRED"
+  ],
+  "question_defaults": {
+    "DQ01": "CONTEXT_ONLY",
+    "DQ02": "PATHWAY_ENABLING_REVIEW",
+    "DQ03": "PRIMARY_DECISION_CANDIDATE",
+    "DQ04": "PATHWAY_ENABLING_REVIEW",
+    "DQ05": "PRIMARY_DECISION_CANDIDATE",
+    "DQ06": "CONTEXT_ONLY",
+    "DQ07": "CONTEXT_ONLY",
+    "DQ08": "CONTEXT_ONLY",
+    "DQ09": "PRIMARY_DECISION_CANDIDATE",
+    "DQ10": "PRIMARY_DECISION_CANDIDATE",
+    "DQ11": "CONTEXT_ONLY",
+    "DQ12": "PRIMARY_DECISION_CANDIDATE",
+    "DQ13": "OUTCOME_OR_EPISODE_BOUNDARY",
+    "DQ14": "OUTCOME_ONLY"
+  },
+  "primary_candidate_guard": {
+    "allowed_candidate_roles": [
+      "POTENTIAL_DECISION_OPPORTUNITY"
+    ],
+    "allowed_pathway_relevance": [
+      "DIRECT_CURATIVE_RESECTION_PATHWAY",
+      "ENABLES_OR_CONSTRAINS_RESECTION_PATHWAY"
+    ],
+    "otherwise": "REVIEW_REQUIRED"
+  },
+  "conditional_rules": [
+    {
+      "rule_id": "DQ03_COPY_FORWARD_IS_CONTEXT",
+      "when": {
+        "primary_question_ids": [
+          "DQ03"
+        ],
+        "candidate_roles": [
+          "REPEATED_DOCUMENTATION"
+        ]
+      },
+      "resolved_role": "CONTEXT_ONLY",
+      "reason_code": "REPEATED_COPY_FORWARD"
+    },
+    {
+      "rule_id": "DQ06_REQUIRES_PROTOCOL_AMENDMENT",
+      "when": {
+        "primary_question_ids": [
+          "DQ06"
+        ]
+      },
+      "resolved_role": "CONTEXT_ONLY",
+      "reason_code": "STUDY_PROTOCOL_NOT_AMENDED",
+      "change_control": "Any different role requires a new versioned study-protocol amendment and profile; candidate importance is insufficient."
+    },
+    {
+      "rule_id": "DQ07_REMAINS_CONTEXT_WITH_DQ12",
+      "when": {
+        "primary_question_ids": [
+          "DQ07"
+        ],
+        "related_question_ids": [
+          "DQ12"
+        ]
+      },
+      "resolved_role": "CONTEXT_ONLY",
+      "reason_code": "SEPARATE_CURATIVE_INTENT_DECISION"
+    },
+    {
+      "rule_id": "DQ07_REMAINS_CONTEXT_WITH_DQ10",
+      "when": {
+        "primary_question_ids": [
+          "DQ07"
+        ],
+        "related_question_ids": [
+          "DQ10"
+        ]
+      },
+      "resolved_role": "CONTEXT_ONLY",
+      "reason_code": "SEPARATE_SURGERY_DEFERRAL_DECISION"
+    },
+    {
+      "rule_id": "DQ08_REMAINS_CONTEXT_WITH_DQ09",
+      "when": {
+        "primary_question_ids": [
+          "DQ08"
+        ],
+        "related_question_ids": [
+          "DQ09"
+        ]
+      },
+      "resolved_role": "CONTEXT_ONLY",
+      "reason_code": "RESTAGING_EVIDENCE_FOR_SEPARATE_SURGICAL_DECISION"
+    },
+    {
+      "rule_id": "DQ11_REMAINS_CONTEXT_WITH_READINESS_DECISION",
+      "when": {
+        "primary_question_ids": [
+          "DQ11"
+        ],
+        "related_question_ids": [
+          "DQ09",
+          "DQ10"
+        ],
+        "related_question_match": "ANY"
+      },
+      "resolved_role": "CONTEXT_ONLY",
+      "reason_code": "SEPARATE_SURGICAL_READINESS_DECISION_REQUIRED"
+    }
+  ],
+  "non_negotiable": [
+    "Scope filtering must never delete candidates from the source or environment ledger.",
+    "NAT treatment delivery, dose/cycle modification, toxicity, restaging and complications remain represented in the environment.",
+    "DQ08 restaging remains context even when related to a separate DQ09 surgical-exploration decision.",
+    "DQ11 remains context; a separate explicit DQ09 or DQ10 decision is normalized independently.",
+    "DQ06 remains context-only unless a versioned study-protocol amendment changes this profile.",
+    "Do not upgrade an event to primary merely because it is clinically important.",
+    "Absence of later documentation is not evidence of curative-intent termination."
+  ]
+}
