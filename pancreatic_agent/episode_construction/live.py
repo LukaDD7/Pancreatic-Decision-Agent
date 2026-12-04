@@ -92,19 +92,46 @@ def prepare_sources(path, output, *, authorization_basis):
         adapted.append(dict(source_id=sid, patient_uid=alias, text=row["text"],
             title="Delivered clinical source", source_sha256=delivered_sha,
             original_fields={}, provenance={"adaptation":"AUTHORIZED_ALIASED_DELIVERY"}, flags=[]))
+    from scripts.cohort_construction.p2_checkpoint_harness.stages.privacy import collect_identifier_values, deidentify_text
+    metadata = {
+        sid: {
+            "source_channel": row.get("channel"),
+            "clinical_source_type": row.get("type"),
+            "source_title": row.get("source_title") or row.get("title"),
+        }
+        for sid, row in originals.items()
+    }
+    # Share identifier detection across the delivery and metadata, keeping the
+    # established body redaction and its quote coordinates independent.
+    metadata_labels = [
+        {"title": value}
+        for fields in metadata.values() for value in fields.values()
+        if isinstance(value, str) and value.strip()
+    ]
+    identifiers = collect_identifier_values([*adapted, *metadata_labels])
     bridge = {"entry":[{"resource":{"resourceType":"Patient","id":alias}}]}
     imported, deid = _deidentify_imported_sources(bridge, adapted, alias, 0)
     # The same established detector is checked again after redaction. No
     # undeidentified identity values are written in this new receipt.
-    from scripts.cohort_construction.p2_checkpoint_harness.stages.privacy import collect_identifier_values, deidentify_text
     detected = collect_identifier_values(imported)
     unstable = [s["source_id"] for s in imported if deidentify_text(s["text"], detected) != s["text"]]
     if unstable: raise ValueError("DEIDENTIFICATION_NOT_IDEMPOTENT")
-    sources = [SourceRecord(patient_id=alias,source_id=s["source_id"],
-        source_version=originals[s["source_id"]]["version"], text=s["text"],
-        text_sha256=s["source_sha256"], source_type=originals[s["source_id"]]["channel"],
-        authorized=True, authorization_basis=authorization_basis,
-        clocks=originals[s["source_id"]].get("clocks",[]), file_handle=str(path)) for s in imported]
+    sources = []
+    for source in imported:
+        sid = source["source_id"]
+        safe_metadata = {
+            name: deidentify_text(value, identifiers).strip()
+            if isinstance(value, str) and value.strip() else None
+            for name, value in metadata[sid].items()
+        }
+        if any(value and deidentify_text(value, identifiers) != value for value in safe_metadata.values()):
+            raise ValueError("SOURCE_METADATA_DEIDENTIFICATION_NOT_IDEMPOTENT")
+        sources.append(SourceRecord(
+            patient_id=alias, source_id=sid, source_version=originals[sid]["version"],
+            text=source["text"], text_sha256=source["source_sha256"],
+            authorized=True, authorization_basis=authorization_basis,
+            clocks=originals[sid].get("clocks", []), file_handle=str(path), **safe_metadata,
+        ))
     receipt = {"classification":"ENGINEERING", "patient_alias":alias,
         "authorization_basis":authorization_basis, "delivery_file_sha256":hashlib.sha256(raw).hexdigest(),
         "delivery_source_count":len(sources), "source_coverage":"ALL_DELIVERED_BODIES",
@@ -260,21 +287,19 @@ class SourceTools:
         if start<0 or length<1 or length>6000 or start>len(source.text): raise ToolError("INVALID_SOURCE_PAGE")
         end=min(len(source.text),start+length)
         self.coverage.append({"source_handle":source_handle,"start":start,"end":end,"channel":"TOOL_READ"})
-        return {"source_handle":source_handle,"start":start,"end":end,"total_characters":len(source.text),
+        return {"start":start,"end":end,"total_characters":len(source.text),
             "text":source.text[start:end],"next_start":end if end<len(source.text) else None,
-            **self.metadata(source)}
+            **self.metadata(source, source_handle)}
 
     @staticmethod
-    def metadata(source):
-        return {"delivery_category":source.source_type,
-            "document_clock_hints":[{"label":c.get("field_label"),"value":c.get("parsed_value"),"role":c.get("role")} for c in source.clocks if c.get("parsed_value")][:4],
-            "clock_meaning":"UNVERIFIED_DOCUMENT_CLOCKS_NOT_CLINICAL_AVAILABILITY"}
+    def metadata(source, source_handle):
+        return source.model_metadata(source_handle)
 
     def list_sources(self,offset=0,limit=30):
         if offset<0 or not 1<=limit<=30: raise ToolError("INVALID_DIRECTORY_PAGE")
         entries=list(self.public.items())
-        rows=[{"source_handle":h,"total_characters":len(self.binding.require(internal).text),
-            **self.metadata(self.binding.require(internal))} for h,internal in entries[offset:offset+limit]]
+        rows=[{"total_characters":len(self.binding.require(internal).text),
+            **self.metadata(self.binding.require(internal), h)} for h,internal in entries[offset:offset+limit]]
         return {"sources":rows,"total_sources":len(entries),"next_offset":offset+limit if offset+limit<len(entries) else None,
             "scope":"DELIVERED_SOURCE_METADATA_ONLY_NOT_FULL_BODY_OR_DOCUMENT_TYPE_CERTIFICATION"}
 
@@ -285,7 +310,7 @@ class SourceTools:
             source=self.binding.require(internal);pos=source.text.find(query)
             if pos>=0:
                 a=max(0,pos-100);b=min(len(source.text),pos+len(query)+200)
-                hits.append({"source_handle":h,"start":a,"end":b,"text":source.text[a:b]})
+                hits.append({**self.metadata(source, h),"start":a,"end":b,"text":source.text[a:b]})
         page=hits[offset:offset+limit]
         for h in page:self.coverage.append({"source_handle":h["source_handle"],"start":h["start"],"end":h["end"],"channel":"SEARCH_EXCERPT"})
         return {"matches":page,"total_matches":len(hits),"next_offset":offset+limit if offset+limit<len(hits) else None}
@@ -309,8 +334,7 @@ class SourceTools:
             # bind to the same source and cannot cross a missing page.
             for start in range(0,max(1,len(source.text)),18000):
                 end=min(len(source.text),start+18000)
-                item={"source_handle":handle,"source_category":source.source_type,
-                    "document_clock_hints":[{"label":c.get("field_label"),"value":c.get("parsed_value"),"role":c.get("role")} for c in source.clocks if c.get("parsed_value")][:2],
+                item={**self.metadata(source, handle),
                     "start":start,"end":end,"total_characters":len(source.text),"text":source.text[start:end]}
                 cost=len(canonical(item))
                 if batch and n+cost>max_characters:yield batch;batch=[];n=0
@@ -641,7 +665,7 @@ class LiveCase:
         save_json(self.out/"responses.json",[r.model_dump(mode="json") for r in self.responses])
 
     def run(self):
-        inventory={"total_sources":len(self.sources),"source_categories":dict(Counter(s.source_type for s in self.sources)),
+        inventory={"total_sources":len(self.sources),"clinical_source_types":dict(Counter(s.clinical_source_type or "UNKNOWN" for s in self.sources)),
             "source_character_count":sum(len(s.text) for s in self.sources),"availability":"UNVERIFIED",
             "task":"评估覆盖与建议检索。完整来源随后逐批进入Discovery，不以数量判断临床机会。"}
         self.record("source-inventory",self.task("source-inventory","01",inventory))

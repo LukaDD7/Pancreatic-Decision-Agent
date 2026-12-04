@@ -943,11 +943,12 @@ def run_construction(inputs: ConstructionInput, *, registry=None, skills=None) -
             "candidates": [
                 _model_candidate(c)
                 | {
-                    "source_metadata": [{"source_handle":binding.handle(a.source_id,a.source_version),
-                        "delivery_category":binding.require(binding.handle(a.source_id,a.source_version)).source_type,
-                        "document_clocks_unverified":[{"label":x.get("field_label"),"value":x.get("parsed_value"),"role":x.get("role")}
-                            for x in binding.require(binding.handle(a.source_id,a.source_version)).clocks if x.get("parsed_value")],
-                        "clock_meaning":"Source metadata hints only; never verified clinical availability."} for a in c.anchors],
+                    "source_metadata": [
+                        binding.require(handle).model_metadata(handle)
+                        for handle in dict.fromkeys(
+                            binding.handle(a.source_id, a.source_version) for a in c.anchors
+                        )
+                    ],
                     "evidence_summary": [
                         {
                             "source_handle": binding.handle(
