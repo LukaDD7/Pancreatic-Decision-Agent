@@ -550,7 +550,7 @@ class RunRepository:
                 or any(not required <= r.keys() or any(not r[k] for k in required)
                        or r["patient_alias"] != context.patient_id for r in refs)
                 or len({r["source_handle"] for r in refs}) != len(refs)
-                or any(not c.startswith("EPISODE11_") for c in output_contracts)):
+                or any(not c.startswith(("EPISODE11_", "EPISODE12_")) for c in output_contracts)):
             raise BindingMismatch("INVALID_SOURCE_CONSTRUCTION_AUTHORIZATION")
         scope = {"comparison":None, "context":context.model_dump(mode="json"),
                  "episode_id":None, "model":model, "provider_profile":provider_profile,

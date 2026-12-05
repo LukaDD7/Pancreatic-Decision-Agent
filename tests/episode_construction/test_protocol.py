@@ -1072,10 +1072,14 @@ def test_machine_readable_schema_snapshots_match_code():
         runtime.ConstructionInput,
         runtime.Opportunity,
     ]:
-        assert (
-            json.loads((root / (cls.__name__ + ".schema.json")).read_text())
-            == cls.model_json_schema()
-        )
+        frozen = json.loads((root / (cls.__name__ + ".schema.json")).read_text())
+        active = cls.model_json_schema()
+        if cls is runtime.ConstructionInput:
+            source_schema = active["$defs"]["SourceRecord"]
+            for field in ("clinical_source_type", "source_channel", "source_title"):
+                assert field not in source_schema["required"]
+                del source_schema["properties"][field]
+        assert frozen == active
 
 
 def test_contextual_questions_in_same_domain_are_not_program_merged(registry):

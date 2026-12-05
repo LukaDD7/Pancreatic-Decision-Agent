@@ -1,0 +1,54 @@
+{
+  "evidence": [
+    {
+      "evidence_ref": "E0001-Q0002",
+      "quote": "NAT 出现严重毒性后，治疗团队决定下一周期减量。"
+    },
+    {
+      "evidence_ref": "E0001-Q0001",
+      "quote": "MDT 明确终止根治意图。"
+    }
+  ],
+  "agent_output": {
+    "final": {
+      "items": [
+        {
+          "candidate_handle": "E0001",
+          "units": [
+            {
+              "primary_question_id": "DQ07",
+              "candidate_role": "POTENTIAL_DECISION_OPPORTUNITY",
+              "pathway_relevance": "NAT_OR_TREATMENT_CONTEXT",
+              "evidence_refs": [
+                "E0001-Q0002"
+              ]
+            },
+            {
+              "primary_question_id": "DQ12",
+              "candidate_role": "POTENTIAL_DECISION_OPPORTUNITY",
+              "pathway_relevance": "DIRECT_CURATIVE_RESECTION_PATHWAY",
+              "evidence_refs": [
+                "E0001-Q0001"
+              ],
+              "brief_rationale": "终止根治意图是独立管理决定。"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "runtime": [
+    {
+      "primary_question_id": "DQ07",
+      "domain_id": "D4",
+      "research_scope_role": "CONTEXT_ONLY",
+      "cp_adjudication_status": "UNRESOLVED"
+    },
+    {
+      "primary_question_id": "DQ12",
+      "domain_id": "D5",
+      "research_scope_role": "PRIMARY_DECISION_CANDIDATE",
+      "cp_adjudication_status": "UNRESOLVED"
+    }
+  ]
+}

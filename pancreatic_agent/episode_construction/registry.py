@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import PROTOCOL_VERSION, SCHEMA_VERSION
+from . import NORMALIZATION_SCHEMA, PROTOCOL_VERSION, SCHEMA_VERSION
 
 STAGES = ("source-inventory", "discovery", "domain-projection", "cp-adjudication",
           "episode-lifecycle", "transition", "temporal-eligibility", "research-material-projection")
@@ -15,6 +15,10 @@ DEFAULT_SKILLS = REPO_ROOT / "scripts/cohort_construction/p2_checkpoint_harness/
 
 
 class RuleRegistry:
+    normalization = False
+    protocol_version = PROTOCOL_VERSION
+    skill_prefix = "episode-protocol-v11-"
+    skills_root = DEFAULT_SKILLS
     def __init__(self, path: Path = DEFAULT_REGISTRY, *, verify_source: bool = True):
         self.path = Path(path)
         raw = self.path.read_bytes()
@@ -43,20 +47,33 @@ class RuleRegistry:
 
 
 class StageSkills:
-    def __init__(self, registry: RuleRegistry, root: Path = DEFAULT_SKILLS):
-        self.registry, self.root = registry, Path(root)
+    def __init__(self, registry: RuleRegistry, root: Path | None = None):
+        self.registry, self.root = registry, Path(root or registry.skills_root)
 
     def load(self, stage):
         if stage not in STAGES: raise ValueError("DEEP-S01: unknown mandatory stage")
         path = self.root/stage/"SKILL.md"
+        expected_version = self.registry.version
+        override = getattr(self.registry, "skill_overrides", None)
+        if override is not None and self.root == self.registry.skills_root:
+            variant = override / stage / "SKILL.md"
+            if variant.is_file():
+                path = variant
+            else:
+                expected_version = NORMALIZATION_SCHEMA
         text = path.read_text(encoding="utf-8")
         parts = text.split("---",2)
         if len(parts)!=3 or parts[0].strip(): raise ValueError("DEEP-S01: Skill frontmatter missing")
         fields = dict(line.split(":",1) for line in parts[1].strip().splitlines() if ":" in line)
         fields = {k.strip():v.strip() for k,v in fields.items()}
-        if not fields.get("version", "").startswith("1.1.") or fields.get("rule_registry_version") != self.registry.version:
+        prefix = "1.2." if self.registry.normalization else "1.1."
+        if not fields.get("version", "").startswith(prefix) or fields.get("rule_registry_version") != expected_version:
             raise ValueError("DEEP-S02: Skill/Registry contract mismatch")
         prompt = parts[2].strip()
+        if self.registry.normalization and stage == "domain-projection":
+            normalization_prompt = self.registry.model_prompt()
+            if normalization_prompt:
+                prompt += "\n\n" + normalization_prompt
         return prompt, {"stage":stage,"skill_version":fields["version"],
             "skill_sha256":hashlib.sha256(text.encode()).hexdigest(), "skill_path":str(path),
             "catalog_present":True, "local_content_read":True, "loaded":False,

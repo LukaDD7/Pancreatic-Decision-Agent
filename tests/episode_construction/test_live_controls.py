@@ -2,6 +2,7 @@
 import json
 import hashlib
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -122,7 +123,7 @@ def test_aud_live_quarantine_follows_patient_across_config_revisions(tmp_path):
     repo.close()
 
 
-def test_aud_live_independent_patient_uses_original_caps_with_full_quarantine_reserve(tmp_path,monkeypatch):
+def test_aud_live_independent_patient_uses_original_caps_with_full_quarantine_reserve(tmp_path):
     """EP11-LIVE-014: reserve the entire case ceiling, never settle unknown use."""
     from pancreatic_agent.episode_construction import live
     unknown=ProviderObservation(status='EXTERNAL_OUTCOME_UNKNOWN',outcome_unknown=True,error_code='timeout')
@@ -132,7 +133,7 @@ def test_aud_live_independent_patient_uses_original_caps_with_full_quarantine_re
     independent=GatewayTransport(gateway,ctx.model_copy(update={'run_id':'independent','patient_id':'SCALE-08'}),scope,'cfg','test',tmp_path/'independent')
     independent.check_budget([dict(role='user',content='small independent request')])
     assert (live.CASE_REQUEST_CAP,live.CASE_TOKEN_CAP,live.GLOBAL_REQUEST_CAP,live.GLOBAL_TOKEN_CAP)==(40,500_000,120,1_500_000)
-    monkeypatch.setattr(live,'GLOBAL_TOKEN_CAP',500_001)
+    independent.limits=replace(independent.limits,global_token_cap=500_001)
     with pytest.raises(live.PilotBudgetStop,match='TOKEN_RESERVATION_CAP'):
         independent.check_budget([dict(role='user',content='small independent request')])
     assert usage_totals(repo)['unknown_usage_invocations']==1
@@ -199,16 +200,17 @@ def test_source_paging_preserves_complete_body_and_stable_tool_result():
     with pytest.raises(ToolError): tools.read('S0001',0,6001)
 
 
-def live_case(tmp_path, observations, *, resume=False, repository=None, gateway=None):
+def live_case(tmp_path, observations, *, resume=False, repository=None, gateway=None,
+              source_text='Exact original sentence.', **settings):
     from pancreatic_agent.episode_construction.live import LiveCase
     if repository is None:
         repository=RunRepository(tmp_path/'pilot.sqlite3',ArtifactRepository(tmp_path/'artifacts'))
         gateway=UnifiedModelGateway(StaticProviderAdapter(observations),repository=repository,max_attempts=1)
     sources=[SourceRecord(patient_id='SCALE-07',source_id='s',source_version='v',
-        text='Exact original sentence.',text_sha256=hashlib.sha256(b'Exact original sentence.').hexdigest(),
+        text=source_text,text_sha256=hashlib.sha256(source_text.encode()).hexdigest(),
         authorized=True,authorization_basis='SYNTHETIC')]
     return LiveCase(alias='SCALE-07',sources=sources,ingress={'test':'synthetic'},root=tmp_path,
-        out=tmp_path/'case',repository=repository,gateway=gateway,model='test',resume=resume)
+        out=tmp_path/'case',repository=repository,gateway=gateway,model='test',resume=resume,**settings)
 
 
 def test_aud_live_structured_final_survives_local_repair(tmp_path):
@@ -354,18 +356,18 @@ def test_aud_live_search_and_directory_are_bounded(tmp_path):
     case.harness.close();case.repository.close()
 
 
-def test_aud_live_revision_reuses_explicit_donor_and_keeps_patient_budget(tmp_path,monkeypatch):
+def test_aud_live_revision_keeps_donor_separate_and_keeps_patient_budget(tmp_path):
     from pancreatic_agent.episode_construction import live
     case=live_case(tmp_path,[observation()])
     payload={'sources':list(case.source_tools.batches())[0]}
     assert case.task('discovery','001',payload)==[]
     case.harness.close()
-    monkeypatch.setattr(live,'CASE_TOKEN_CAP',499_999)
-    revised=live_case(tmp_path,[],resume=True,repository=case.repository,gateway=case.gateway)
+    revised=live_case(tmp_path,[],resume=True,repository=case.repository,gateway=case.gateway,
+        budget=replace(case.limits,case_token_cap=499_999))
     assert revised.run_id!=case.run_id
-    assert revised.task('discovery','001',payload)==[]
-    assert revised.stage_receipts[0]['reused_completed_task']
-    assert revised.stage_receipts[0]['donor_run_id']==case.run_id
+    with pytest.raises(ValueError,match='COMPLETED_TASK_WIRE_CONFIGURATION_CHANGED'):
+        revised.task('discovery','001',payload)
+    assert not revised.stage_receipts
     assert usage_totals(case.repository,patient_id='SCALE-07')['supplier_requests']==1
     case.repository.connection.execute('UPDATE model_invocations SET http_attempt_count=40')
     with pytest.raises(live.PilotBudgetStop,match='SUPPLIER_REQUEST_CAP'):

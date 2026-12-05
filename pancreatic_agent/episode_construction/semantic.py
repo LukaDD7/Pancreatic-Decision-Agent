@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class SemanticModel(BaseModel):
@@ -77,6 +77,26 @@ class DiscoveryStatement(SemanticModel):
     evidence_assertion: Literal[
         "POSITIVE", "NEGATIVE", "INDETERMINATE", "NOT_MENTIONED", "UNKNOWN"
     ] = "UNKNOWN"
+
+
+DiscoveryEventKindV12 = Literal[
+    *("CLINICAL_STATUS" if value == "CLINICAL_STATUS_CHANGE" else value for value in get_args(EventKind))
+]
+
+
+class DiscoveryStatementV12(SemanticModel):
+    statement: str = Field(min_length=1, description="简短、可独立核对的临床命题。")
+    event_kind: DiscoveryEventKindV12
+    scope: Literal["YES", "NO", "UNCERTAIN"]
+    citations: list[Citation] = Field(min_length=1)
+    reason: str = Field(default="", description="必要时简述判断理由。NO 必须说明依据。")
+    uncertainties: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def scope_basis(self):
+        if self.scope == "NO" and not self.reason.strip():
+            raise ValueError("EP12-F02: scope NO requires a basis")
+        return self
 
 
 class ClinicalContext(SemanticModel):

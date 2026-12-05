@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
 from . import PROTOCOL_VERSION, SCHEMA_VERSION
-from .semantic import CPAdjudication, DiscoveryStatement, Trigger
+from .semantic import CPAdjudication, DiscoveryStatement, DiscoveryStatementV12, Trigger
 
 
 def canonical(value: Any) -> str:
@@ -92,7 +92,10 @@ class SourceRecord(RuntimeModel):
     source_id: str
     source_version: str
     text: str
-    source_type: str = "UNKNOWN"
+    source_type: str = "UNKNOWN"  # Legacy serialized field with ambiguous semantics.
+    source_channel: str | None = None
+    clinical_source_type: str | None = None
+    source_title: str | None = None
     text_sha256: str | None = None
     authorized: bool = False
     authorization_basis: str = "MISSING"
@@ -101,6 +104,20 @@ class SourceRecord(RuntimeModel):
     )
     clocks: list[dict] = Field(default_factory=list)
     file_handle: str | None = None
+
+    def model_metadata(self, source_handle: str) -> dict:
+        metadata = {
+            "source_handle": source_handle,
+            "clinical_source_type": self.clinical_source_type,
+            "document_clock_hints": [
+                {"label": clock.get("field_label"), "value": clock["parsed_value"], "role": clock.get("role")}
+                for clock in self.clocks if clock.get("parsed_value")
+            ][:4],
+            "clock_meaning": "UNVERIFIED_DOCUMENT_CLOCKS_NOT_CLINICAL_AVAILABILITY",
+        }
+        if self.source_title:
+            metadata["source_title"] = self.source_title
+        return metadata
 
     @model_validator(mode="after")
     def source_contract(self):
@@ -125,7 +142,7 @@ class Receipt(RuntimeModel):
 class BoundStatement(RuntimeModel):
     event_id: str
     candidate_handle: str
-    semantic: DiscoveryStatement
+    semantic: DiscoveryStatement | DiscoveryStatementV12
     anchors: list[BoundAnchor]
     mechanical_receipt: Receipt
     input_occurrences: int = 1

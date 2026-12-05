@@ -8,6 +8,12 @@
 
 Phase A 交接入口为 `python -m pancreatic_agent.phase_a`：冻结四问输入与来源复核记录、离线校验、按指定模型独立复跑。克隆后的虚构示例、真实样本交接包使用方式、历史 Codex 复核执行过程与数据流转见 [Phase A 交接指南](docs/phase-a-handoff.md)。真实样本另以本地包交接，不进入公开仓库。
 
+## Episode Harness v1.2：CP Normalization
+
+v1.2 在既有 Domain Projection 槽中消费 Kimi 冻结的 CP Normalization v0.1.1 包，采用 DQ01–DQ14；研究 Scope 为非破坏性用途投影，CP 独立性、Episode、严格时间资格与材料投影各自判断。Transition 默认作为可选分析。历史 v1.1 默认入口与冻结产物保留。
+
+当前仅完成合成离线工程验证，v1.2 Live 入口限制为 `SYNTHETIC`。使用方式、完整回归结果及基线既有的 FHIR fixture 失败、Scope provisional 状态与 split 契约限制见 [架构映射](docs/episode-v1.2/architecture-map.md) 和 [迁移报告](docs/episode-v1.2/MIGRATION.md)。未执行真实患者模型调用或解除既有请求隔离。
+
 ## P2 Checkpoint 版本登记
 
 P2 版本、实现状态和证据入口统一登记于 [`config/p2_checkpoint_versions.json`](config/p2_checkpoint_versions.json)。

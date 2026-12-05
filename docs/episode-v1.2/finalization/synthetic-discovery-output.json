@@ -1,0 +1,17 @@
+{
+  "final": {
+    "items": [
+      {
+        "statement": "治疗后复评时，临床团队决定暂缓切除。",
+        "event_kind": "ACTUAL_DECISION",
+        "scope": "YES",
+        "citations": [
+          {
+            "source_handle": "S0001",
+            "quote": "治疗后复评，暂缓切除。"
+          }
+        ]
+      }
+    ]
+  }
+}

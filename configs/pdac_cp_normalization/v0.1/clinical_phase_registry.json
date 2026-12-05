@@ -1,0 +1,60 @@
+{
+  "version": "0.1.1",
+  "phases": [
+    {
+      "phase_id": "PH01",
+      "label": "Diagnosis and baseline staging",
+      "definition": "Diagnostic confirmation and initial local/distant staging."
+    },
+    {
+      "phase_id": "PH02",
+      "label": "Baseline resectability",
+      "definition": "Initial anatomical, biological and host-condition assessment."
+    },
+    {
+      "phase_id": "PH03",
+      "label": "Initial curative strategy",
+      "definition": "Initial pathway choice toward possible curative-intent resection."
+    },
+    {
+      "phase_id": "PH04",
+      "label": "Pre-NAT workup",
+      "definition": "Baseline workup/optimization before NAT; environment context."
+    },
+    {
+      "phase_id": "PH05",
+      "label": "During NAT",
+      "definition": "Treatment delivery, tolerability, complications and interval monitoring."
+    },
+    {
+      "phase_id": "PH06",
+      "label": "Post-NAT restaging",
+      "definition": "Post-treatment imaging, laboratory and clinical reassessment."
+    },
+    {
+      "phase_id": "PH07",
+      "label": "Preoperative readiness",
+      "definition": "Fitness, optimization and timing before planned surgery."
+    },
+    {
+      "phase_id": "PH08",
+      "label": "Operative exploration",
+      "definition": "Actual exploration and intraoperative findings."
+    },
+    {
+      "phase_id": "PH09",
+      "label": "Postoperative outcome",
+      "definition": "Resection pathology and outcome information."
+    },
+    {
+      "phase_id": "PH10",
+      "label": "Curative-intent reassessment",
+      "definition": "Explicit continue/terminate/reactivate decision."
+    },
+    {
+      "phase_id": "PH99",
+      "label": "Unknown",
+      "definition": "Phase cannot be reliably determined."
+    }
+  ]
+}

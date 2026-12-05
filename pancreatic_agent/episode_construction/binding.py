@@ -124,7 +124,7 @@ class SourceBinding:
 
     def model_sources(self) -> list[dict]:
         return [
-            {"source_handle": h, "evidence_summary": s.text}
+            {**s.model_metadata(h), "evidence_summary": s.text}
             for h, s in sorted(self.sources.items())
             if s.authorized
         ]

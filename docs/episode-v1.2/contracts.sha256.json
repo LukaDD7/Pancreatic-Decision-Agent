@@ -1,0 +1,131 @@
+{
+  "classification": "ENGINEERING",
+  "base_commit": "2f089a504c0dea16bb78df95aeb72d433d6a35d4",
+  "package_commit": "d58fa64ae133ef8fa4b4a9c88375586913c52e88",
+  "hash_encoding": "SHA256_UTF8_FILE_BYTES_OR_CANONICAL_JSON_AS_LABELED",
+  "canonical_package_assets": {
+    "configs/pdac_cp_normalization/v0.1/CONTRACT_AUDIT_v0.1.1.md": "d7df0b2fae23417233118e83e5a1c1b1d8a4d6a9411a7e9a7621425da997df0a",
+    "configs/pdac_cp_normalization/v0.1/CP_Normalization_Reference_Form_v0.1.1.docx": "bda8aa3c7f057bc591a5aee6bf18c107b82129850c09c9ae3870f4369714ba06",
+    "configs/pdac_cp_normalization/v0.1/KIMI_CODEX_HANDOFF.txt": "42d55c1f774f6e802e5e419ac1580600b449da0e4386312dce27b0833ff03a97",
+    "configs/pdac_cp_normalization/v0.1/PDAC_CP_Normalization_v0.1.1.zip": "02b371fca022be48f7611d6be058fe01d7bf58418fd4a88d53e469a01687215a",
+    "configs/pdac_cp_normalization/v0.1/README.txt": "7797638164c13b9c46b36a5ad2f92205f2a3d981e01cedd38eda53a39c9513f8",
+    "configs/pdac_cp_normalization/v0.1/clinical_phase_registry.json": "f48a17ed8a384d3a7e5a44733e91db71f76514f08989e21458e02c0237167c32",
+    "configs/pdac_cp_normalization/v0.1/cp_normalization_output.schema.json": "066605a88c061074aa69a5aeffff1348715b4ad53f821ed3a13a359f7174ec37",
+    "configs/pdac_cp_normalization/v0.1/cp_normalization_prompt.txt": "3402156f80cc978ac660b9f0dc12e64475c36d1f81b3023c47ea8166b9a6556a",
+    "configs/pdac_cp_normalization/v0.1/decision_question_registry.json": "8d376f160c96f93af5094d56f30a4338b84ba26b38b5009bd8afc73e1fe1f09d",
+    "configs/pdac_cp_normalization/v0.1/manifest.json": "7e321f9f843278d57ce8a8ec9984abe1e016044788c776301f3870efde0da923",
+    "configs/pdac_cp_normalization/v0.1/research_scope_profile_pdac_curative_resection_v0.1.1.json": "1ee822cb7b0d9e13d0e09848e4c3c43a97d3bb599cce4741c4d8964fcac81e29",
+    "configs/pdac_cp_normalization/v0.1/source_crosswalk.txt": "8c8d2c63b6dc4c68f7d0a714966ef99e77d3c93df37ab363fc530225dc4f66d7",
+    "configs/pdac_cp_normalization/v0.1/source_registry.json": "662c1bd0cf8f4731f8c84bc4423b4bb671709ce3927d29704d18e20dc3d00bf7",
+    "configs/pdac_cp_normalization/v0.1/validate_contract_assets.py": "3e93f36842f51a354121f3f03c4588a47f2f8527ba19853a5a12760ccf59dcd6",
+    "configs/pdac_cp_normalization/v0.1/validation_receipt.json": "678eb5449d7d9f55bdfa5705ed1221e6d3cbad606105f5bce0af2be25e6d4906"
+  },
+  "registry_asset_manifest_sha256": "5d8db4384c5ac29acd3349383d62f061bd447dc52a26e28d4a943d9574ac953d",
+  "active_scope_profile_sha256": "1ee822cb7b0d9e13d0e09848e4c3c43a97d3bb599cce4741c4d8964fcac81e29",
+  "normalization_transport_prompt_sha256": "e18cf268fa82234c794a11a16bc1b7db16605c84667c37048de97ab11dba07b1",
+  "new_schemas": {
+    "pancreatic_agent/episode_construction/schemas/v1.2/ConstructionInputV12.schema.json": {
+      "file_sha256": "4789bf3ba51e7a77a64096c9feee7e402bfc0eccd060fa70f36b75228533b1c0",
+      "request_schema_object_sha256": "ce1e51691c66760f60141a0158ab9b21fd00599289af861782d575c9aa4bc8a5"
+    },
+    "pancreatic_agent/episode_construction/schemas/v1.2/NormalizedOpportunity.schema.json": {
+      "file_sha256": "9bc4f645f0cb37f06b8c8643805ad8729f1695570cbe12577c1eb936ae192923",
+      "request_schema_object_sha256": "464e8e330ba083212730c4eb11bb9fa1fc6ab10d3e52efbcd677ec6b7c6c3e11"
+    },
+    "pancreatic_agent/episode_construction/schemas/v1.2/CPAdjudicationV12.schema.json": {
+      "file_sha256": "7ee129d06d8c0c801d4dd255374d60dd25b3ecc6a1c3d4700ace5874a5927815",
+      "request_schema_object_sha256": "6b7a39b2befd65e98fac37a1d64b7fdc9210ce3efbfac2fb277b1a36ba9a4948"
+    },
+    "pancreatic_agent/episode_construction/schemas/v1.2/CPNormalization.schema.json": {
+      "file_sha256": "066605a88c061074aa69a5aeffff1348715b4ad53f821ed3a13a359f7174ec37",
+      "request_schema_object_sha256": "afe2aef3be35414dfac854b5b14f213c13f2b487b41d11382dae7be57c45a48f"
+    }
+  },
+  "effective_prompts": {
+    "source-inventory": {
+      "skill_file_sha256": "174c19ece6b9c5ffe3743ec30a55c1b2848b81298856c1849eba2979a0046f75",
+      "effective_body_sha256": "9059c410e0a6118187d21b78615a9109b61e2fd04204b8fbf1e245db6d2793dd",
+      "injected_text_sha256": "2dcd473a56436c37226ea8e45dd1884b4e869876433a221ec7610b768b42008b"
+    },
+    "discovery": {
+      "skill_file_sha256": "5131a1815e073fd04ab099896501fc1c147182f2258b50285998acc6aab1ac7d",
+      "effective_body_sha256": "7535664b4910ba7d810a38906854b1965daea18367fa364429b9682b2df93dde",
+      "injected_text_sha256": "f74ac7894cbbaf51427bd7aa186f2a7b984e72a18e1cff450e20e0ef8989381a"
+    },
+    "domain-projection": {
+      "skill_file_sha256": "3fad1f1af2620b9bc36c47ca01f5e482e438f039f70a1bced306ed026a15c406",
+      "effective_body_sha256": "ba12aee92c0fce2d601c9490bb14dd97cb1f851ee1c084eb45d04cfb80d75917",
+      "injected_text_sha256": "0bf12bbca9bb468d7643be306ec2e9984f55412afabd18f7ab8d7f3e7d3ecfe0"
+    },
+    "cp-adjudication": {
+      "skill_file_sha256": "7c2432e7d85be7eeb67b81710cfee11bc4929ca2dc4d94c2a571cacbeb748786",
+      "effective_body_sha256": "7f8d68ef16748f4367b9f067ff80eef9f31da9c0f107cb9f6c3990db390a662f",
+      "injected_text_sha256": "2d7e61f7a8c06e02390b500d30504687526b360e99560ce82eec5d95ae3afc5a"
+    },
+    "episode-lifecycle": {
+      "skill_file_sha256": "854a2741ee3969a0b2acf2665db0f99e20a3ac1d1821d58ad8a1a355f79f6905",
+      "effective_body_sha256": "adc512c0680b55b2b9fed4214d02a475c1566374152f6f8afdaee20f4a1163df",
+      "injected_text_sha256": "565472a6c941e122f6595a4aa95f9695de1e8224531286d2039d23e507cb5330"
+    },
+    "transition": {
+      "skill_file_sha256": "af25e0c791a0e7e9ec79eacce87fd9bd9d96c581ee71a60372c82619611c4d81",
+      "effective_body_sha256": "0fabc5680435527e098b282a8db6a178c98ea421681aae5ac225bcc0506ff06e",
+      "injected_text_sha256": "bb9480f68a06f010a0faa603e2bbe911f00c7c70f94a8244ca10e1802942dade"
+    },
+    "temporal-eligibility": {
+      "skill_file_sha256": "777e68efa3aa9e8f89bd5bf5032841117a76e8e3bb581e85419c87464a895302",
+      "effective_body_sha256": "00d555d59ef45d774c5b365cd62944120ab44b14dbd0c91432b2b84b066ca8f3",
+      "injected_text_sha256": "5225689363f69060428f84872e2e791de6b54fbcec39412147386e28f345b805"
+    },
+    "research-material-projection": {
+      "skill_file_sha256": "ad122964807a763be91b8abeb7a8804f6c6ca9f43d044acae91f153811679564",
+      "effective_body_sha256": "6f9a38dc920084d77ad845c0b56e4489006c429fce3feec6f4c34d5cc21234a0",
+      "injected_text_sha256": "e40e1ecba702d1300d9e9e88630625e580339573c0f33dd1579f260931755108"
+    }
+  },
+  "historical_unchanged_sha256": {
+    "configs/pdac_decision_episode_rules.v1.1.json": "0d7f6cbd13aeeccc4f6d75fffad38cbe5ce89bcd20a61cb01cd1886aa021b059",
+    "pancreatic_agent/episode_construction/binding.py": "1c9ee9dc23f8700fca454068fefa21d2a992018d7b6ddc80d77d1bc6f7aabe0e",
+    "pancreatic_agent/episode_construction/history.py": "36a84b4047c7738c964a9122fd5f225e4783f00f752b7f5add80fb0de86ac1b4",
+    "pancreatic_agent/episode_construction/runtime.py": "c9663b5c520032c47119beff310a5eb11bfb575f1d6c1903f573305423e0d477",
+    "pancreatic_agent/episode_construction/schemas/BoundAnchor.schema.json": "77600ec408c43601867ed67456a2f6907e895c857ec8fa00642ba2b75d8ecadf",
+    "pancreatic_agent/episode_construction/schemas/BoundStatement.schema.json": "31bf886f1251946b8472de4e1e8f29cc4f0ebcad28f347e4be1979cc09abc592",
+    "pancreatic_agent/episode_construction/schemas/CPAdjudication.schema.json": "7000ccc7e810aff68db629634df237bef2a8381fc7f480ed4ae45693547226bb",
+    "pancreatic_agent/episode_construction/schemas/Citation.schema.json": "fd4569f17076e47f3ad3be80145692733d61db1a522df8026a6df7ca1abaaf6f",
+    "pancreatic_agent/episode_construction/schemas/ClinicalContext.schema.json": "abe782aff06edea5c4a89d0ed7035001376a1f8add7ac9addf2fe4a60cde70f3",
+    "pancreatic_agent/episode_construction/schemas/ConstructionInput.schema.json": "24963a80627db4f4c5f489ca35a9c0fa634a070ce0a9fc4f94319016c6f79d7d",
+    "pancreatic_agent/episode_construction/schemas/DecisionOpportunityTest.schema.json": "37eab630795d45efef37fe5517671359c425762f0e0a332ad7b4451383f63913",
+    "pancreatic_agent/episode_construction/schemas/DiscoveryStatement.schema.json": "4614960fdf32c03a4baee89c874eebce0109988a1546d18acc1b121147941a7e",
+    "pancreatic_agent/episode_construction/schemas/DomainProjection.schema.json": "a4e5ef9beb66620793d3c2c0e171c14775eba0158a96ddc42bd248895b8454bc",
+    "pancreatic_agent/episode_construction/schemas/LegacySeed.schema.json": "2b36dc5229c930b8a71aa66a3b5aabdcfed1aa0cc166fe8b389f2c3038fc5f80",
+    "pancreatic_agent/episode_construction/schemas/LifecycleProposal.schema.json": "7719c8151f03a3e2244d541cc80600ff9aa118ac9ec3deeec7c3d7492e0f2f26",
+    "pancreatic_agent/episode_construction/schemas/MaterialProposal.schema.json": "4d3c08341628baf7f87595acd6f1a275542df262de0b1ea2d20f17d929bd4c3c",
+    "pancreatic_agent/episode_construction/schemas/ModelCandidate.schema.json": "af9cfadb89d04c0197ba65f7cd8baf04ac33bcf8b807efdcfb945f7d8789c908",
+    "pancreatic_agent/episode_construction/schemas/Opportunity.schema.json": "b8acd7588cc1a801fc948a139627212125cf3be9baaafa239ee7f6cee68cdc65",
+    "pancreatic_agent/episode_construction/schemas/Receipt.schema.json": "04b1720106bb1ab22b50fe32b2087fed5c92e1f35f7ae096dedfb14d84096c16",
+    "pancreatic_agent/episode_construction/schemas/RecordedResponse.schema.json": "d403c91b6d3f2e43662d53eca934ad5c1fa864640fbc5bb7832b0b24624106a9",
+    "pancreatic_agent/episode_construction/schemas/RelationJudgment.schema.json": "981075dbc430641fe8c3de6f0b07e68de1f22a58b05f3fbcc4ab8d5f900c02a3",
+    "pancreatic_agent/episode_construction/schemas/RuleApplication.schema.json": "e16cfd288e8865204ecceb863ad6055b4f8c2e6c2f533cfe44fe56603094f6f5",
+    "pancreatic_agent/episode_construction/schemas/RuntimeModel.schema.json": "6df6eca2f157c8721792f1046aadb8944177b8f7ea05ed05e5cea998e55596c7",
+    "pancreatic_agent/episode_construction/schemas/SemanticModel.schema.json": "f3c52336427f6bfb97c7da2a552ceb9b05d7a38c41c8903d281e4d6e811203e8",
+    "pancreatic_agent/episode_construction/schemas/SourceInventoryAssessment.schema.json": "89a08f967bd3b6a3be4cee25b409ebdab6a7c635632813929f36b103fda7ec53",
+    "pancreatic_agent/episode_construction/schemas/SourceRecord.schema.json": "bda9132e6e0cffa3e5199ed6d2a670430ead506f01e8c27cd88e151bbfbe7b0a",
+    "pancreatic_agent/episode_construction/schemas/TemporalAssessment.schema.json": "4f0e44a01db34f25bb0cfa86c83fcd7e32dba5983904987ee7af0836ff450944",
+    "pancreatic_agent/episode_construction/schemas/TrackProposal.schema.json": "3104bce349718ecad54e6ba78933368853fe4253a9240c43241985db97af42ac",
+    "pancreatic_agent/episode_construction/schemas/Trigger.schema.json": "00bded7fef894943fb4d7165cf7c8222cf6931719f058c5c330ebbba2c3672cb",
+    "pancreatic_agent/episode_construction/schemas/VerifiedTime.schema.json": "f8fd906fb845e306c51955018f7a122438a224f5bc61326981d2f74a4f79a8a2",
+    "pancreatic_agent/episode_construction/semantic.py": "2c919535d3c3e05f18f609efb23899a000167ca738e93bda0518b162019d6c2e",
+    "pancreatic_agent/sequential/model_gateway.py": "371924b74e985bcc3d6b97f1dcc78e061fb490e9be1c881533971b95d345fcf5",
+    "scripts/cohort_construction/p2_checkpoint_harness/agent.py": "a259697deefc23cc98e7a103bc51b7c012838a594110138cd4bad1fd12b0ead1",
+    "scripts/cohort_construction/p2_checkpoint_harness/run_episode_live.py": "32b7a38d8b169c98317f353e09caebb8810bb98f271aed35e6e670371be16633",
+    "scripts/cohort_construction/p2_checkpoint_harness/session.py": "c3673f167345225eb78edcd8f93ed0cb910714751c7a11750e97443bda30061b",
+    "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1/cp-adjudication/SKILL.md": "968cedd2ad838813b9a7a33997b0fc950bbd845e7ed0121926eaf09a4258f237",
+    "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1/discovery/SKILL.md": "938961c2d7bfe12ab194f74fe129839a6852131db774a0618e967a6007b5de10",
+    "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1/domain-projection/SKILL.md": "bd7ae0bd469b4b9556c883ec6ea2eceef1c42234443e9950534ab80f9ef6b71e",
+    "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1/episode-lifecycle/SKILL.md": "0b86ce00459517fd2db514e8b83b5c581f8749495391ae3f6c123f7a85a2d292",
+    "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1/research-material-projection/SKILL.md": "41cfe48ed209b6eb6d0f33aeba110551387e7e59e05bd99acba3df29792a6b30",
+    "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1/source-inventory/SKILL.md": "1656db88aeb30e8ae86d0166de4cd64a0b928030d109bfa09b9f8949edca7766",
+    "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1/temporal-eligibility/SKILL.md": "81752c12ff1dd16b4fd2bf5dc42f0b660591db1e022472893d58d1149531c344",
+    "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.1/transition/SKILL.md": "c7afb11ceec5a7211640346b569bca7c07fefceecd3fd318508c903c761e3032"
+  }
+}
