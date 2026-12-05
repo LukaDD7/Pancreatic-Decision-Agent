@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -179,6 +180,74 @@ def test_development_reuse_and_rerun_use_only_compatible_outputs(development_cli
     assert len(adapter.calls) == 1
     assert json.loads((revised / "result.json").read_text())["reused_task_count"] == 0
     assert any("Synthetic edited instruction." in (m.content or "") for m in adapter.calls[0].messages)
+
+
+def test_development_recovers_valid_task_without_completed_stage_response(development_cli, tmp_path):
+    run, _, _ = development_cli
+    src, _ = run([
+        observation([DISCOVERY]), QUOTE_TOOL, observation([NORMALIZATION]),
+        observation([adjudication({"candidate_handle": "C0001"})]),
+    ], "--stop-after", "cp-adjudication")
+    interrupted = tmp_path / "interrupted-source"
+    shutil.copytree(src, interrupted)
+    responses = json.loads((interrupted / "responses.json").read_text())
+    (interrupted / "responses.json").write_text(json.dumps([
+        row for row in responses if row["stage"] != "cp-adjudication"
+    ]))
+    (interrupted / "result.json").unlink()
+
+    recovered, adapter = run([], "--reuse-from", str(interrupted),
+        "--rerun-from", "cp-adjudication", "--stop-after", "cp-adjudication")
+    result = json.loads((recovered / "result.json").read_text())
+    assert result["reused_task_count"] == 3
+    assert result["real_model_requests"] == len(adapter.calls) == 0
+    task = json.loads((recovered / "tasks/cp-adjudication-001.json").read_text())
+    assert task["receipt"]["observed_use"] == "REUSED_COMPLETED_TASK"
+    assert task["receipt"]["reused_from"]["experiment"] == str(interrupted)
+    response = next(row for row in json.loads((recovered / "responses.json").read_text())
+        if row["stage"] == "cp-adjudication")
+    assert all(Path(call["request_file"]).is_relative_to(interrupted) for call in response["source_calls"])
+    assert all(Path(call["result_file"]).is_file() for call in response["source_calls"])
+
+    ledger = [json.loads(line) for line in (interrupted / "calls.jsonl").read_text().splitlines()]
+    ledger[-1]["status"] = "EXTERNAL_OUTCOME_UNKNOWN"
+    (interrupted / "calls.jsonl").write_text("".join(json.dumps(row) + "\n" for row in ledger))
+    request = json.loads((interrupted / response["source_calls"][0]["request_file"]).read_text())
+    standalone = SimpleNamespace(reuse_from=interrupted, model="synthetic-model",
+        gateway=SimpleNamespace(provider_profile=request["provider_profile"]))
+    with pytest.raises(ValueError, match="unresolved"):
+        live.LiveCase._standalone_task_calls(standalone, task["receipt"], "cp-adjudication", "001")
+
+
+def test_development_recovery_does_not_redispatch_source_unknown(development_cli, tmp_path):
+    run, _, _ = development_cli
+    src, _ = run([observation([DISCOVERY])], "--stop-after", "discovery")
+    interrupted = tmp_path / "unknown-source"
+    shutil.copytree(src, interrupted)
+    (interrupted / "tasks/discovery-001.json").unlink()
+    (interrupted / "result.json").unlink()
+    with (interrupted / "calls.jsonl").open("a") as stream:
+        stream.write(json.dumps({"stage": "discovery", "unit": "001",
+            "request_id": "EP12-synthetic-unknown", "invocation_id": "INV-synthetic-unknown",
+            "status": "EXTERNAL_OUTCOME_UNKNOWN"}) + "\n")
+
+    recovered, adapter = run([], "--reuse-from", str(interrupted),
+        "--rerun-from", "discovery", "--stop-after", "discovery", expected_status=2)
+    failure = json.loads((recovered / "failure.json").read_text())
+    assert failure["error_type"] == "ModelInvocationUnresolved"
+    assert failure["error"] == "SOURCE_TASK_EXTERNAL_OUTCOME_UNKNOWN_NO_REDISPATCH"
+    assert len(adapter.calls) == 0
+    assert failure["usage"]["supplier_requests"] == 0
+    quarantine = json.loads((recovered / "recovery_quarantine.json").read_text())
+    assert quarantine["invocations"][0]["invocation_id"] == "INV-synthetic-unknown"
+
+    inherited, adapter = run([], "--reuse-from", str(recovered),
+        "--rerun-from", "discovery", "--stop-after", "discovery", expected_status=2)
+    inherited_failure = json.loads((inherited / "failure.json").read_text())
+    assert inherited_failure["error"] == "SOURCE_TASK_EXTERNAL_OUTCOME_UNKNOWN_NO_REDISPATCH"
+    assert len(adapter.calls) == 0
+    inherited_quarantine = json.loads((inherited / "recovery_quarantine.json").read_text())
+    assert inherited_quarantine["invocations"][0]["request_id"] == "EP12-synthetic-unknown"
 
 
 def test_development_reuse_separates_code_provenance_from_task_compatibility():

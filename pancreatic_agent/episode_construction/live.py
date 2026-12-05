@@ -633,13 +633,42 @@ class LiveCase:
         self.reuse_config = None
         self.reuse_responses = {}
         self.reused_calls = {}
+        self.reuse_unresolved = set()
         if self.reuse_from:
             try:
                 previous = json.loads((self.reuse_from / "run_config.json").read_text())
                 if not _development_reuse_config_compatible(previous, config):
                     raise ValueError("Configuration changed")
-                values = json.loads((self.reuse_from / "responses.json").read_text())
+                responses_path = self.reuse_from / "responses.json"
+                values = json.loads(responses_path.read_text()) if responses_path.is_file() else []
                 self.reuse_responses = {row.stage: row for row in map(RecordedResponse.model_validate, values)}
+                unresolved = []
+                quarantine_path = self.reuse_from / "recovery_quarantine.json"
+                if quarantine_path.is_file():
+                    quarantine = json.loads(quarantine_path.read_text())
+                    if quarantine.get("format") != "EPISODE_RECOVERY_QUARANTINE_V1":
+                        raise ValueError("Unknown recovery quarantine format")
+                    unresolved.extend(quarantine["invocations"])
+                calls_path = self.reuse_from / "calls.jsonl"
+                if calls_path.is_file():
+                    unresolved.extend(
+                        call for line in calls_path.read_text().splitlines()
+                        for call in [json.loads(line)]
+                        if call.get("status") in {"IN_FLIGHT", "EXTERNAL_OUTCOME_UNKNOWN"}
+                    )
+                by_invocation = {}
+                for call in unresolved:
+                    previous_call = by_invocation.get(call["invocation_id"])
+                    if previous_call is not None and canonical(previous_call) != canonical(call):
+                        raise ValueError("Ambiguous recovery quarantine")
+                    by_invocation[call["invocation_id"]] = call
+                unresolved = list(by_invocation.values())
+                self.reuse_unresolved = {(call["stage"], call["unit"]) for call in unresolved}
+                if unresolved:
+                    save_json(self.out / "recovery_quarantine.json", {
+                        "format": "EPISODE_RECOVERY_QUARANTINE_V1",
+                        "source_experiment": str(self.reuse_from), "invocations": unresolved,
+                    })
                 self.reuse_config = digest(previous)
             except (OSError, ValueError, AttributeError, TypeError):
                 print("Reuse skipped (incompatible configuration or missing completed stages).", flush=True)
@@ -662,22 +691,94 @@ class LiveCase:
         for i,c in enumerate(self.result["opportunities"],1):self.handles[c["candidate_handle"]]="C%04d"%i
         return self.result
 
+    def _standalone_task_calls(self, receipt, stage, unit):
+        request_ids = set(receipt["request_ids"])
+        if not request_ids:
+            raise ValueError("Completed task has no source requests")
+        origin = receipt.get("reused_from")
+        source_root = Path(origin["experiment"]) if origin else self.reuse_from
+        origin_run_id = origin["run_id"] if origin else receipt["run_id"]
+        origin_config = json.loads((source_root / "run_config.json").read_text())
+        origin_config_hash = digest(origin_config)
+        origin_lineage = json.loads((source_root / "run_lineage" / (origin_config_hash + ".json")).read_text())
+        if origin_lineage["run_id"] != origin_run_id or origin_lineage["config_sha256"] != origin_config_hash:
+            raise ValueError("Original task producer lineage is incompatible")
+        ledger = [json.loads(line) for line in (source_root / "calls.jsonl").read_text().splitlines()]
+        selected = [call for call in ledger if call.get("request_id") in request_ids]
+        if len(selected) != len(request_ids):
+            raise ValueError("Task request ledger is incomplete or ambiguous")
+        calls = {}
+        for call in selected:
+            request_id = call["request_id"]
+            if (
+                call.get("run_id") != origin_run_id
+                or call.get("stage") != stage or call.get("unit") != unit
+                or call.get("status") not in {"SUCCESS", "PARSE_ERROR"}
+                or call.get("model") != self.model
+            ):
+                raise ValueError("Task source call is unresolved or outside the recovered task")
+            matches = []
+            for path in (source_root / "requests").glob("*.request.json"):
+                request = json.loads(path.read_text())
+                if request["request"].get("request_id") == request_id:
+                    matches.append((path, request))
+            if len(matches) != 1:
+                raise ValueError("Task request reference is missing or ambiguous")
+            request_path, request = matches[0]
+            result_path = request_path.with_name(request_path.name.replace(".request.json", ".result.json"))
+            result = json.loads(result_path.read_text())
+            model_request = ModelRequest.model_validate_json(canonical(request["request"]), strict=True)
+            model_result = ModelCallResult.model_validate_json(canonical(result), strict=True)
+            request_hash = digest(model_request.model_dump(mode="json"))
+            raw = model_result.raw_content
+            if (
+                request.get("stage") != stage or request.get("unit") != unit
+                or request.get("provider_profile") != self.gateway.provider_profile
+                or request.get("config_hash") != origin_config_hash
+                or request.get("request_sha256") != request_hash
+                or call.get("request_sha256") != request_hash or model_result.request_sha256 != request_hash
+                or request.get("prompt_sha256") != digest([m.model_dump(mode="json", exclude_none=True) for m in model_request.messages])
+                or call.get("prompt_sha256") != request["prompt_sha256"]
+                or model_result.request_id != request_id or model_result.invocation_id != call.get("invocation_id")
+                or model_result.status != call["status"]
+                or model_result.usage.model_dump(mode="json") != call.get("usage")
+                or [a.model_dump(mode="json") for a in model_result.attempts] != call.get("attempts")
+                or model_result.raw_content_sha256 != call.get("raw_response_sha256")
+                or (raw is not None and hashlib.sha256(raw.encode("utf-8")).hexdigest() != model_result.raw_content_sha256)
+            ):
+                raise ValueError("Task request/response integrity check failed")
+            calls[request_id] = {**call, "request_file": str(request_path), "result_file": str(result_path)}
+        return calls
+
     def _reuse_task(self, stage, unit, task_path, key, local, schema):
-        """Reuse a validated task only when its source experiment completed the stage."""
+        """Reuse a validated task, with strict standalone recovery if its stage was interrupted."""
         response = self.reuse_responses.get(stage)
-        if response is None or DEVELOPMENT_STAGES.index(stage) >= self.reuse_before:
+        stage_index = DEVELOPMENT_STAGES.index(stage)
+        if stage_index > self.reuse_before or (response is not None and stage_index == self.reuse_before):
             return None
         try:
             previous = json.loads((self.reuse_from / "tasks" / task_path.name).read_text())
             receipt = previous["receipt"]
             items = previous["items"]
-            if (
+            if response is not None and (
                 response.origin != "LIVE_MODEL"
                 or response.representation != "ADAPTER_NORMALIZED_STAGE_ITEMS"
                 or receipt["run_id"] != response.run_id
-                or receipt["config_sha256"] != self.reuse_config
+            ):
+                raise ValueError("Task stage response is incompatible")
+            if response is None:
+                lineage = json.loads((self.reuse_from / "run_lineage" / (receipt["config_sha256"] + ".json")).read_text())
+                if (
+                    lineage["run_id"] != receipt["run_id"]
+                    or lineage["config_sha256"] != receipt["config_sha256"]
+                    or lineage["source_scope_sha256"] != self.source_scope_hash
+                ):
+                    raise ValueError("Standalone task lineage is incompatible")
+            if (
+                receipt["config_sha256"] != self.reuse_config
                 or receipt["source_scope_sha256"] != self.source_scope_hash
                 or receipt["stage"] != stage or receipt["unit"] != unit
+                or receipt.get("stop") != "answered"
                 or receipt["task_input_sha256"] != key or previous["task_input_sha256"] != key
                 or receipt["schema_sha256"] != digest(schema.model_json_schema())
                 or any(receipt.get(k) != local[k] for k in ("skill_sha256", "prompt_sha256"))
@@ -686,12 +787,15 @@ class LiveCase:
             ):
                 raise ValueError("Task inputs or output changed")
             request_ids = set(receipt["request_ids"])
-            calls = {
-                call["request_id"]: {**call, **{
-                    key: str(self.reuse_from / call[key]) for key in ("request_file", "result_file")
-                }}
-                for call in response.source_calls if call["request_id"] in request_ids
-            }
+            if response is None:
+                calls = self._standalone_task_calls(receipt, stage, unit)
+            else:
+                calls = {
+                    call["request_id"]: {**call, **{
+                        key: str(self.reuse_from / call[key]) for key in ("request_file", "result_file")
+                    }}
+                    for call in response.source_calls if call["request_id"] in request_ids
+                }
             if not request_ids or calls.keys() != request_ids or any(
                 not Path(call[key]).is_file()
                 for call in calls.values() for key in ("request_file", "result_file")
@@ -728,11 +832,15 @@ class LiveCase:
             self.normalization_evidence.update(evidence)
             save_json(self.out / "normalization_evidence.json", self.normalization_evidence)
         self.reused_calls.update(calls)
+        original_producer = receipt.get("reused_from") or {
+            "run_id": response.run_id if response is not None else receipt["run_id"],
+            "experiment": str(self.reuse_from),
+        }
         receipt = {
             **receipt, "run_id": self.run_id, "config_sha256": self.config_hash,
             "loaded": False, "injected": False, "request_after_load": False,
             "observed_use": "REUSED_COMPLETED_TASK",
-            "reused_from": {"run_id": response.run_id, "experiment": str(self.reuse_from)},
+            "reused_from": original_producer,
         }
         self.stage_receipts.append(receipt)
         self.invalid.extend(invalid)
@@ -783,10 +891,12 @@ class LiveCase:
             self.stage_receipts.append(receipt)
             self.invalid.extend(value.get("invalid",[]))
             return value["items"]
-        if self.reuse_responses:
+        if self.reuse_from and self.reuse_config is not None:
             reused = self._reuse_task(stage, unit, task_path, key, local, schema)
             if reused is not None:
                 return reused
+        if self.reuse_config is not None and (stage, unit) in self.reuse_unresolved:
+            raise ModelInvocationUnresolved("SOURCE_TASK_EXTERNAL_OUTCOME_UNKNOWN_NO_REDISPATCH")
         self.transport.stage,self.transport.unit=stage,unit
         actual=self.usage()
         self.harness.case_budget.spent_requests=actual["supplier_requests"]

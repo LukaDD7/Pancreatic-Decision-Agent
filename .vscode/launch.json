@@ -30,9 +30,10 @@
       "justMyCode": false,
       "args": [
           "--patient", "SCALE-01",
-          "--reuse-from", "${workspaceFolder}/private/episode-harness-dev/SCALE-01-mfv7011z",
+          "--reuse-from", "${workspaceFolder}/private/episode-harness-dev/SCALE-01-fuuazemf",
           "--rerun-from", "cp-adjudication",
           "--enable-transition",
+          "--stop-after", "research-material-projection",
           "--max-output-tokens", "40000",
           "--output", "${workspaceFolder}/private/episode-harness-dev"
       ]
