@@ -18,7 +18,7 @@
       ]
     },
     {
-      "name": "PDAC Episode · 选择病例和停止阶段",
+      "name": "PDAC Episode · SCALE-01 到 CP（Boyu GLM-5.3）",
       "type": "debugpy",
       "request": "launch",
       "module": "scripts.cohort_construction.p2_checkpoint_harness.run_episode_live",
@@ -29,13 +29,13 @@
       "console": "integratedTerminal",
       "justMyCode": false,
       "args": [
-          "--patient", "SCALE-01",
-          "--reuse-from", "${workspaceFolder}/private/episode-harness-dev/SCALE-01-fuuazemf",
-          "--rerun-from", "cp-adjudication",
-          "--enable-transition",
-          "--stop-after", "research-material-projection",
-          "--max-output-tokens", "40000",
-          "--output", "${workspaceFolder}/private/episode-harness-dev"
+        "--patient", "SCALE-01",
+        "--model", "z-ai/glm-5.3",
+        "--stop-after", "cp-adjudication",
+        "--max-output-tokens", "40000",
+        "--timeout-seconds", "300",
+        "--max-steps-per-turn", "24",
+        "--output", "${workspaceFolder}/private/episode-harness-dev"
       ]
     }
   ],

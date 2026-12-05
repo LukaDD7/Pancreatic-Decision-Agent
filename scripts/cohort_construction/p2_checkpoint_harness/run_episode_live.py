@@ -113,6 +113,7 @@ def run_development(args):
             development=True, budget=budget, enable_transition_analysis=enable_transition,
             reuse_from=args.reuse_from, rerun_from=args.rerun_from,
             timeout_seconds=args.timeout_seconds or 240.0,
+            max_steps_per_turn=args.max_steps_per_turn,
         )
         result = case.run(stop_after=args.stop_after)
         print(alias, "COMPLETED", result["completed_through"], flush=True)
@@ -149,6 +150,8 @@ def main(argv=None):
     parser.add_argument("--context-window", type=int, help="Context window of the selected model in tokens")
     parser.add_argument("--max-output-tokens", type=int, help="Maximum generated tokens per request")
     parser.add_argument("--timeout-seconds", type=float, help="HTTP timeout per attempt (default: 240)")
+    parser.add_argument("--max-steps-per-turn", type=int,
+                        help="Optional development tool-step cap per Agent turn (default: 12)")
     parser.add_argument("--max-total-tokens", type=int, help="Optional cumulative token cap for this experiment")
     parser.add_argument("--max-requests", type=int, help="Optional HTTP attempt cap for this experiment")
     parser.add_argument("--enable-transition", action="store_true", help="Include Transition analysis")
@@ -184,6 +187,8 @@ def main(argv=None):
             not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0
         ):
             parser.error("--timeout-seconds must be positive and finite")
+        if args.max_steps_per_turn is not None and args.max_steps_per_turn < 1:
+            parser.error("--max-steps-per-turn must be positive")
         return run_development(args)
     if args.package is None:
         parser.error("--package is required for the historical Pilot")
@@ -191,7 +196,7 @@ def main(argv=None):
         parser.error("Unsupported historical Pilot stop stage")
     if args.enable_transition or any(value is not None for value in (
         args.model, args.context_window, args.max_output_tokens, args.timeout_seconds,
-        args.max_total_tokens, args.max_requests, args.reuse_from, args.rerun_from,
+        args.max_steps_per_turn, args.max_total_tokens, args.max_requests, args.reuse_from, args.rerun_from,
     )):
         parser.error("Development options require --patient")
     return run_pilot(args)

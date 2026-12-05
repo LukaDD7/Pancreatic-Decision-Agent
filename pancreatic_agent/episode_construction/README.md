@@ -28,9 +28,9 @@ PYTHONPATH="$PWD" .venv/bin/python -m scripts.cohort_construction.p2_checkpoint_
 
 修改 Skill、Prompt、Schema 或 Runtime 后，重跑第一条命令即可启动独立实验。提供 `--reuse-from` 时，程序检查开发实验的任务输入、Skill、Prompt、Schema、来源和配置，并记录复用任务及原始请求和响应的位置。不兼容的阶段会重新执行。用 `--stop-after source-preparation` 可只检查来源准备。Source Inventory、时间资格模型评估和材料提议可作为额外停止阶段。指定 `--enable-transition` 或 `--stop-after transition` 可运行 Transition。
 
-累计上限默认留空。可用 `--max-requests`、`--max-total-tokens` 为本次实验设置限制。单次请求保留上下文窗口、输出和超时限制，可用 `--context-window`、`--max-output-tokens`、`--timeout-seconds` 调整。网关对可重试的供应商错误最多再试一次。外部调用结果未知时，本次运行保留日志和已完成产物，未知用量记为 `null`。
+累计上限默认留空。可用 `--max-requests`、`--max-total-tokens` 为本次实验设置限制。单次请求保留上下文窗口、输出和超时限制，可用 `--context-window`、`--max-output-tokens`、`--timeout-seconds` 调整；开发实验可用 `--max-steps-per-turn` 显式放宽单轮工具步数。网关对可重试的供应商错误最多再试一次。外部调用结果未知时，本次运行保留日志和已完成产物，未知用量记为 `null`。
 
-在 VSCode 打开开发工作树，选择 **PDAC Episode · SCALE-01 到 Lifecycle** 或 **PDAC Episode · 选择病例和停止阶段**。先在 `GatewayTransport.complete` 调用 `gateway.invoke` 的一行打断点，按 F5 后可展开 `wire_messages`。仅检查 Discovery 首个批次时，使用条件 `self.stage == "discovery" and self.unit == "001"`。[launch.json](../../.vscode/launch.json)
+在 VSCode 打开开发工作树，选择 **PDAC Episode · SCALE-01 到 Lifecycle** 或 **PDAC Episode · SCALE-01 到 CP（Boyu GLM-5.3）**。先在 `GatewayTransport.complete` 调用 `gateway.invoke` 的一行打断点，按 F5 后可展开 `wire_messages`。仅检查 Discovery 首个批次时，使用条件 `self.stage == "discovery" and self.unit == "001"`。[launch.json](../../.vscode/launch.json)
 
 | 位置 | 在断点观察 |
 | --- | --- |

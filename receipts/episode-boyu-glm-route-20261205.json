@@ -1,0 +1,85 @@
+{
+  "format": "episode-boyu-model-route-receipt-1.0",
+  "date": "2026-12-05",
+  "status": "GLM_ALIAS_PASSED_SYNTHETIC_ROUTE_PROBE_REAL_CASE_PENDING_USER_DEBUG",
+  "clinical_content_in_probe": false,
+  "clinical_prompt_or_schema_changed": false,
+  "cp_skill_change_included": false,
+  "model_list": {
+    "provider": "boyu",
+    "endpoint": "/models",
+    "status": "SUCCESS",
+    "private_receipt": "private/episode-harness-dev/model-route-diagnostics/01-model-list.json"
+  },
+  "probe_contract": {
+    "private_script": "private/episode-harness-dev/model-route-diagnostics/probe_agent_route.py",
+    "initial_user_characters": 79278,
+    "response_mode": "JSON_OBJECT",
+    "json_tool_protocol": true,
+    "continuous_tool_rounds": 2,
+    "explicit_local_format_repair": true,
+    "second_turn_after_repair": true,
+    "fresh_http_client_per_request": true,
+    "max_output_tokens": 40000,
+    "timeout_seconds": 240,
+    "unknown_invocation_redispatch": false
+  },
+  "results": [
+    {
+      "model": "deepseek/deepseek-flash",
+      "private_receipt": "private/episode-harness-dev/model-route-diagnostics/06-boyu-deepseek-deepseek-flash.json",
+      "status": "STOPPED_NO_REDISPATCH",
+      "completed_requests": 0,
+      "terminal_status": "EXTERNAL_OUTCOME_UNKNOWN",
+      "exception_chain": ["APIConnectionError", "ConnectError", "SSLEOFError"],
+      "ssl_errno": 8,
+      "latency_seconds": 3.547497
+    },
+    {
+      "model": "glm-5.3",
+      "private_receipt": "private/episode-harness-dev/model-route-diagnostics/07-boyu-glm-5.3.json",
+      "status": "FAILED",
+      "terminal_status": "FAILED",
+      "http_status": 403,
+      "exception_type": "PermissionDeniedError",
+      "outcome_unknown": false,
+      "latency_seconds": 3.117272
+    },
+    {
+      "model": "z-ai/glm-5.3",
+      "response_model": "glm-5.3",
+      "private_receipt": "private/episode-harness-dev/model-route-diagnostics/08-boyu-z-ai-glm-5.3.json",
+      "status": "COMPLETED_ALL_REQUESTS",
+      "successful_requests": 5,
+      "prompt_tokens_range": [38884, 39462],
+      "total_reported_tokens": 197297,
+      "all_responses_strict_json": true,
+      "continuous_tools_passed": true,
+      "local_repair_passed": true,
+      "second_turn_passed": true,
+      "real_case_completed": false
+    }
+  ],
+  "implementation": {
+    "provider_default": "boyu",
+    "provider_fallback_added": false,
+    "launch_model": "z-ai/glm-5.3",
+    "launch_stop_after": "cp-adjudication",
+    "max_output_tokens": 40000,
+    "timeout_seconds": 300,
+    "max_steps_per_turn": 24,
+    "cumulative_request_and_token_caps": null,
+    "previous_model_outputs_reused": false
+  },
+  "verification": {
+    "targeted_tests_passed": 49,
+    "full_pytest_command": ".venv/bin/python -m pytest tests -q",
+    "full_pytest_passed": 615,
+    "git_diff_check": "PASS"
+  },
+  "remaining": [
+    "The selected GLM alias has passed the synthetic route probe but has not yet completed the real SCALE-01 CP Adjudication run.",
+    "The real run is intentionally left for the user's VSCode Debug session.",
+    "A successful route probe is not evidence of clinical correctness or a clinical reference."
+  ]
+}

@@ -473,7 +473,8 @@ class LiveCase:
         protocol="1.1", data_origin="HISTORICAL_REAL_CLINICAL", enable_transition_analysis=False,
         budget: EpisodeBudget | None = None,
         pilot_authorization: EpisodePilotAuthorization | None = None,
-        development=False, reuse_from=None, rerun_from=None, timeout_seconds=240.0):
+        development=False, reuse_from=None, rerun_from=None, timeout_seconds=240.0,
+        max_steps_per_turn=None):
         if protocol not in {"1.1", "1.2"}:
             raise ValueError("UNKNOWN_EPISODE_PROTOCOL")
         self.development = development
@@ -492,6 +493,8 @@ class LiveCase:
                 raise ValueError("DEVELOPMENT_SOURCE_DELIVERY_MISMATCH")
             if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
                 raise ValueError("INVALID_MODEL_REQUEST_TIMEOUT")
+            if max_steps_per_turn is not None and (type(max_steps_per_turn) is not int or max_steps_per_turn < 1):
+                raise ValueError("INVALID_AGENT_STEP_CAP")
         if not development and self.normalization and usage_totals(repository, patient_id=alias)["unknown_usage_invocations"]:
             raise ModelInvocationUnresolved("QUARANTINED_PATIENT_NO_REPLACEMENT_RUN")
         real_pilot = not development and self.normalization and data_origin != "SYNTHETIC"
@@ -557,6 +560,8 @@ class LiveCase:
                 http_max_attempts=gateway.max_attempts,
                 source_delivery_sha256=ingress.get("delivery_file_sha256"),
             )
+            if max_steps_per_turn is not None:
+                config["max_steps_per_turn"] = max_steps_per_turn
             dev_sources = [
                 *sorted((self.root / "pancreatic_agent/episode_construction").glob("*.py")),
                 *(self.root / path for path in (
@@ -622,7 +627,7 @@ class LiveCase:
             development=development,timeout_seconds=timeout_seconds)
         harness_config=HarnessConfig(context_window=budget.effective_request_tokens,output_reservation=budget.max_output_tokens,
             headroom_tokens=budget.headroom_tokens,max_requests=budget.case_request_cap,max_total_tokens=budget.case_token_cap,
-            max_steps_per_turn=12,max_inline_tool_tokens=budget.max_inline_tool_tokens)
+            max_steps_per_turn=12 if max_steps_per_turn is None else max_steps_per_turn,max_inline_tool_tokens=budget.max_inline_tool_tokens)
         self.harness=Harness(case_id=alias,run_dir=self.out/"harness",cache_dir=self.out/"unused-cache",
             transport=self.transport,config=harness_config,skills_dirs=[self.registry.skills_root])
         self.harness.case_budget=GatewayLedgerBudget(**dataclasses.asdict(self.harness.case_budget))

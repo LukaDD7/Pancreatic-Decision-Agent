@@ -62,10 +62,11 @@ def development_cli(tmp_path, monkeypatch):
         "byte_size": delivery.stat().st_size,
         "sha256": hashlib.sha256(delivery.read_bytes()).hexdigest(),
     }]}))
-    monkeypatch.setattr(cli, "load_boyu_settings", lambda **kwargs: SimpleNamespace(
+    settings = SimpleNamespace(
         api_key="SYNTHETIC", chat_completions_url="https://example.invalid/v1/chat/completions",
         thinking=None, model="synthetic-model",
-    ))
+    )
+    monkeypatch.setattr(cli, "load_boyu_settings", lambda **kwargs: settings)
     output = tmp_path / "experiments"
     output.mkdir()
 
@@ -113,6 +114,20 @@ def test_independent_development_ignores_historical_unknown(development_cli, tmp
     assert call["status"] == "EXTERNAL_OUTCOME_UNKNOWN"
     assert call["usage"]["total_tokens"] is None
     assert len(adapter.calls) == 1
+
+
+def test_development_explicit_model_and_step_cap_are_audited(development_cli):
+    run, _, _ = development_cli
+    experiment, adapter = run(
+        [observation([DISCOVERY])], "--model", "z-ai/glm-5.3",
+        "--max-steps-per-turn", "24", "--stop-after", "discovery",
+    )
+    call = json.loads((experiment / "calls.jsonl").read_text())
+    config = json.loads((experiment / "run_config.json").read_text())
+    assert len(adapter.calls) == 1
+    assert call["provider"] == "boyu"
+    assert call["model"] == config["model"] == "z-ai/glm-5.3"
+    assert config["max_steps_per_turn"] == 24
 
 
 @pytest.mark.parametrize("stage, requests", [
