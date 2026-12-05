@@ -1,0 +1,19 @@
+{
+  "version": "1f0a4f6ce4614800",
+  "bundle": {
+    "memory": {
+      "max_facts": 18,
+      "memory_bytes": 6500,
+      "policy_text": "保留重要历史、病灶对象、治疗阶段、冲突、未知与来源；不要只保留最新一条报告。"
+    },
+    "skills": {
+      "update_state": "事实用精确短引文；阴性取样、未提及和排除疾病分别记录。",
+      "detect_cp": "依据真实问题变化判断CP，重复方案/普通检验不自动新增。",
+      "next_action": "找出阻断下一步骤的关键问题，给最小充分动作和结果分支；充分时允许推进。"
+    },
+    "experiences": []
+  },
+  "bundle_sha256": "1f0a4f6ce4614800288113dfb16b2d52c8ef995137e0b881fa310279b9cb144a",
+  "parent": null,
+  "kind": "seed"
+}

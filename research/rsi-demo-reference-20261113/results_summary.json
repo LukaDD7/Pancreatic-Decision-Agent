@@ -1,0 +1,95 @@
+{
+  "scope": "External development observations, separate from upstream experiments",
+  "comparisons": 3,
+  "distinct_development_patients": 2,
+  "results": [
+    {
+      "comparison": "A",
+      "actor": "qwen3.8-flash",
+      "judge": "gpt-6.1-sol",
+      "version": "1428ed405c3edb15",
+      "grades": [
+        {
+          "dimension": "SD",
+          "before": "met",
+          "after": "met"
+        },
+        {
+          "dimension": "DQ",
+          "before": "partial",
+          "after": "met"
+        },
+        {
+          "dimension": "EF",
+          "before": "met",
+          "after": "met"
+        }
+      ]
+    },
+    {
+      "comparison": "B",
+      "actor": "qwen3.8-flash",
+      "judge": "gpt-6.1-sol",
+      "version": "0e84c3fcae2454fb",
+      "grades": [
+        {
+          "dimension": "SD",
+          "before": "partial",
+          "after": "met"
+        },
+        {
+          "dimension": "DQ",
+          "before": "partial",
+          "after": "partial"
+        },
+        {
+          "dimension": "EF",
+          "before": "not_met",
+          "after": "met"
+        }
+      ]
+    },
+    {
+      "comparison": "C",
+      "actor": "qwen3.8-flash",
+      "judge": "gpt-6.1-sol",
+      "version": "1428ed405c3edb15",
+      "grades": [
+        {
+          "dimension": "SD",
+          "before": "met",
+          "after": "met"
+        },
+        {
+          "dimension": "DQ",
+          "before": "partial",
+          "after": "met"
+        },
+        {
+          "dimension": "EF",
+          "before": "met",
+          "after": "met"
+        }
+      ]
+    }
+  ],
+  "runtime_revision": 7,
+  "main_comparison_writer_output_tokens": 6400,
+  "main_comparison_memory_bytes": 6500,
+  "main_comparison_batches_per_arm": 33,
+  "clinical_judge_calibration": "six simple source-fact checks",
+  "clinical_expert_adjudication": "pending",
+  "version_state": "S0 retained; local gains separately archived",
+  "candidate_capacity_event": {
+    "batch": 25,
+    "completed_batches": 24,
+    "limit_bytes": 6500,
+    "retry_bytes": [
+      6514,
+      8090,
+      6806,
+      6806
+    ]
+  },
+  "report_source_sha256": "4c653e2d5c800dbef0d333eabac401849076a67f68093df82c6b544c07984f8a"
+}
