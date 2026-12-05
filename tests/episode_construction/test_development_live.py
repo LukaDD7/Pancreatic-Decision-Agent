@@ -1,11 +1,14 @@
 """Short offline checks of the single-case development entry point."""
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
 
+import httpx
+import openai
 import pytest
 
 from pancreatic_agent.episode_construction import live
@@ -45,8 +48,27 @@ LIFECYCLE = {
 }
 
 
+class FixtureAdapter(StaticProviderAdapter):
+    async def aclose(self):
+        pass
+
+
 @pytest.fixture
-def development_cli(tmp_path, monkeypatch):
+def retry_delays(monkeypatch):
+    delays = []
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    def gateway(*args, **kwargs):
+        return UnifiedModelGateway(*args, sleeper=sleep, **kwargs)
+
+    monkeypatch.setattr(cli, "UnifiedModelGateway", gateway)
+    return delays
+
+
+@pytest.fixture
+def development_cli(tmp_path, monkeypatch, retry_delays):
     package = tmp_path / "delivery"
     delivery = package / "annex" / ALIAS / "aliased_sources.json"
     delivery.parent.mkdir(parents=True)
@@ -71,7 +93,7 @@ def development_cli(tmp_path, monkeypatch):
     output.mkdir()
 
     def run(observations, *args, expected_status=0):
-        adapter = StaticProviderAdapter(observations)
+        adapter = FixtureAdapter(observations)
         monkeypatch.setattr(cli, "OpenAISDKAdapter", lambda **kwargs: adapter)
         before = set(output.iterdir())
         assert cli.main(["--patient", ALIAS, "--package", str(package), "--output", str(output), *args]) == expected_status
@@ -109,11 +131,101 @@ def test_independent_development_ignores_historical_unknown(development_cli, tmp
     assert all(config["budget"][key] is None for key in live.CUMULATIVE_BUDGET_FIELDS)
     assert ledger.read_bytes() == historical_bytes
 
-    failed, adapter = run([TimeoutError("synthetic timeout")], expected_status=2)
+    failed, adapter = run([TimeoutError("first timeout"), TimeoutError("second timeout")], expected_status=2)
     call = json.loads((failed / "calls.jsonl").read_text())
     assert call["status"] == "EXTERNAL_OUTCOME_UNKNOWN"
     assert call["usage"]["total_tokens"] is None
-    assert len(adapter.calls) == 1
+    assert call["unknown_outcome_attempts"] == [1, 2]
+    assert call["possible_duplicate_execution_or_billing"]
+    assert len(adapter.calls) == 2
+
+
+def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli, monkeypatch, retry_delays):
+    """The previous path stopped on either SDK exception and used a new loop per turn."""
+    _, delivery, output = development_cli
+    real_sdk = openai.AsyncOpenAI
+    clients, loops, close_loops, bodies = [], [], [], []
+    answers = [
+        observation([DISCOVERY]), QUOTE_TOOL, observation([NORMALIZATION]),
+        observation([adjudication({"candidate_handle": "C0001"})]), observation([LIFECYCLE]),
+    ]
+
+    class Transport(httpx.MockTransport):
+        async def aclose(self):
+            close_loops.append(asyncio.get_running_loop())
+
+    async def respond(request):
+        loops.append(asyncio.get_running_loop())
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            raise httpx.ConnectError("synthetic TLS failure")
+        if len(bodies) == 2:
+            raise httpx.ConnectTimeout("synthetic connect timeout")
+        if len(bodies) == 3:
+            raise httpx.ReadTimeout("synthetic missing reply")
+        answer = answers.pop(0)
+        return httpx.Response(200, headers={"x-request-id": f"http-{len(bodies)}"}, json={
+            "id": f"completion-{len(bodies)}", "object": "chat.completion", "created": 1,
+            "model": "synthetic-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": answer.raw_content},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 5, "total_tokens": 45},
+        })
+
+    def sdk(**kwargs):
+        assert kwargs["max_retries"] == 0
+        client = real_sdk(**kwargs, http_client=httpx.AsyncClient(transport=Transport(respond)))
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", sdk)
+    assert cli.main(["--patient", ALIAS, "--package", str(delivery.parents[2]),
+                     "--output", str(output), "--stop-after", "episode-lifecycle"]) == 0
+    assert len(clients) == 1
+    assert len(set(loops)) == 1 and close_loops == [loops[0]]
+    assert bodies[0] == bodies[1] == bodies[2] == bodies[3]
+    assert len(bodies) == 8 and not answers
+    experiment, = output.iterdir()
+    result = json.loads((experiment / "result.json").read_text())
+    calls = [json.loads(line) for line in (experiment / "calls.jsonl").read_text().splitlines()]
+    assert result["completed_through"] == "episode-lifecycle"
+    assert result["real_model_requests"] == 8
+    assert result["episode_membership"]
+    assert {call["stage"] for call in calls} >= {"cp-adjudication", "episode-lifecycle"}
+    first, *later = calls
+    assert [a["reason_code"] for a in first["attempts"]] == [
+        "PROVIDER_CONNECTION_FAILED_BEFORE_SEND", "PROVIDER_CONNECT_TIMEOUT_BEFORE_SEND",
+        "PROVIDER_READ_TIMEOUT_OUTCOME_UNKNOWN", None,
+    ]
+    assert first["unknown_outcome_attempts"] == [3]
+    assert first["possible_duplicate_execution_or_billing"]
+    assert first["usage"]["total_tokens"] == 45
+    assert all(not r["possible_duplicate_execution_or_billing"] for r in later)
+    assert 2 <= retry_delays[0] <= 3 and 4 <= retry_delays[1] <= 5
+    assert 8 <= retry_delays[2] <= 9
+    receipts = sorted((experiment / "artifacts").glob(f"{first['invocation_id']}-attempt-*/*/*.json"))
+    attempts = [json.loads(path.read_text()) for path in receipts]
+    assert [a["possible_duplicate_execution_or_billing"] for a in attempts] == [False, False, False, True]
+    assert attempts[0]["exception_type_chain"][-1]["type"] == "ConnectError"
+    assert attempts[1]["exception_type_chain"][-1]["type"] == "ConnectTimeout"
+    assert attempts[2]["exception_type_chain"][-1]["type"] == "ReadTimeout"
+    assert attempts[2]["usage"]["total_tokens"] is None
+    assert attempts[3]["http_request_id"] == "http-4" and attempts[3]["completion_id"] == "completion-4"
+
+
+@pytest.mark.parametrize("status, expected_attempts", [(400, 1), (429, 2)])
+def test_ep12_gateway_001_http_status_controls_retries(development_cli, retry_delays, status, expected_attempts):
+    run, _, _ = development_cli
+    request = httpx.Request("POST", "https://synthetic.invalid/v1/chat/completions")
+    error = openai.APIStatusError("synthetic error", response=httpx.Response(
+        status, request=request, headers={"retry-after": "8"}), body=None)
+    out, adapter = run([error, observation([DISCOVERY])], "--stop-after", "discovery",
+                       expected_status=2 if status == 400 else 0)
+    call = json.loads((out / "calls.jsonl").read_text())
+    assert len(adapter.calls) == len(call["attempts"]) == expected_attempts
+    assert all(a["status"] != "OUTCOME_UNKNOWN" for a in call["attempts"])
+    assert call["attempts"][0]["http_status"] == status
+    assert retry_delays == ([8] if status == 429 else [])
 
 
 def test_development_explicit_model_and_step_cap_are_audited(development_cli):
@@ -268,6 +380,7 @@ def test_development_recovery_does_not_redispatch_source_unknown(development_cli
 def test_development_reuse_separates_code_provenance_from_task_compatibility():
     previous = {
         "model": "synthetic-model",
+        "provider_profile": "old-provider",
         "source_scope_sha256": "sources",
         "task_input_token_limit": 119072,
         "budget": {"max_output_tokens": 10000, "effective_request_tokens": 131072},
@@ -277,6 +390,13 @@ def test_development_reuse_separates_code_provenance_from_task_compatibility():
     current = json.loads(json.dumps(previous))
     current["request_contract_sources"]["live.py"] = "new-code"
     assert live._development_reuse_config_compatible(previous, current)
+
+    current.update(provider_profile="new-provider", http_max_attempts=3, timeout_seconds=120)
+    assert not live._development_reuse_config_compatible(previous, current)
+    assert live._development_reuse_config_compatible(
+        previous, current, legacy_provider_profile="old-provider",
+    )
+    current["provider_profile"] = previous["provider_profile"]
 
     current["budget"]["max_output_tokens"] = 20000
     assert not live._development_reuse_config_compatible(previous, current)

@@ -1,0 +1,159 @@
+{
+  "format": "episode-development-gateway-audit-1.0",
+  "date": "2026-12-06",
+  "base_commit": "0ec10ac477922e62ecc0ccbbe63974e2945af413",
+  "issue_id": "EP12-GATEWAY-001",
+  "execution_chain": [
+    "prepare_sources verifies the delivery manifest and deidentification receipt",
+    "LiveCase binds stage inputs and the stage Skill to the task",
+    "Agent derives messages and executes tools or a targeted repair",
+    "GatewayTransport binds and records the ModelRequest",
+    "UnifiedModelGateway authorizes and reserves each attempt in SQLite",
+    "OpenAISDKAdapter sends the chat-completions request through the SDK",
+    "Gateway records the provider outcome and passes the received content back to Agent",
+    "LiveCase validates task outputs and records the stage result and downstream lineage"
+  ],
+  "history": [
+    {
+      "commit": "378acd4",
+      "change": "The earlier P2 Harness called requests.post through Transport, with its own exact-body cache and retry backoff for retryable transport failures.",
+      "record": "scripts/cohort_construction/p2_checkpoint_harness/README.md"
+    },
+    {
+      "commit": "608f3b3",
+      "change": "The sequential Gateway introduced AsyncOpenAI with SDK retries disabled. Its classifier treated the SDK connection and timeout base classes as unknown outcomes."
+    },
+    {
+      "commit": "d98294c",
+      "change": "OpenAISDKAdapter gained optional per-request AsyncOpenAI creation and closure, plus the thinking parameter."
+    },
+    {
+      "commit": "ca6f5e8",
+      "change": "The Gateway bound attempts to run authorization, request identity and persistence."
+    },
+    {
+      "commit": "2f089a5",
+      "change": "Live Episode construction selected fresh async clients and called asyncio.run for each logical request. The subsequent Pilot completed live Discovery on the same Gateway design.",
+      "record": "docs/episode-v1.2/finalization/live-discovery-summary.md"
+    },
+    {
+      "commit": "0524bf7",
+      "change": "Independent Development inherited the per-request client and loop. Two allowed attempts still gave an initial connection error only one attempt because the unknown-outcome branch terminated the invocation."
+    },
+    {
+      "commit": "9d7a1df",
+      "change": "An independent experiment could recover a completed validated task from a partial run, with unresolved original invocations quarantined."
+    }
+  ],
+  "diagnosis": {
+    "transport": "Standard SDK calls reproduced connection failures without the Episode Harness. The samples did not localize the network or provider-internal cause.",
+    "loop": "The second use of one persistent async client on a different event loop failed. The old CLI created a fresh client on each loop, so that reproducer distinguishes a lifecycle hazard from the failures observed in the old CLI.",
+    "experiment_stop": "The old Gateway collapsed TLS handshake failures and failures after possible dispatch into EXTERNAL_OUTCOME_UNKNOWN. GatewayTransport then raised and ended the experiment."
+  },
+  "synthetic_controls": {
+    "endpoint": "https://apicz.boyuerichdata.com/v1/",
+    "model": "kimi-k3",
+    "environment": {
+      "python": "3.11.15",
+      "openai": "2.54.0",
+      "httpx": "0.29.0",
+      "openssl": "3.5.5"
+    },
+    "sdk_retries": 0,
+    "timeout_seconds": 120,
+    "short_sdk_parameters": {"max_tokens": 200, "temperature": 1},
+    "project_parameters": {
+      "max_tokens": 10000,
+      "temperature": 0,
+      "response_format": {"type": "json_object"},
+      "thinking": {"type": "disabled"},
+      "tool_protocol": "JSON tool declarations and scripted tool feedback in messages"
+    },
+    "success_unit": "SDK completion or Gateway result received. A short SDK completion can carry finish_reason=length.",
+    "observations": [
+      {"group": "A standard synchronous with persistent client", "completed": 2, "requests": 3, "latency_seconds": [4.637, 0.227, 5.417], "failure_chain": ["APIConnectionError", "RemoteProtocolError"]},
+      {"group": "B standard asynchronous with one client and one loop", "completed": 3, "requests": 3, "latency_seconds": [6.237, 5.695, 3.807]},
+      {"group": "C fresh synchronous", "completed": 2, "requests": 2, "latency_seconds": [5.061, 6.341]},
+      {"group": "C fresh asynchronous", "completed": 2, "requests": 2, "latency_seconds": [5.195, 17.851]},
+      {"group": "C one async client across two loops", "completed": 1, "requests": 2, "latency_seconds": [5.048, 0.005], "failure_chain": ["APIConnectionError", "RuntimeError"]},
+      {"group": "D progressive short wire parameters", "completed": 3, "requests": 6, "latency_seconds": [5.132, 0.031, 3.746, 0.062, 1.791, 0.055], "failure_chain": ["APIConnectionError", "RemoteProtocolError"], "note": "Separate temperature, thinking and optional native-tool trials lost the connection. The complete Episode parameter set received valid responses in E and F. The Episode Agent advertises tools in messages."},
+      {"group": "E standard sync with long context, two tool rounds and format repair", "completed": 3, "requests": 4, "latency_seconds": [3.541, 0.878, 5.034, 7.152], "failure_chain": ["APIConnectionError", "ConnectError", "SSLEOFError"]},
+      {"group": "F original Gateway with the same four inputs", "completed": 3, "requests": 4, "latency_seconds": [5.362, 107.962, 19.946, 120.66], "failure_chain": ["APITimeoutError", "ReadTimeout"], "terminal_status": "EXTERNAL_OUTCOME_UNKNOWN"},
+      {"group": "F revised Gateway with the same four inputs", "completed": 4, "requests": 4, "sdk_attempts": 5, "latency_seconds": [10.039, 42.545, 10.607, 9.381], "recovered_failure_chain": ["APIConnectionError", "RemoteProtocolError"], "unknown_attempt": "Trial 3 attempt 1 retained unknown usage. The independently returned result from attempt 2 passed and has a possible duplicate execution or billing flag."}
+    ],
+    "matched_project_body_hashes_across_E_and_F": 4,
+    "default_deepseek_confirmation": {
+      "model": "deepseek-v4.1-flash",
+      "sync_short_completed": 1,
+      "sync_short_requests": 3,
+      "sync_failure_chain": ["APIConnectionError", "ConnectError", "SSLEOFError"],
+      "async_one_loop_short_completed": 2,
+      "async_one_loop_short_requests": 2,
+      "sync_long_completed": 1,
+      "sync_long_requests": 1
+    },
+    "default_deepseek_gateway_rechecks": [
+      {"gateway_attempt_limit": 3, "completed": 3, "requests": 4, "sdk_attempts": 6, "latency_seconds": [13.263, 2.557, 14.832, 29.42], "failure": "Three consecutive TLS handshake failures in one short logical request before a fresh logical request succeeded."},
+      {"gateway_attempt_limit": 4, "completed": 4, "requests": 4, "sdk_attempts": 4, "latency_seconds": [2.428, 1.141, 1.268, 1.287], "checks": ["json_tool_call", "json_tool_call", "expected_final", "expected_final"]}
+    ],
+    "detail_directory": "private/episode-harness-dev/gateway-audit-20261206"
+  },
+  "development_changes": {
+    "scope": "Authorized retrospective source construction with the independent Development budget identity",
+    "client": "Standard AsyncOpenAI on one asyncio.Runner per experiment",
+    "retry_owner": "UnifiedModelGateway",
+    "total_attempt_limit": 4,
+    "additional_attempts_after_first_unknown": 1,
+    "attempt_limit_basis": "A later default-model control encountered three consecutive pre-send TLS failures. The fourth allowed attempt extends only the bounded request budget. The unknown-outcome rule still permits one additional attempt.",
+    "reuse": "Accept the predecessor hash for the same SDK endpoint and thinking when client lifetime changed. Retain model, source, task input, schema, Skill and prompt checks."
+  },
+  "live_episode": {
+    "status": "COMPLETED_THROUGH_EPISODE_LIFECYCLE",
+    "model": "deepseek-v4.1-flash",
+    "experiment": "private/episode-harness-dev/SCALE-01-eksmq80p",
+    "reuse_source": "private/episode-harness-dev/SCALE-01-mfv7011z",
+    "reused_tasks": {"discovery": 7, "normalization": 5},
+    "cp_batches_completed": 6,
+    "cp_items_validated": 117,
+    "cp_rejected_items": 0,
+    "episode_count": 1,
+    "logical_model_requests": {"cp_adjudication": 22, "episode_lifecycle": 1},
+    "sdk_attempts": 24,
+    "reported_tokens": 714781,
+    "unknown_outcome_attempts": 0,
+    "recovered_failure": {
+      "stage": "cp-adjudication",
+      "unit": "001",
+      "attempt": 1,
+      "classification": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+      "recovered_on_attempt": 2
+    },
+    "lifecycle_request_latency_seconds": 235.798,
+    "skill_sha256": "99fb0f3b475b4dccb56dd0b113783bbf6d66bb3f940de89ff3cfaddeb60f15dd",
+    "result_content_sha256": "aabae87c76331425686e77480a251e9b9eafee0ed8eb80c5447716bf82cd1938",
+    "attempt_limit_at_launch": 3,
+    "gateway_source_sha256_at_launch": "65dbb797f5a606c68a7af55066114b95892c131a0cca9cd2674c7d93b417a4fd",
+    "evidence_files": ["result.json", "calls.jsonl", "requests", "artifacts", "runs.sqlite3"],
+    "request_response_and_attempt_hashes_verified": true
+  },
+  "debug": {
+    "launch_file": ".vscode/launch.json",
+    "configuration": "PDAC Episode · SCALE-01 从 CP 到 Lifecycle（Boyu DeepSeek）",
+    "timeout_seconds": 300,
+    "breakpoint": "pancreatic_agent/episode_construction/live.py:875",
+    "latest_completed_result": "private/episode-harness-dev/SCALE-01-eksmq80p/result.json"
+  },
+  "regressions": [
+    "test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop",
+    "test_ep12_gateway_001_http_status_controls_retries",
+    "test_development_reuse_separates_code_provenance_from_task_compatibility",
+    "test_development_recovery_does_not_redispatch_source_unknown",
+    "test_tech006_timeout_after_send_is_unknown_and_not_retried"
+  ],
+  "verification": {
+    "full_pytest_command": ".venv/bin/python -m pytest tests -q",
+    "full_pytest_passed": 618,
+    "lockfile_check": "PASS",
+    "diff_check": "PASS"
+  }
+}

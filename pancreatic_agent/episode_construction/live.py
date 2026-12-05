@@ -187,7 +187,12 @@ class GatewayLedgerBudget(Budget):
         return None
 
 
-def _development_reuse_config_compatible(previous, current):
+def _development_reuse_config_compatible(previous, current, *, legacy_provider_profile=None):
+    previous_profile = previous.get("provider_profile")
+    if previous_profile != current.get("provider_profile") and (
+        legacy_provider_profile is None or previous_profile != legacy_provider_profile
+    ):
+        return False
     previous_cap = previous.get("budget", {}).get("max_output_tokens")
     current_cap = current.get("budget", {}).get("max_output_tokens")
     if previous_cap != current_cap:
@@ -201,7 +206,8 @@ def _development_reuse_config_compatible(previous, current):
         current = {k: v for k, v in current.items() if k != "task_input_token_limit"}
     task_checked = {"skills", "effective_prompts", "stage_schemas", "enable_transition_analysis"}
     provenance = {"request_contract_sources"}
-    ignored = task_checked | provenance
+    transport = {"provider_profile", "http_max_attempts", "unknown_outcome_policy", "timeout_seconds"}
+    ignored = task_checked | provenance | transport
     return {k: v for k, v in previous.items() if k not in ignored} == {
         k: v for k, v in current.items() if k not in ignored
     }
@@ -238,7 +244,8 @@ def budget_envelope(repository):
 class GatewayTransport:
     """Synchronous Agent adapter; all network calls remain in UnifiedModelGateway."""
     def __init__(self, gateway, context, scope, config_hash, model, out, *, contract_prefix="EPISODE11", request_prefix="EP11",
-                 limits: EpisodeBudget = DEFAULT_EPISODE_BUDGET, development=False, timeout_seconds=240.0):
+                 limits: EpisodeBudget = DEFAULT_EPISODE_BUDGET, development=False, timeout_seconds=240.0,
+                 runner: asyncio.Runner | None = None):
         limits.validate_provider(gateway.provider_profile, model)
         self.limits = limits
         self.development, self.timeout_seconds = development, timeout_seconds
@@ -248,6 +255,7 @@ class GatewayTransport:
         self.out=Path(out); self.out.mkdir(parents=True,exist_ok=True)
         self.receipts=[]; self.stage=None; self.unit=None; self.budget=None
         self.meter=TokenMeter()
+        self._run = runner.run if runner is not None else asyncio.run
 
     def complete(self, messages, tools=(), task="agent_step", purpose=None):
         # The existing Agent executes JSON tool calls. Advertise their exact
@@ -286,7 +294,7 @@ class GatewayTransport:
         else:
             attempt_limit = self.check_budget(wire_messages)
             options = {"attempt_limit": attempt_limit} if self.development else {}
-            result = asyncio.run(self.gateway.invoke(request, self.context, **options))
+            result = self._run(self.gateway.invoke(request, self.context, **options))
         receipt={"run_id":self.context.run_id,"stage":self.stage,"unit":self.unit,
             "model":self.model,"provider":"boyu","request_id":request.request_id,
             "request_sha256":req_hash,"prompt_sha256":artifact["prompt_sha256"],
@@ -296,6 +304,12 @@ class GatewayTransport:
             "provider_invocation_occurred":result.provider_invocation_occurred,
             "cache_hit":result.cache_hit,"attempts":[a.model_dump(mode="json") for a in result.attempts],
             "error":result.error_code,"provider_cost":"UNKNOWN"}
+        if self.development:
+            unknown_attempts = [a.attempt for a in result.attempts if a.status == "OUTCOME_UNKNOWN"]
+            receipt.update(
+                unknown_outcome_attempts=unknown_attempts,
+                possible_duplicate_execution_or_billing=any(n < len(result.attempts) for n in unknown_attempts),
+            )
         if not result.cache_hit:
             save_json(self.out/(rid+".result.json"),result.model_dump(mode="json"),immutable=True)
         append_json(self.out.parent/"calls.jsonl",receipt); self.receipts.append(receipt)
@@ -474,7 +488,7 @@ class LiveCase:
         budget: EpisodeBudget | None = None,
         pilot_authorization: EpisodePilotAuthorization | None = None,
         development=False, reuse_from=None, rerun_from=None, timeout_seconds=240.0,
-        max_steps_per_turn=None):
+        max_steps_per_turn=None, runner: asyncio.Runner | None = None):
         if protocol not in {"1.1", "1.2"}:
             raise ValueError("UNKNOWN_EPISODE_PROTOCOL")
         self.development = development
@@ -555,7 +569,7 @@ class LiveCase:
             config.update(
                 execution_mode="INDEPENDENT_RETROSPECTIVE_DEVELOPMENT",
                 data_origin=data_origin,
-                unknown_outcome_policy="STOP_CURRENT_EXPERIMENT",
+                unknown_outcome_policy="ONE_RETRY_WITH_POSSIBLE_DUPLICATE_EXECUTION_OR_BILLING",
                 timeout_seconds=timeout_seconds,
                 http_max_attempts=gateway.max_attempts,
                 source_delivery_sha256=ingress.get("delivery_file_sha256"),
@@ -624,7 +638,7 @@ class LiveCase:
             resume=resume and repository.has_run_authorization(self.run_id),authorized_by=authorized_by,expires_at=expires_at)
         self.transport=GatewayTransport(gateway,self.context,self.scope,self.config_hash,model,self.out/"requests",contract_prefix=self.contract_prefix,
             request_prefix="EP12" if self.normalization else "EP11",limits=budget,
-            development=development,timeout_seconds=timeout_seconds)
+            development=development,timeout_seconds=timeout_seconds,runner=runner)
         harness_config=HarnessConfig(context_window=budget.effective_request_tokens,output_reservation=budget.max_output_tokens,
             headroom_tokens=budget.headroom_tokens,max_requests=budget.case_request_cap,max_total_tokens=budget.case_token_cap,
             max_steps_per_turn=12 if max_steps_per_turn is None else max_steps_per_turn,max_inline_tool_tokens=budget.max_inline_tool_tokens)
@@ -642,7 +656,9 @@ class LiveCase:
         if self.reuse_from:
             try:
                 previous = json.loads((self.reuse_from / "run_config.json").read_text())
-                if not _development_reuse_config_compatible(previous, config):
+                if not _development_reuse_config_compatible(
+                    previous, config, legacy_provider_profile=gateway.legacy_development_provider_profile,
+                ):
                     raise ValueError("Configuration changed")
                 responses_path = self.reuse_from / "responses.json"
                 values = json.loads(responses_path.read_text()) if responses_path.is_file() else []
@@ -738,7 +754,10 @@ class LiveCase:
             raw = model_result.raw_content
             if (
                 request.get("stage") != stage or request.get("unit") != unit
-                or request.get("provider_profile") != self.gateway.provider_profile
+                or request.get("provider_profile") != origin_config.get("provider_profile")
+                or request.get("provider_profile") not in {
+                    self.gateway.provider_profile, self.gateway.legacy_development_provider_profile,
+                }
                 or request.get("config_hash") != origin_config_hash
                 or request.get("request_sha256") != request_hash
                 or call.get("request_sha256") != request_hash or model_result.request_sha256 != request_hash

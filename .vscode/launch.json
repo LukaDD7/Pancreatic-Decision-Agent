@@ -2,7 +2,7 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "PDAC Episode · SCALE-01 到 Lifecycle",
+      "name": "PDAC Episode · SCALE-01 从 CP 到 Lifecycle（Boyu DeepSeek）",
       "type": "debugpy",
       "request": "launch",
       "module": "scripts.cohort_construction.p2_checkpoint_harness.run_episode_live",
@@ -14,6 +14,10 @@
       "justMyCode": false,
       "args": [
         "--patient", "SCALE-01",
+        "--reuse-from", "${workspaceFolder}/private/episode-harness-dev/SCALE-01-mfv7011z",
+        "--rerun-from", "cp-adjudication",
+        "--stop-after", "episode-lifecycle",
+        "--timeout-seconds", "300",
         "--output", "${workspaceFolder}/private/episode-harness-dev"
       ]
     },

@@ -8,6 +8,7 @@ version = "0.2.0"
 description = "Audited offline state machine for pancreatic surgical decision research"
 requires-python = ">=3.11,<3.12"
 dependencies = [
+  "httpx>=0.23,<1",
   "openai>=2.29,<3",
   "pydantic>=2.12,<3",
   "jsonschema>=4.25,<5",

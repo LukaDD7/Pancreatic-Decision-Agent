@@ -1,6 +1,8 @@
 """Run one retrospective Episode experiment with --patient, or replay a historical Pilot workflow."""
 from __future__ import annotations
 import argparse
+import asyncio
+from contextlib import ExitStack, closing
 import fcntl
 import hashlib
 import json
@@ -96,46 +98,45 @@ def run_development(args):
     alias, sources, ingress = prepare_sources(
         delivery, output, authorization_basis=DEVELOPMENT_SCOPE, expected_alias=args.patient,
     )
-    adapter = OpenAISDKAdapter(
-        api_key=settings.api_key,
-        base_url=settings.chat_completions_url.removesuffix("/chat/completions"),
-        thinking=settings.thinking,
-        fresh_client_per_request=True,
-    )
-    repository = RunRepository(output / "runs.sqlite3", ArtifactRepository(output / "artifacts"))
-    gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=2)
-    case = None
-    try:
-        enable_transition = args.enable_transition or "transition" in (args.stop_after, args.rerun_from)
-        case = LiveCase(
-            alias=alias, sources=sources, ingress=ingress, root=REPO_ROOT, out=output,
-            repository=repository, gateway=gateway, model=model, protocol="1.2",
-            development=True, budget=budget, enable_transition_analysis=enable_transition,
-            reuse_from=args.reuse_from, rerun_from=args.rerun_from,
-            timeout_seconds=args.timeout_seconds or 240.0,
-            max_steps_per_turn=args.max_steps_per_turn,
+    with ExitStack() as stack:
+        runner = stack.enter_context(asyncio.Runner())
+        repository = stack.enter_context(closing(
+            RunRepository(output / "runs.sqlite3", ArtifactRepository(output / "artifacts"))
+        ))
+        adapter = OpenAISDKAdapter(
+            api_key=settings.api_key,
+            base_url=settings.chat_completions_url.removesuffix("/chat/completions"),
+            thinking=settings.thinking,
         )
-        result = case.run(stop_after=args.stop_after)
-        print(alias, "COMPLETED", result["completed_through"], flush=True)
-        return 0
-    except (Exception, KeyboardInterrupt) as exc:
-        usage = case.usage() if case else usage_totals(repository)
-        save_json(output / "failure.json", {
-            "run_id": case.run_id if case else None, "error_type": type(exc).__name__,
-            "error": str(exc), "traceback": traceback.format_exc(), "usage": usage,
-        })
-        if case and case.result:
-            save_json(output / "partial_result.json", {
-                key: value for key, value in case.result.items() if key != "model_inputs"
-            })
-        print(alias, type(exc).__name__, "See", output / "failure.json", flush=True)
-        return 130 if isinstance(exc, KeyboardInterrupt) else 2
-    finally:
+        stack.callback(lambda: runner.run(adapter.aclose()))
+        gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=4)
+        case = None
         try:
-            if case:
-                case.harness.close()
-        finally:
-            repository.close()
+            enable_transition = args.enable_transition or "transition" in (args.stop_after, args.rerun_from)
+            case = LiveCase(
+                alias=alias, sources=sources, ingress=ingress, root=REPO_ROOT, out=output,
+                repository=repository, gateway=gateway, model=model, protocol="1.2",
+                development=True, budget=budget, enable_transition_analysis=enable_transition,
+                reuse_from=args.reuse_from, rerun_from=args.rerun_from,
+                timeout_seconds=args.timeout_seconds or 240.0,
+                max_steps_per_turn=args.max_steps_per_turn, runner=runner,
+            )
+            stack.callback(case.harness.close)
+            result = case.run(stop_after=args.stop_after)
+            print(alias, "COMPLETED", result["completed_through"], flush=True)
+            return 0
+        except (Exception, KeyboardInterrupt) as exc:
+            usage = case.usage() if case else usage_totals(repository)
+            save_json(output / "failure.json", {
+                "run_id": case.run_id if case else None, "error_type": type(exc).__name__,
+                "error": str(exc), "traceback": traceback.format_exc(), "usage": usage,
+            })
+            if case and case.result:
+                save_json(output / "partial_result.json", {
+                    key: value for key, value in case.result.items() if key != "model_inputs"
+                })
+            print(alias, type(exc).__name__, "See", output / "failure.json", flush=True)
+            return 130 if isinstance(exc, KeyboardInterrupt) else 2
 
 
 def main(argv=None):

@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
+import random
 import secrets
 import time
 from contextvars import ContextVar
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
+import httpx
 import openai
 
 from pancreatic_agent.contracts.pdac_v21.common import (
@@ -21,7 +25,7 @@ from pancreatic_agent.contracts.pdac_v21.common import (
 )
 
 from .contracts import canonical_json, canonical_sha256, parse_json_bytes
-from .persistence import BindingMismatch, RunRepository
+from .persistence import EPISODE_DEVELOPMENT_BUDGET_ID, BindingMismatch, RunRepository
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,9 @@ class ProviderObservation:
     retryable: bool = False
     outcome_unknown: bool = False
     tool_calls: tuple[FunctionToolCall, ...] = ()
+    http_request_id: str | None = None
+    response_model: str | None = None
+    retry_after_seconds: float | None = None
 
 
 class ProviderAdapter(Protocol):
@@ -82,6 +89,36 @@ def _require_dispatch(adapter, request):
     ticket[2]()
 
 
+def _exception_chain(exc: BaseException | None) -> list[BaseException]:
+    chain = []
+    while exc is not None and exc not in chain and len(chain) < 12:
+        chain.append(exc)
+        exc = exc.__cause__ or exc.__context__
+    return chain
+
+
+def _exception_types(chain):
+    return [
+        {"module": type(exc).__module__, "type": type(exc).__name__,
+         "errno": exc.errno if isinstance(getattr(exc, "errno", None), int) else None}
+        for exc in chain
+    ]
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    value = response.headers.get("retry-after")
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = parsedate_to_datetime(value).timestamp() - time.time()
+        except (ValueError, OverflowError):
+            return None
+    return seconds if math.isfinite(seconds) and 0 < seconds <= 60 else None
+
+
 class UnifiedModelGateway:
     def __init__(self, adapter: ProviderAdapter, *, repository: RunRepository | None = None,
                  max_attempts: int = 2, sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep):
@@ -95,12 +132,23 @@ class UnifiedModelGateway:
 
     @property
     def provider_profile(self):
+        return self._provider_profile()
+
+    @property
+    def legacy_development_provider_profile(self):
+        """The same SDK route before Development stopped recreating clients."""
+        if type(self.adapter) is OpenAISDKAdapter:
+            return self._provider_profile(fresh_client=True)
+        return None
+
+    def _provider_profile(self, *, fresh_client: bool | None = None):
         adapter = getattr(self.adapter, "adapter", self.adapter)
         return canonical_sha256({"adapter": type(adapter).__module__ + "." + type(adapter).__qualname__,
                                  "endpoint": str(getattr(adapter, "base_url", None) or
                                                  getattr(getattr(adapter, "client", None), "base_url", "")),
                                  "thinking": getattr(adapter, "thinking", None),
-                                 "fresh_client": getattr(adapter, "fresh_client_per_request", None)})
+                                 "fresh_client": (getattr(adapter, "fresh_client_per_request", None)
+                                                  if fresh_client is None else fresh_client)})
 
     def start_run(self, context, episode_id, releases, model, contracts, config_hash, *, resume=False,
                   authorized_by=None, expires_at=None, comparison_context=None):
@@ -161,6 +209,8 @@ class UnifiedModelGateway:
         if (context.model_dump(mode="json") not in (scope["context"], scope.get("comparison")) or scope["provider_profile"] != self.provider_profile
                 or scope["model"] != request.model or request.output_contract not in scope["contracts"]):
             raise BindingMismatch("RUN_AUTHORIZATION_SCOPE_MISMATCH")
+        development = (scope["purpose"] == "SOURCE_CONSTRUCTION_RETROSPECTIVE"
+                       and context.budget_id == EPISODE_DEVELOPMENT_BUDGET_ID)
         namespace = context.cache_namespace + "-" + grant
         request_json = canonical_json(_request_payload(request))
         request_hash = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
@@ -197,11 +247,14 @@ class UnifiedModelGateway:
                 return cached
         attempts: list[HTTPAttempt] = []
         final: ModelCallResult | None = None
+        unresolved: ProviderObservation | None = None
         for attempt_number in range(1, max_attempts + 1):
             if self.repository is not None:
                 reserved = self.repository.reserve_http_attempt(invocation_id)
                 if reserved != attempt_number:
                     raise RuntimeError("HTTP_ATTEMPT_LEDGER_SEQUENCE_MISMATCH")
+            started = time.monotonic()
+            chain = []
             try:
                 active_adapter = getattr(self.adapter, "adapter", self.adapter)
                 ticket = _dispatch.set((active_adapter, request_hash, validate))
@@ -222,63 +275,78 @@ class UnifiedModelGateway:
                 final = self._result(
                     request.request_id, invocation_id, request_hash,
                     "EXTERNAL_OUTCOME_UNKNOWN", observation, attempts)
+                if development:
+                    self._record_development_attempt(invocation_id, request_hash, attempts[-1],
+                        observation, started, (), None, unresolved is not None)
                 if self.repository is not None:
                     self.repository.finish_model_invocation(
                         invocation_id, final.status, final.model_dump(mode="json"),
                         final.usage.model_dump(mode="json"))
                 raise
             except Exception as exc:  # noqa: BLE001
+                chain = _exception_chain(exc)
                 # Preserve diagnostic *types* at the first failed boundary.
                 # Exception messages/URLs may contain credentials or source
                 # bodies, so they are deliberately not copied into artifacts.
-                if self.repository is not None:
-                    chain=[]; seen=set(); cause=exc
-                    while cause is not None and id(cause) not in seen and len(chain)<12:
-                        seen.add(id(cause))
-                        chain.append({"module":type(cause).__module__,"type":type(cause).__name__,
-                            "errno":getattr(cause,"errno",None) if isinstance(getattr(cause,"errno",None),int) else None})
-                        cause=cause.__cause__ or cause.__context__
+                if not development:
                     self.repository.artifacts.put_immutable({
                         "invocation_id":invocation_id,"request_sha256":request_hash,
-                        "attempt":attempt_number,"exception_type_chain":chain,
+                        "attempt":attempt_number,"exception_type_chain":_exception_types(chain),
                         "diagnostic_scope":"TYPE_CHAIN_ONLY_NO_MESSAGES_OR_REQUEST_VALUES",
                     },artifact_id=invocation_id+"-exception-"+str(attempt_number),revision_id="1")
-                observation = self._classify_exception(exc)
+                observation = (self._classify_development_exception(exc, chain) if development
+                               else self._classify_exception(exc))
+            retry_after_unknown = unresolved is not None
             if observation.outcome_unknown:
-                attempts.append(HTTPAttempt(attempt=attempt_number, status="OUTCOME_UNKNOWN",
-                                            reason_code=observation.error_code or "EXTERNAL_OUTCOME_UNKNOWN",
-                                            http_status=observation.http_status))
-                final = self._result(request.request_id, invocation_id, request_hash,
-                                     "EXTERNAL_OUTCOME_UNKNOWN", observation, attempts)
-                break
-            if observation.status in {"SUCCESS", "TOOL_CALLS"} and (observation.tool_calls or observation.finish_reason == "tool_calls"):
+                attempt_status = "OUTCOME_UNKNOWN"
+                unresolved = unresolved or observation
+            elif observation.status in {"SUCCESS", "TOOL_CALLS"} and (observation.tool_calls or observation.finish_reason == "tool_calls"):
                 permitted = bool(observation.tool_calls and request.tools and request.tool_choice != "none")
                 observation = ProviderObservation(**{**observation.__dict__, "parsed_json": None,
                     "status": "TOOL_CALLS" if permitted else "FAILED",
                     "error_code": None if permitted else "UNEXPECTED_PROVIDER_TOOL_CALLS"})
-                attempts.append(HTTPAttempt(attempt=attempt_number, status="SUCCESS",
-                                            reason_code=observation.error_code, http_status=observation.http_status))
-                final = self._result(request.request_id, invocation_id, request_hash,
-                                     observation.status, observation, attempts)
-                break
-            if observation.status == "SUCCESS":
+                attempt_status = "SUCCESS"
+            elif observation.status == "SUCCESS":
                 parsed, parse_error = _parse_provider_json(observation.raw_content)
                 observation = ProviderObservation(**{**observation.__dict__, "parsed_json": parsed,
                     "status": "SUCCESS" if parse_error is None else "PARSE_ERROR",
                     "error_code": parse_error})
-                attempts.append(HTTPAttempt(attempt=attempt_number, status="SUCCESS",
-                                            reason_code=parse_error, http_status=observation.http_status))
+                attempt_status = "SUCCESS"
+            else:
+                attempt_status = "FAILED"
+            attempt = HTTPAttempt(attempt=attempt_number, status=attempt_status,
+                reason_code=observation.error_code or (None if attempt_status == "SUCCESS" else observation.status),
+                http_status=observation.http_status)
+            attempts.append(attempt)
+            # A second attempt supplies its own result. It cannot settle an
+            # earlier unknown, even if it fails before sending a request.
+            if unresolved and (attempt_status == "OUTCOME_UNKNOWN" or
+                               (attempt_status == "FAILED" and observation.usage.status == "UNKNOWN")):
+                final = self._result(request.request_id, invocation_id, request_hash,
+                                     "EXTERNAL_OUTCOME_UNKNOWN", unresolved, attempts)
+            else:
                 final = self._result(request.request_id, invocation_id, request_hash,
                                      observation.status, observation, attempts)
+            delay = None
+            if attempt_number < max_attempts and attempt_status != "SUCCESS":
+                if development and observation.retryable and not retry_after_unknown:
+                    delay = max(2 ** min(attempt_number, 3) + random.uniform(0, 1),
+                                observation.retry_after_seconds or 0)
+                elif not development and attempt_status == "FAILED" and observation.retryable:
+                    delay = min(0.1 * (2 ** (attempt_number - 1)), 2.0)
+            if development:
+                self._record_development_attempt(invocation_id, request_hash, attempt, observation,
+                                                 started, chain, delay, retry_after_unknown)
+            if delay is None:
                 break
-            attempts.append(HTTPAttempt(attempt=attempt_number, status="FAILED",
-                                        reason_code=observation.error_code or observation.status,
-                                        http_status=observation.http_status))
-            final = self._result(request.request_id, invocation_id, request_hash,
-                                 observation.status, observation, attempts)
-            if not observation.retryable or attempt_number >= max_attempts:
-                break
-            await self.sleeper(min(0.1 * (2 ** (attempt_number - 1)), 2.0))
+            try:
+                await self.sleeper(delay)
+            except asyncio.CancelledError:
+                if development:
+                    self.repository.finish_model_invocation(
+                        invocation_id, final.status, final.model_dump(mode="json"),
+                        final.usage.model_dump(mode="json"))
+                raise
         assert final is not None
         if self.repository is not None and final.status != "EXTERNAL_OUTCOME_UNKNOWN":
             self.repository.artifacts.put_immutable({
@@ -294,6 +362,21 @@ class UnifiedModelGateway:
         if final.status == "SUCCESS":
             self._memory_cache[cache_key] = final
         return final
+
+    def _record_development_attempt(self, invocation_id, request_hash, attempt, observation,
+                                    started, chain, delay, retry_after_unknown):
+        self.repository.artifacts.put_immutable({
+            "invocation_id": invocation_id, "request_sha256": request_hash,
+            **attempt.model_dump(mode="json"),
+            "latency_seconds": time.monotonic() - started,
+            "exception_type_chain": _exception_types(chain),
+            "http_request_id": observation.http_request_id,
+            "completion_id": observation.provider_request_id,
+            "response_model": observation.response_model,
+            "usage": observation.usage.model_dump(mode="json"),
+            "retry_delay_seconds": delay,
+            "possible_duplicate_execution_or_billing": retry_after_unknown,
+        }, artifact_id=f"{invocation_id}-attempt-{attempt.attempt}", revision_id="1")
 
     @staticmethod
     def _result(request_id: str, invocation_id: str, request_hash: str,
@@ -323,6 +406,35 @@ class UnifiedModelGateway:
                                        outcome_unknown=True)
         return ProviderObservation(status="FAILED", error_code=type(exc).__name__)
 
+    @classmethod
+    def _classify_development_exception(cls, exc, chain) -> ProviderObservation:
+        if isinstance(exc, openai.APIStatusError):
+            status = exc.status_code
+            return ProviderObservation(status="PROVIDER_ERROR",
+                error_code="RATE_LIMIT" if status == 429 else "PROVIDER_HTTP_ERROR",
+                retryable=status in {408, 429} or 500 <= status < 600,
+                http_status=status, http_request_id=exc.request_id,
+                retry_after_seconds=_retry_after(exc.response))
+        if isinstance(exc, openai.APIResponseValidationError):
+            return ProviderObservation(status="FAILED", error_code="PROVIDER_RESPONSE_INVALID",
+                                       http_status=exc.status_code, http_request_id=exc.response.headers.get("x-request-id"))
+        if isinstance(exc, (openai.APIConnectionError, TimeoutError)):
+            for kind, code in (
+                (httpx.PoolTimeout, "PROVIDER_POOL_TIMEOUT_BEFORE_SEND"),
+                (httpx.ConnectTimeout, "PROVIDER_CONNECT_TIMEOUT_BEFORE_SEND"),
+                (httpx.ConnectError, "PROVIDER_CONNECTION_FAILED_BEFORE_SEND"),
+            ):
+                if any(isinstance(cause, kind) for cause in chain):
+                    return ProviderObservation(status="PROVIDER_ERROR", error_code=code, retryable=True)
+            code = "PROVIDER_CONNECTION_LOST_OUTCOME_UNKNOWN"
+            if any(isinstance(cause, httpx.ReadTimeout) for cause in chain):
+                code = "PROVIDER_READ_TIMEOUT_OUTCOME_UNKNOWN"
+            elif any(isinstance(cause, httpx.WriteTimeout) for cause in chain):
+                code = "PROVIDER_WRITE_TIMEOUT_OUTCOME_UNKNOWN"
+            return ProviderObservation(status="EXTERNAL_OUTCOME_UNKNOWN", error_code=code,
+                                       retryable=True, outcome_unknown=True)
+        return cls._classify_exception(exc)
+
 
 class OpenAISDKAdapter:
     def __init__(self, *, api_key: str, base_url: str | None = None, client: Any = None,
@@ -335,6 +447,10 @@ class OpenAISDKAdapter:
         self.client = client or (None if fresh_client_per_request else openai.AsyncOpenAI(
             api_key=api_key, base_url=base_url, max_retries=0))
         self.thinking = thinking
+
+    async def aclose(self):
+        if self.client is not None:
+            await self.client.close()
 
     async def send_once(self, request: ModelRequest) -> ProviderObservation:
         _require_dispatch(self, request)
@@ -367,6 +483,8 @@ class OpenAISDKAdapter:
         finally:
             if self.fresh_client_per_request:
                 await client.close()
+        if not hasattr(response, "choices"):
+            return ProviderObservation(status="FAILED", error_code="PROVIDER_RESPONSE_INVALID")
         choice = response.choices[0] if response.choices else None
         message = choice.message if choice is not None else None
         content = message.content if message is not None else None
@@ -377,18 +495,22 @@ class OpenAISDKAdapter:
                          prompt_tokens=getattr(usage, "prompt_tokens", None),
                          completion_tokens=getattr(usage, "completion_tokens", None),
                          total_tokens=getattr(usage, "total_tokens", None))
+        metadata = {
+            "provider_request_id": getattr(response, "id", None),
+            "http_request_id": getattr(response, "_request_id", None),
+            "response_model": getattr(response, "model", None),
+            "usage": measured,
+        }
         if refusal:
             return ProviderObservation(status="REFUSED", refusal=refusal, finish_reason=finish,
-                                       provider_request_id=getattr(response, "id", None), usage=measured)
+                                       **metadata)
         if finish == "length":
             return ProviderObservation(status="FAILED", raw_content=content, finish_reason=finish,
-                                       provider_request_id=getattr(response, "id", None), usage=measured,
-                                       error_code="OUTPUT_TRUNCATED")
+                                       error_code="OUTPUT_TRUNCATED", **metadata)
         tool_calls = tuple(FunctionToolCall.model_validate(tool.model_dump(include={"id", "type", "function"}))
                            for tool in (getattr(message, "tool_calls", None) or ()))
         return ProviderObservation(status="TOOL_CALLS" if tool_calls else "SUCCESS", raw_content=content,
-                                   finish_reason=finish, provider_request_id=getattr(response, "id", None),
-                                   usage=measured, tool_calls=tool_calls)
+                                   finish_reason=finish, tool_calls=tool_calls, **metadata)
 
 
 class LegacyTransportAdapter:
