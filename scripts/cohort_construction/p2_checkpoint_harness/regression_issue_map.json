@@ -5,6 +5,40 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "EP12-PI-001",
+      "problem": "An Agent-authored local overlay reported PI approval before a human had approved its exact file hash.",
+      "implementation": "Preserve the v1 archive and create a v2 Agent draft. Validate a separate write-once receipt against an explicit human decision naming the exact overlay SHA-256.",
+      "positive_control": "A recorded synthetic attestation binds exactly one immutable draft.",
+      "negative_control": "Missing and mismatched approval receipts fail closed. The draft carries only Agent preparation status.",
+      "required_tests": [
+        "tests/episode_construction/test_pi_overlay_continuation.py::test_draft_and_source_binding_preserve_discovery",
+        "tests/episode_construction/test_pi_overlay_continuation.py::test_pi_receipt_is_separate_exact_and_write_once"
+      ]
+    },
+    {
+      "id": "EP12-PI-002",
+      "problem": "Discovery-007 was unavailable at the macOS file layer because its original path held a dataless placeholder. Ordinary stage traversal can dispatch when a completed task file is missing.",
+      "implementation": "Materialize the original file and verify its indexed bytes, recomputed task input and settled response. The continuation refuses missing or changed history and only permits the domain-projection request contract.",
+      "positive_control": "A verified historical task keeps its bytes through an offline normalization run under the original grant.",
+      "negative_control": "An absent, changed or dataless Discovery-007 never reaches the provider. Discovery, CP Adjudication and Transition requests fail at the continuation Gateway.",
+      "required_tests": [
+        "tests/episode_construction/test_pi_overlay_continuation.py::test_unavailable_discovery_007_stops_cli_before_provider",
+        "tests/episode_construction/test_pi_overlay_continuation.py::test_normalization_only_reuses_grant_and_exact_task_input"
+      ]
+    },
+    {
+      "id": "EP12-PI-003",
+      "problem": "SCALE-01 continuation requires source-bound SMA evidence, a separate unresolved quotation and amendments to the clinical meaning of retained events.",
+      "implementation": "Verify source and historical event bindings independently. Derive the existing normalization input and enforce the evidence constraints in a separate runtime revision.",
+      "positive_control": "The original evidence identities and coordinates survive projection. One lead can represent the surgical decision opportunity.",
+      "negative_control": "Ambiguous or edited source anchors, unsupported decision roles and conflicting temporal positions fail validation.",
+      "required_tests": [
+        "tests/episode_construction/test_pi_overlay_continuation.py::test_draft_and_source_binding_preserve_discovery",
+        "tests/episode_construction/test_pi_overlay_continuation.py::test_independent_binding_refuses_mismatches",
+        "tests/episode_construction/test_pi_overlay_continuation.py::test_normalization_only_reuses_grant_and_exact_task_input"
+      ]
+    },
+    {
       "id": "HCP-LIVE-026",
       "problem": "Every accepted candidate span is projected into one Checkpoint without a gate for an evaluable management question, a concrete action space, or the clinician protocol's primary preoperative-path/NAT-reassessment task. Admission intent, generic wording, repeats, execution traces, postoperative routine care and intraoperative records can therefore become apparent standalone evaluation points even when a clinician cannot supply a valid next action.",
       "planned_change_type": "evaluable_action_gate_and_primary_task_scope",
