@@ -29,9 +29,12 @@
       "console": "integratedTerminal",
       "justMyCode": false,
       "args": [
-        "--patient", "${input:episodePatient}",
-        "--stop-after", "${input:episodeStop}",
-        "--output", "${workspaceFolder}/private/episode-harness-dev"
+          "--patient", "SCALE-01",
+          "--reuse-from", "${workspaceFolder}/private/episode-harness-dev/SCALE-01-mfv7011z",
+          "--rerun-from", "cp-adjudication",
+          "--enable-transition",
+          "--max-output-tokens", "40000",
+          "--output", "${workspaceFolder}/private/episode-harness-dev"
       ]
     }
   ],

@@ -12,7 +12,7 @@ from pancreatic_agent.sequential.model_gateway import UnifiedModelGateway, Stati
 from pancreatic_agent.sequential.persistence import RunRepository, ArtifactRepository, ModelInvocationUnresolved, BindingMismatch
 from pancreatic_agent.episode_construction.live import GatewayTransport, GatewayLedgerBudget, usage_totals, SourceTools, save_json
 from pancreatic_agent.episode_construction.runtime import SourceRecord
-from pancreatic_agent.episode_construction.binding import SourceBinding
+from pancreatic_agent.episode_construction.binding import BindingError, SourceBinding
 
 
 @pytest.mark.parametrize('failure',['missing','wrong_alias','missing_basis'])
@@ -301,6 +301,12 @@ def test_revision_cross_batch_evidence_and_temporal_blockers_reach_model(tmp_pat
         body=next(json.loads(m['content']) for m in request['request']['messages']
             if m.get('content','').startswith('{"clinical_reference":'))
         tasks.setdefault(request['stage'],[]).append(body['input'])
+        if request['stage']=='cp-adjudication':
+            assert body['task_scope']=={
+                'target_candidate_handles':[body['input']['candidates'][0]['candidate_handle']],
+                'directory_role':'REFERENCE_ONLY_DO_NOT_ADJUDICATE',
+                'instruction':'仅裁决target_candidate_handles；all_candidate_directory仅用于跨批次比较，不得为目录中的其他候选输出item。',
+            }
     for payload in tasks['cp-adjudication']:
         assert len(payload['candidates'])==1 and len(payload['all_candidate_directory'])==2
         for candidate in payload['all_candidate_directory']:
@@ -339,6 +345,9 @@ def test_revision_cp_field_presence_survives_full_live_adapter_and_repair(tmp_pa
     task=json.loads((tmp_path/'case/tasks/cp-adjudication-001.json').read_text())
     inherited=('cp_origin','trigger','clinical_phase','decision_domain','decision_question')
     assert all(k not in task['items'][0] and k not in candidate['adjudication'] for k in inherited)
+    case.task_parent_handles=set()
+    with pytest.raises(BindingError,match='CP_ADJUDICATION_CANDIDATE_OUTSIDE_CURRENT_REQUEST'):
+        case.validate_item('cp-adjudication',task['items'][0])
     from pancreatic_agent.episode_construction.semantic import CPAdjudication
     assert not {'cp_origin','trigger'} & set(CPAdjudication.model_json_schema()['required'])
     assert len(result['live_stage_receipts'])==8

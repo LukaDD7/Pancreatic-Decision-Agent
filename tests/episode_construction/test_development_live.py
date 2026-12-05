@@ -181,6 +181,31 @@ def test_development_reuse_and_rerun_use_only_compatible_outputs(development_cli
     assert any("Synthetic edited instruction." in (m.content or "") for m in adapter.calls[0].messages)
 
 
+def test_development_reuse_separates_code_provenance_from_task_compatibility():
+    previous = {
+        "model": "synthetic-model",
+        "source_scope_sha256": "sources",
+        "task_input_token_limit": 119072,
+        "budget": {"max_output_tokens": 10000, "effective_request_tokens": 131072},
+        "request_contract_sources": {"live.py": "old-code"},
+        "skills": {"discovery": "old-skill"},
+    }
+    current = json.loads(json.dumps(previous))
+    current["request_contract_sources"]["live.py"] = "new-code"
+    assert live._development_reuse_config_compatible(previous, current)
+
+    current["budget"]["max_output_tokens"] = 20000
+    assert not live._development_reuse_config_compatible(previous, current)
+    current["task_input_token_limit"] = 109072
+    assert live._development_reuse_config_compatible(previous, current)
+    current["budget"]["max_output_tokens"] = 9000
+    assert not live._development_reuse_config_compatible(previous, current)
+
+    current["budget"]["max_output_tokens"] = 20000
+    current["model"] = "different-model"
+    assert not live._development_reuse_config_compatible(previous, current)
+
+
 def test_development_request_limit_bounds_gateway_retries(development_cli):
     run, _, _ = development_cli
     retryable = ProviderObservation(status="PROVIDER_ERROR", error_code="SYNTHETIC_RATE_LIMIT", retryable=True)

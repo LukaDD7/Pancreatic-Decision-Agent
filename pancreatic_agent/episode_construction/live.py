@@ -187,6 +187,26 @@ class GatewayLedgerBudget(Budget):
         return None
 
 
+def _development_reuse_config_compatible(previous, current):
+    previous_cap = previous.get("budget", {}).get("max_output_tokens")
+    current_cap = current.get("budget", {}).get("max_output_tokens")
+    if previous_cap != current_cap:
+        if not isinstance(previous_cap, int) or not isinstance(current_cap, int) or current_cap < previous_cap:
+            return False
+        if current.get("task_input_token_limit") != previous.get("task_input_token_limit") - (current_cap - previous_cap):
+            return False
+        previous = {**previous, "budget": {k: v for k, v in previous["budget"].items() if k != "max_output_tokens"}}
+        current = {**current, "budget": {k: v for k, v in current["budget"].items() if k != "max_output_tokens"}}
+        previous = {k: v for k, v in previous.items() if k != "task_input_token_limit"}
+        current = {k: v for k, v in current.items() if k != "task_input_token_limit"}
+    task_checked = {"skills", "effective_prompts", "stage_schemas", "enable_transition_analysis"}
+    provenance = {"request_contract_sources"}
+    ignored = task_checked | provenance
+    return {k: v for k, v in previous.items() if k not in ignored} == {
+        k: v for k, v in current.items() if k not in ignored
+    }
+
+
 def usage_totals(repository, run_id=None, *, patient_id=None):
     if run_id and patient_id: raise ValueError("CHOOSE_RUN_OR_PATIENT_SCOPE")
     query="SELECT m.* FROM model_invocations m JOIN runs r ON r.run_id=m.run_id"
@@ -602,7 +622,7 @@ class LiveCase:
             development=development,timeout_seconds=timeout_seconds)
         harness_config=HarnessConfig(context_window=budget.effective_request_tokens,output_reservation=budget.max_output_tokens,
             headroom_tokens=budget.headroom_tokens,max_requests=budget.case_request_cap,max_total_tokens=budget.case_token_cap,
-            max_steps_per_turn=6,max_inline_tool_tokens=budget.max_inline_tool_tokens)
+            max_steps_per_turn=12,max_inline_tool_tokens=budget.max_inline_tool_tokens)
         self.harness=Harness(case_id=alias,run_dir=self.out/"harness",cache_dir=self.out/"unused-cache",
             transport=self.transport,config=harness_config,skills_dirs=[self.registry.skills_root])
         self.harness.case_budget=GatewayLedgerBudget(**dataclasses.asdict(self.harness.case_budget))
@@ -616,10 +636,7 @@ class LiveCase:
         if self.reuse_from:
             try:
                 previous = json.loads((self.reuse_from / "run_config.json").read_text())
-                per_stage = {"skills", "effective_prompts", "stage_schemas", "enable_transition_analysis"}
-                if {k: v for k, v in previous.items() if k not in per_stage} != {
-                    k: v for k, v in config.items() if k not in per_stage
-                }:
+                if not _development_reuse_config_compatible(previous, config):
                     raise ValueError("Configuration changed")
                 values = json.loads((self.reuse_from / "responses.json").read_text())
                 self.reuse_responses = {row.stage: row for row in map(RecordedResponse.model_validate, values)}
@@ -737,9 +754,17 @@ class LiveCase:
             self.normalization_catalog=NormalizationEvidence(
                 [BoundStatement.model_validate(e) for e in self.result["discovery"]],
                 self.binding, self.normalization_evidence)
+        elif stage == "cp-adjudication":
+            self.task_parent_handles={c["candidate_handle"] for c in payload["candidates"]}
         public_payload=translate(payload,self.handles); assert_model_surface(public_payload)
         task_input={"stage":stage,"input":public_payload,"item_schema":schema.model_json_schema(),
             "clinical_reference":self.registry.model_rules() if stage in {"domain-projection","cp-adjudication"} else None}
+        if stage == "cp-adjudication":
+            task_input["task_scope"]={
+                "target_candidate_handles":[self.handles[c["candidate_handle"]] for c in payload["candidates"]],
+                "directory_role":"REFERENCE_ONLY_DO_NOT_ADJUDICATE",
+                "instruction":"仅裁决target_candidate_handles；all_candidate_directory仅用于跨批次比较，不得为目录中的其他候选输出item。",
+            }
         if TokenMeter().measure_text(canonical(task_input))>self.task_input_token_limit:
             raise PilotBudgetStop("STAGE_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
         key=digest(task_input)
@@ -935,6 +960,8 @@ class LiveCase:
             self.normalization_catalog.validate(row)
         if stage in {"cp-adjudication","temporal-eligibility","research-material-projection"} and row["candidate_handle"] not in {c["candidate_handle"] for c in self.result["opportunities"]}:
             raise BindingError("UNKNOWN_CANDIDATE_HANDLE")
+        if stage == "cp-adjudication" and row["candidate_handle"] not in self.task_parent_handles:
+            raise BindingError("CP_ADJUDICATION_CANDIDATE_OUTSIDE_CURRENT_REQUEST")
         if stage=="research-material-projection":
             for h in row["proposed_source_handles"]:self.binding.require(h)
 

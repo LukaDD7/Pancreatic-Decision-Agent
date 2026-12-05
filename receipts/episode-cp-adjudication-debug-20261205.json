@@ -1,0 +1,199 @@
+{
+  "format": "episode-cp-adjudication-debug-receipt-1.0",
+  "date": "2026-12-05",
+  "status": "SCOPE_FIX_IMPLEMENTED_PROVIDER_TRANSIENT_BLOCKS_FINAL_BATCH",
+  "purpose": "OLD_ARCHITECTURE_ADJUDICATION_DEBUG_ONLY",
+  "clinical_reference_created": false,
+  "clinical_context_compressed": false,
+  "completed_source_run": {
+    "path": "private/episode-harness-dev/SCALE-01-mfv7011z",
+    "completed_through": "normalization",
+    "result_sha256": "83626717b360657f40c48c8256b003b5d19410dbf5ecef5abdf2bd930ffc01e9",
+    "discovery_tasks": 7,
+    "normalization_tasks": 5,
+    "source_run_modified": false
+  },
+  "initial_failures": [
+    {
+      "path": "private/episode-harness-dev/SCALE-01-78w7yfp4",
+      "stage": "cp-adjudication",
+      "unit": "001",
+      "invocation_id": "INV-e6df463e4f11f6089881cca5d596d494",
+      "prompt_sha256": "72df7ca493d6014598a35ed2498c5ee384a634aed47b05f220d7a566868d86e8",
+      "terminal_status": "EXTERNAL_OUTCOME_UNKNOWN",
+      "attempts": [
+        {"http_status": 500, "exception_types": ["InternalServerError", "HTTPStatusError"]},
+        {"http_status": null, "exception_types": ["APIConnectionError", "ConnectError", "EndOfStream", "SSLEOFError"], "ssl_errno": 8}
+      ],
+      "http_attempt_count": 2,
+      "latency_seconds": 1.324795,
+      "reported_tokens": 0,
+      "provider_response_body_recoverable": false,
+      "same_invocation_redispatched_after_unknown": false
+    },
+    {
+      "path": "private/episode-harness-dev/SCALE-01-73sg2cnz",
+      "stage": "cp-adjudication",
+      "unit": "001",
+      "invocation_id": "INV-cabf83532848d45c4c1c532cc7897ce2",
+      "prompt_sha256": "72df7ca493d6014598a35ed2498c5ee384a634aed47b05f220d7a566868d86e8",
+      "terminal_status": "EXTERNAL_OUTCOME_UNKNOWN",
+      "attempts": [
+        {"http_status": null, "exception_types": ["APIConnectionError", "ConnectError", "EndOfStream", "SSLEOFError"], "ssl_errno": 8}
+      ],
+      "http_attempt_count": 1,
+      "latency_seconds": 0.679436,
+      "reported_tokens": 0,
+      "same_invocation_redispatched_after_unknown": false
+    }
+  ],
+  "request_comparison": {
+    "initial_failures_have_identical_model_request_except_request_id": true,
+    "initial_message_characters": [3304, 1386, 71474],
+    "current_candidate_count": 20,
+    "global_directory_count": 117,
+    "model": "deepseek-v4.1-flash",
+    "response_mode": "JSON_OBJECT",
+    "thinking": "disabled",
+    "initial_max_output_tokens": 10000,
+    "initial_timeout_seconds": 240,
+    "first_successful_cp_prompt_tokens": 25899,
+    "largest_successful_discovery_prompt_tokens": 37749,
+    "largest_successful_normalization_prompt_tokens": 14003,
+    "deterministic_context_or_schema_failure_supported": false
+  },
+  "controlled_experiments": [
+    {
+      "id": "01-minimal",
+      "path": "private/episode-harness-dev/cp-adjudication-diagnostics/01-minimal.json",
+      "result": "SUCCESS",
+      "prompt_tokens": 17,
+      "completion_tokens": 6,
+      "total_tokens": 23,
+      "latency_seconds": 1.517923
+    },
+    {
+      "id": "02-cp-single-candidate",
+      "path": "private/episode-harness-dev/cp-adjudication-diagnostics/02-cp-single-candidate.receipt.json",
+      "result": "SUCCESS_SCHEMA_VALID",
+      "candidate_count": 1,
+      "prompt_tokens": 5014,
+      "completion_tokens": 412,
+      "total_tokens": 5426,
+      "finish_reason": "stop",
+      "latency_seconds": 3.980809
+    },
+    {
+      "id": "original-full-batch-step-cap",
+      "path": "private/episode-harness-dev/SCALE-01-inprre8l",
+      "result": "STAGE_NOT_COMPLETE_MAX_STEPS",
+      "configured_max_steps": 6,
+      "successful_model_turns": 6,
+      "reported_tokens": 191300,
+      "prompt_tokens": 191096,
+      "completion_tokens": 204
+    },
+    {
+      "id": "12-steps-output-10000",
+      "path": "private/episode-harness-dev/SCALE-01-3g0poawp",
+      "result": "OUTPUT_TRUNCATED",
+      "successful_tool_turns": 6,
+      "final_finish_reason": "length",
+      "final_completion_tokens": 10000,
+      "complete_unique_directory_items_in_unterminated_output": 84,
+      "reported_tokens": 239271
+    },
+    {
+      "id": "12-steps-output-20000",
+      "path": "private/episode-harness-dev/SCALE-01-ff30g13a",
+      "result": "OUTPUT_TRUNCATED",
+      "successful_tool_turns": 6,
+      "final_finish_reason": "length",
+      "final_completion_tokens": 20000,
+      "complete_unique_directory_items_in_unterminated_output": 102,
+      "reported_tokens": 249271
+    },
+    {
+      "id": "12-steps-output-40000-before-scope-fix",
+      "path": "private/episode-harness-dev/SCALE-01-oovg1828",
+      "result": "COMPLETED_BUT_TARGET_SCOPE_INVALID",
+      "http_attempts": 23,
+      "model_turns": 23,
+      "reported_tokens": 679715,
+      "unknown_usage_invocations": 0,
+      "unit_001_target_candidates": 20,
+      "unit_001_returned_candidates": 117,
+      "unit_001_model_turns": 3,
+      "unit_001_prompt_tokens": 82875,
+      "unit_001_completion_tokens": 9860,
+      "evidence": "The first unit adjudicated the entire directory; later units overlapped. No output truncation occurred, so output budget alone did not correct task scope."
+    },
+    {
+      "id": "03-minimal-after-scope-unknown",
+      "path": "private/episode-harness-dev/cp-adjudication-diagnostics/03-minimal-after-scope-unknown.json",
+      "result": "EXTERNAL_OUTCOME_UNKNOWN",
+      "error_type": "APITimeoutError",
+      "timeout_seconds": 30,
+      "clinical_content_included": false
+    },
+    {
+      "id": "04-minimal-after-pause",
+      "path": "private/episode-harness-dev/cp-adjudication-diagnostics/04-minimal-after-pause.json",
+      "result": "PROVIDER_HTTP_ERROR",
+      "error_type": "BadRequestError",
+      "http_status": 400,
+      "latency_seconds": 4.315228,
+      "provider_response_body_recoverable": false,
+      "clinical_content_included": false,
+      "note": "The provider application responded, but the minimal request was rejected. No further model calls were dispatched."
+    }
+  ],
+  "scope_fixed_run": {
+    "path": "private/episode-harness-dev/SCALE-01-ne9kv7ky",
+    "status": "EXTERNAL_OUTCOME_UNKNOWN_NO_REDISPATCH",
+    "successful_model_turns_before_failure": 2,
+    "successful_reported_tokens": 52836,
+    "unknown_invocation_id": "INV-74cab731d87c41bb8b6c27c16dc85f1b",
+    "unknown_latency_seconds": 0.227875,
+    "target_scope_reached_actual_request": true,
+    "complete_final_batch_obtained": false
+  },
+  "implementation": {
+    "files": [
+      "pancreatic_agent/episode_construction/live.py",
+      "tests/episode_construction/test_development_live.py",
+      "tests/episode_construction/test_live_controls.py",
+      ".vscode/launch.json"
+    ],
+    "max_steps_per_turn": 12,
+    "max_output_tokens_for_debug": 40000,
+    "cp_target_scope_explicit_in_model_input": true,
+    "runtime_rejects_cp_items_outside_current_batch": true,
+    "directory_still_supplied_without_clinical_compression": true,
+    "reuse_permits_code_provenance_change_and_output_cap_increase_only": true,
+    "reuse_checks_skill_prompt_schema_source_model_and_derived_input_cap": true,
+    "prompt_or_schema_changed_for_discovery_or_normalization": false
+  },
+  "unexpected_intermediate_run": {
+    "path": "private/episode-harness-dev/SCALE-01-0c65yt0j",
+    "cause": "An intermediate reuse-compatibility edit omitted the derived task_input_token_limit comparison, so completed Discovery tasks were not reused.",
+    "http_attempts": 4,
+    "reported_tokens": 104659,
+    "discovery_units_requested": ["001", "002", "003"],
+    "normalization_requested": false,
+    "old_outputs_modified": false,
+    "regression_added": true
+  },
+  "verification": {
+    "targeted_tests_passed": 40,
+    "full_pytest_passed": 612,
+    "git_diff_check": "PASS",
+    "ruff_full_pass_claimed": false,
+    "ruff_note": "The two initially changed files retain unrelated pre-existing lint findings; no new helper or test lines were implicated."
+  },
+  "remaining": [
+    "The provider-internal reason for the first HTTP 500 is unrecoverable because response bodies were not persisted.",
+    "The scope-fixed batch still needs a successful real run after the provider connection path stabilizes.",
+    "No clinical correctness or formal research eligibility is claimed."
+  ]
+}
