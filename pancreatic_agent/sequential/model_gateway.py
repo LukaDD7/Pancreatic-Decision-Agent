@@ -147,7 +147,11 @@ class UnifiedModelGateway:
         self.repository.bind_source_construction_request(request, context, sources,
                                                         self.provider_profile, config_hash)
 
-    async def invoke(self, request: ModelRequest, context: InvocationContext) -> ModelCallResult:
+    async def invoke(self, request: ModelRequest, context: InvocationContext, *,
+                     attempt_limit: int | None = None) -> ModelCallResult:
+        max_attempts = self.max_attempts if attempt_limit is None else min(attempt_limit, self.max_attempts)
+        if max_attempts < 1:
+            raise ValueError("attempt_limit must be positive")
         if context.cache_namespace != expected_cache_namespace(context):
             raise ValueError("CACHE_NAMESPACE_BINDING_MISMATCH")
         if self.repository is None:
@@ -193,7 +197,7 @@ class UnifiedModelGateway:
                 return cached
         attempts: list[HTTPAttempt] = []
         final: ModelCallResult | None = None
-        for attempt_number in range(1, self.max_attempts + 1):
+        for attempt_number in range(1, max_attempts + 1):
             if self.repository is not None:
                 reserved = self.repository.reserve_http_attempt(invocation_id)
                 if reserved != attempt_number:
@@ -272,7 +276,7 @@ class UnifiedModelGateway:
                                         http_status=observation.http_status))
             final = self._result(request.request_id, invocation_id, request_hash,
                                  observation.status, observation, attempts)
-            if not observation.retryable or attempt_number >= self.max_attempts:
+            if not observation.retryable or attempt_number >= max_attempts:
                 break
             await self.sleeper(min(0.1 * (2 ** (attempt_number - 1)), 2.0))
         assert final is not None

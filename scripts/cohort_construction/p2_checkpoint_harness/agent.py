@@ -82,8 +82,8 @@ class Budget:
     """
 
     max_turns: int = 12
-    max_requests: int = 60
-    max_total_tokens: int = 3_000_000
+    max_requests: int | None = 60
+    max_total_tokens: int | None = 3_000_000
     max_steps_per_turn: int = 12
     spent_requests: int = 0
     spent_tokens: int = 0
@@ -91,6 +91,8 @@ class Budget:
     def __post_init__(self):
         for name in ("max_turns", "max_requests", "max_total_tokens", "max_steps_per_turn"):
             value = getattr(self, name)
+            if value is None and name in ("max_requests", "max_total_tokens"):
+                continue
             if not isinstance(value, int) or value <= 0:
                 raise ValueError("AGENT_BUDGET_INVALID:" + name)
         for name in ("spent_requests", "spent_tokens"):
@@ -106,9 +108,9 @@ class Budget:
 
     def exhausted(self):
         """The stop reason if another request would exceed the case's caps."""
-        if self.spent_requests >= self.max_requests:
+        if self.max_requests is not None and self.spent_requests >= self.max_requests:
             return STOP_REQUEST_BUDGET
-        if self.spent_tokens >= self.max_total_tokens:
+        if self.max_total_tokens is not None and self.spent_tokens >= self.max_total_tokens:
             return STOP_TOKEN_BUDGET
         return None
 

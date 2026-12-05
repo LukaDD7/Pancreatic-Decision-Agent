@@ -279,6 +279,9 @@ class ArtifactRepository:
             os.close(descriptor)
 
 
+EPISODE_DEVELOPMENT_BUDGET_ID = "episode-development"
+
+
 class RunRepository:
     def __init__(self, database: str | Path, artifacts: ArtifactRepository):
         self.database = Path(database)
@@ -544,9 +547,13 @@ class RunRepository:
         refs = list(sources)
         required = {"source_handle", "patient_alias", "body_sha256", "source_version",
                     "deidentification_receipt_sha256", "authorization_basis"}
+        development = context.budget_id == EPISODE_DEVELOPMENT_BUDGET_ID
+        valid_expiry = (development and expires_at is None) or (
+            isinstance(expires_at, (float, int)) and math.isfinite(expires_at) and expires_at > time.time()
+        )
         if (context.purpose != "D_evo" or context.condition != "EPISODE_CONSTRUCTION_RETROSPECTIVE"
                 or not refs or not authorized_by or not model or not output_contracts
-                or not isinstance(expires_at, (float, int)) or not math.isfinite(expires_at) or expires_at <= time.time()
+                or not valid_expiry
                 or any(not required <= r.keys() or any(not r[k] for k in required)
                        or r["patient_alias"] != context.patient_id for r in refs)
                 or len({r["source_handle"] for r in refs}) != len(refs)
@@ -566,7 +573,7 @@ class RunRepository:
                 raise BindingMismatch("CANNOT_REAUTHORIZE_SOURCE_RUN")
             grant = secrets.token_hex(24)
             self.connection.execute("INSERT INTO run_authorizations VALUES(?,?,?,?,0)",
-                                    (context.run_id, grant, _json(scope), expires_at))
+                                    (context.run_id, grant, _json(scope), math.inf if expires_at is None else expires_at))
             self._audit_locked(context.run_id, "SOURCE_CONSTRUCTION_AUTHORIZED",
                                {"scope_sha256":canonical_sha256(scope), "expires_at":expires_at}, grant)
         return grant
@@ -711,9 +718,16 @@ class RunRepository:
                 refusal = exc
             else:
                 refusal = None
+            # The independent Episode runner uses zero to represent an unset
+            # request cap in the existing non-null SQLite column.
+            unlimited = False
+            if refusal is None and run["max_model_requests"] == 0:
+                _, scope = self.current_run_authorization(invocation["run_id"])
+                unlimited = (scope["purpose"] == "SOURCE_CONSTRUCTION_RETROSPECTIVE"
+                             and scope["context"]["budget_id"] == EPISODE_DEVELOPMENT_BUDGET_ID)
             used = self.connection.execute("SELECT COALESCE(SUM(http_attempt_count),0) AS used FROM model_invocations WHERE run_id=?",
                                            (invocation["run_id"],)).fetchone()["used"]
-            if refusal is None and used < run["max_model_requests"]:
+            if refusal is None and (unlimited or used < run["max_model_requests"]):
                 number = invocation["http_attempt_count"] + 1
                 self.connection.execute("UPDATE model_invocations SET http_attempt_count=?,updated_at=? WHERE invocation_id=?",
                                         (number, utc_now(), invocation_id))

@@ -1,0 +1,63 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "PDAC Episode · SCALE-01 到 Lifecycle",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.cohort_construction.p2_checkpoint_harness.run_episode_live",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env.local",
+      "env": { "PYTHONPATH": "${workspaceFolder}" },
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "args": [
+        "--patient", "SCALE-01",
+        "--output", "${workspaceFolder}/private/episode-harness-dev"
+      ]
+    },
+    {
+      "name": "PDAC Episode · 选择病例和停止阶段",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.cohort_construction.p2_checkpoint_harness.run_episode_live",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env.local",
+      "env": { "PYTHONPATH": "${workspaceFolder}" },
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "args": [
+        "--patient", "${input:episodePatient}",
+        "--stop-after", "${input:episodeStop}",
+        "--output", "${workspaceFolder}/private/episode-harness-dev"
+      ]
+    }
+  ],
+  "inputs": [
+    {
+      "id": "episodePatient",
+      "type": "promptString",
+      "description": "来源包中的患者别名",
+      "default": "SCALE-01"
+    },
+    {
+      "id": "episodeStop",
+      "type": "pickString",
+      "description": "保存该阶段结果后结束",
+      "default": "discovery",
+      "options": [
+        "source-preparation",
+        "source-inventory",
+        "discovery",
+        "normalization",
+        "cp-adjudication",
+        "episode-lifecycle",
+        "transition",
+        "temporal-eligibility",
+        "research-material-projection"
+      ]
+    }
+  ]
+}

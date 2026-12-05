@@ -5,6 +5,28 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "EP12-DEV-001",
+      "problem": "Ordinary experiments inherited historical Pilot authorization, cumulative caps, and patient-wide quarantine after an unknown call.",
+      "implementation": "Use the prepared deidentified delivery, a fresh experiment and ledger, and optional per-experiment caps. Preserve unresolved usage in the ledger that observed it.",
+      "positive_control": "A new experiment for the same alias completes Discovery and the old ledger keeps its original bytes.",
+      "negative_control": "An unknown send remains unknown and receives no automatic retry. An explicit request cap includes all HTTP attempts.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_independent_development_ignores_historical_unknown",
+        "tests/episode_construction/test_development_live.py::test_development_request_limit_bounds_gateway_retries"
+      ]
+    },
+    {
+      "id": "EP12-DEV-002",
+      "problem": "Stage debugging and reuse coupled new work to the historical run identity and exact configuration.",
+      "implementation": "Support stage stops, compatible completed task reuse with its request lineage, and a forced rerun from an explicit stage.",
+      "positive_control": "The reused Normalization task restores its own evidence references and uses zero new model calls.",
+      "negative_control": "A changed Discovery Skill or an explicit rerun cutoff sends fresh requests in a separate experiment.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_development_stop_stage",
+        "tests/episode_construction/test_development_live.py::test_development_reuse_and_rerun_use_only_compatible_outputs"
+      ]
+    },
+    {
       "id": "EP12-PI-001",
       "problem": "An Agent-authored local overlay reported PI approval before a human had approved its exact file hash.",
       "implementation": "Preserve the v1 archive and create a v2 Agent draft. Validate a separate write-once receipt against an explicit human decision naming the exact overlay SHA-256.",

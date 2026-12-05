@@ -46,8 +46,8 @@ class HarnessConfig:
     max_inline_tool_tokens: int = 12_000
     max_inline_unit_tokens: int = 60_000
     max_turns: int = 12
-    max_requests: int = 80
-    max_total_tokens: int = 6_000_000
+    max_requests: int | None = 80
+    max_total_tokens: int | None = 6_000_000
     # This bounds one whole agent task, not one tool batch. A case-level task
     # needs list -> read -> record -> finish; fourteen total steps stopped the
     # first real relation run before it could write its first edge.
