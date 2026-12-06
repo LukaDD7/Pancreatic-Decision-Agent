@@ -21,8 +21,9 @@ class EpisodeHarnessError(ValueError):
 
 
 class EpisodeHarness:
-    def __init__(self, exported_case: Any):
+    def __init__(self, exported_case: Any, *, preserve_projection_occurrences: bool = False):
         self.case_id = exported_case.case_id
+        self._preserve_projection_occurrences = preserve_projection_occurrences
         self._episodes = {item.episode_id: item for item in exported_case.episodes}
         self._checkpoints = {item.checkpoint_id: item for item in exported_case.checkpoints}
         self._tasks = {item.content_sha256: item for item in exported_case.tasks}
@@ -113,7 +114,9 @@ class EpisodeHarness:
             actual_hash = canonical_sha256(citation.model_dump(mode="json"))
             if actual_hash != entry.permitted_citation_ref.sha256 or citation.evidence_version_ref != entry.evidence_version_ref:
                 raise EpisodeHarnessError("PERMITTED_CITATION_HASH_MISMATCH:" + cp_id)
-            projection = (citation.source_id, citation.permitted_text_sha256)
+            # A frozen span projection gives each licensed occurrence its own version.
+            projection = (citation.evidence_version_ref if self._preserve_projection_occurrences
+                          else (citation.source_id, citation.permitted_text_sha256))
             if projection not in seen_projections:
                 citations.append(citation)
                 seen_projections.add(projection)

@@ -182,29 +182,36 @@ def review_one(path, archive, label, target, provider, plan):
         return outcome["status"]
 
 
-def audit_call(archive, label, target, provider, plan, payload):
+def audit_call(archive, label, target, provider, plan, payload, *,
+               stage="batch-environment-review", prompt=REVIEW_PROMPT):
     adapter = OpenAISDKAdapter(api_key=provider.api_key, thinking=provider.thinking,
         base_url=provider.chat_completions_url.removesuffix("/chat/completions"))
     with asyncio.Runner() as runner, closing(RunRepository(target / "runs.sqlite3", ArtifactRepository(target / "artifacts"))) as repository:
         try:
             profile = EpisodeExecutionProfile.for_development(adapter, REVIEW_MODEL, max_output_tokens=16384, http_max_attempts=2)
-            gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=profile.http_max_attempts)
-            run_id = "B-ENVIRONMENT-" + archive.checkpoints[label].checkpoint_id
+            is_environment_review = stage == "batch-environment-review"
+            gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=profile.http_max_attempts,
+                                          record_attempts=not is_environment_review)
+            run_id = ("B-ENVIRONMENT-" if is_environment_review else stage + "-") + archive.checkpoints[label].checkpoint_id
             ctx = InvocationContext(patient_id=archive.alias, purpose="D_evo", condition="EPISODE_CONSTRUCTION_RETROSPECTIVE",
                 repetition=0, run_id=run_id, budget_id=EPISODE_DEVELOPMENT_BUDGET_ID, cache_namespace="pending")
             ctx = ctx.model_copy(update={"cache_namespace": expected_cache_namespace(ctx)})
-            config_hash = digest([plan, profile.run_config(), gateway.provider_profile, label, digest(payload)])
+            binding = [plan, profile.run_config(), gateway.provider_profile, label, digest(payload)]
+            if not is_environment_review:
+                binding.extend((stage, digest(prompt)))
+            config_hash = digest(binding)
             repository.ensure_run(run_id, archive.alias, "D_evo", max_model_requests=0)
             scope = [{"source_handle": internal, "patient_alias": archive.alias, "body_sha256": source.text_sha256,
                       "source_version": source.source_version, "deidentification_receipt_sha256": digest(archive.ingress),
                       "authorization_basis": source.authorization_basis}
                      for internal, source in archive.pool.binding.sources.items()]
-            gateway.start_source_construction(ctx, scope, REVIEW_MODEL, [CONTRACT], config_hash,
+            contract = "EPISODE12_" + stage.replace("-", "_").upper()
+            gateway.start_source_construction(ctx, scope, REVIEW_MODEL, [contract], config_hash,
                 authorized_by=DEVELOPMENT_SCOPE, expires_at=None)
             transport = GatewayTransport(gateway, ctx, scope, config_hash, REVIEW_MODEL, target / "requests",
                 contract_prefix="EPISODE12", request_prefix="ENV", execution=profile, runner=runner)
-            transport.stage, transport.unit = "batch-environment-review", label
-            return transport.complete([{"role": "system", "content": REVIEW_PROMPT},
+            transport.stage, transport.unit = stage, label
+            return transport.complete([{"role": "system", "content": prompt},
                                        {"role": "user", "content": canonical(payload)}])
         finally:
             runner.run(adapter.aclose())
@@ -219,7 +226,8 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
     output, matrix = args.output.resolve(), args.matrix.resolve()
-    if not output.is_relative_to(matrix) or matrix == output or not matrix.is_relative_to(ROOT / "private"):
+    private = Path(git(matrix, "rev-parse", "--show-toplevel")) / "private"
+    if not output.is_relative_to(matrix) or matrix == output or not matrix.is_relative_to(private):
         parser.error("output must be under the ignored private matrix")
     baseline = read(matrix / "manifest.json")
     cases = {row["alias"]: row for row in baseline["cases"] if row["alias"] in baseline["layer2_aliases"]}
