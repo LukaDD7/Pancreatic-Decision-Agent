@@ -44,6 +44,8 @@ from .evidence_visibility import (
     VisibilityPool,
     clock_window,
     clocks_with,
+    NARRATIVE_TYPE,
+    clinical_type,
 )
 from .live import (
     DEVELOPMENT_SCOPE,
@@ -120,8 +122,10 @@ default_withheld_excerpts 明确列出程序没有释放的原文区段。
 review_tasks 提供程序生成的候选来源。
 sources 提供来源目录及候选文书正文。
 
-不得重新审查全患者资料，不得重新分类
-已经确定 AVAILABLE 或 UNAVAILABLE 的证据。
+不得无边界地重新审查全患者资料。
+
+但必须完整复核指定的临床文书，
+包括其默认已经可见及默认未释放的部分。
 
 A. Delayed Objective Reports
 
@@ -144,20 +148,54 @@ A. Delayed Objective Reports
 对于每个候选报告，必须完成整体可获得性判断，
 不能只找到一个支持当前决策的发现就结束复核。
 
-B. Current CP Decision Documents
+B. Narrative Source Selection
 
-检查 CP anchor sources。
+review_tasks.narrative_selection_sources 列出需要完整复核的
+临床文书，每个来源必须提交一个 SELECT_SOURCE 操作。
 
-当同期文书同时包含前置临床事实和当前实际管理答案时，
-必须拆分为独立断言：
+对于这些来源，你不是在默认投影上进行增量修改，
+而是重新确定该来源的完整合法原文范围。
 
-- 前置临床事实：AVAILABLE。
-- 当前实际决策及其执行后果：UNAVAILABLE。
+选择所有在当前决策发生前已经形成或可能合法获得的
+临床信息，包括：
 
-两项必须配对提交。
+- 病史、症状、体征、生命体征及检查结果；
+- 既往临床判断、治疗计划、承诺及管理行为；
+- 患者意愿、风险评估及治疗反应；
+- 阳性、阴性、正常及不确定的发现。
 
-supported_by 使用同一来源中支持目标事实的原文。
-程序已经绑定的 CP trigger 提供配对上下文。
+排除：
+
+- 当前目标决策的实际管理答案；
+- 当前选择的执行过程及其后果；
+- 决策后才形成的临床事实；
+- 无法建立合理可获得性依据的信息。
+
+选择的目标是完整性与时间忠实性，
+不是当前决策相关性。
+
+必须阅读整份文书，而不是只复核 Construction 引文。
+
+Construction anchor 用于定位目标临床决策，
+不限制合法前置事实的原文范围。
+
+即使文书在决策后才创建或书写，
+也可以根据明确的临床活动顺序恢复其中的前置事实。
+
+例如，手术记录可以先记载术中探查，
+随后记载基于探查作出的管理决定，
+最后记载手术执行和术后结果。
+
+在这种情况下，应恢复能够明确判断为决策前形成的
+探查事实，而不要求另一份文书重复记载相同发现。
+
+仅凭文字排列顺序不足以证明真实临床时序。
+必须结合临床活动之间的关系、记录时钟及决策定义判断。
+
+对于已默认释放的文书，也必须完整选择其合法信息，
+而不只是列出需要新增的原文。
+
+未被选中的内容不会进入当前 CP 的证据环境。
 
 C. Historical Plans
 
@@ -306,6 +344,12 @@ D. Scope restriction
 
 ## 5. 增量操作规则
 
+本节增量规则适用于客观报告及其他非完整选择来源。
+
+narrative_selection_sources 中的临床文书采用
+SELECT_SOURCE 完整替换语义，遵循第6.1节，
+不适用只提交增量变化的要求。
+
 你只需要提交能够改变实际证据释放范围的必要操作。
 
 AVAILABLE：
@@ -349,18 +393,133 @@ UNAVAILABLE：
 reason 与 evidence 的实际原文范围必须一致。
 
 
-### 6.1 同期混合决策文书
+### 6.1 临床文书完整选择
 
-对于已经由 Construction 绑定的同期决策原文，
-如果同一段原文包含前置临床事实与当前管理答案：
+对于 narrative_selection_sources 中的每个来源，
+使用 SELECT_SOURCE：
 
-- 提交 AVAILABLE，精确指向前置临床事实；
-- 提交 UNAVAILABLE，精确指向后续管理答案；
-- 两项使用同一完整决策引文作为 supported_by；
-- 两个操作范围不得重叠。
+{
+  "operation": "SELECT_SOURCE",
+  "source_handle": "Sxxxx",
+  "release": [
+    {
+      "quote": "连续且逐字一致的原文",
+      "reason": "该信息在当前决策前形成或可获得的依据"
+    }
+  ],
+  "reason": "该来源整体选择的临床与时序依据"
+}
 
-这是当前运行时对混合决策文书局部恢复的成对操作接口，
-不是要求你对其他默认未释放内容逐句提交遮蔽。
+release 可以包含多个不连续的原文区段。
+每一个 quote 本身必须连续，并与原文逐字一致。
+
+如果某段引文重复出现，可以使用 occurrence 指定位置。
+
+如果整个来源不具备合法可获得性，
+提交 release: []，并说明原因。
+
+如果整份文书均具备合法可获得性，
+可以将完整原文作为一个 quote。
+
+尽可能合并相邻且具有共同可获得性依据的原文，
+避免大量不必要的短句和重复操作。
+
+必须保留既往管理意向与历史承诺，
+不能将所有涉及手术、化疗或其他治疗方案的文字
+一概视为当前决策答案。
+
+同一份文书中，既往计划、当前正式承诺和后续执行
+可能属于不同的临床事件。
+
+对于 SELECT_SOURCE，不需要额外提交 AVAILABLE
+或 UNAVAILABLE，也不需要配对答案遮蔽操作。
+
+程序负责以选定范围替换该来源的默认投影。
+
+如果没有 narrative_selection_sources 字段，
+例如指定引文复核实验，则继续使用原有
+AVAILABLE / UNAVAILABLE 增量操作接口。
+
+对于每个拟释放的原文区段，必须分别判断：
+
+1. 其中包含哪些实际临床事件？
+2. 这些事件发生在当前目标决策之前还是之后？
+3. 是否包含当前目标决策的实际答案？
+4. 是否包含后续治疗经历、治疗反应或临床结局？
+
+一段原文中的多个事件可能具有不同的发生时间。
+不能因为其中第一个事件发生于CP之前，
+就认为整个区段均具有合法可获得性。
+
+尤其注意晚期病程记录中的历史回顾：
+患者早期入院时间不能作为后续所有治疗经历的时间依据。
+
+reason 应当说明该区段内事实与当前决策之间的
+实际临床时序关系，而不是仅说明文书的整体时间。
+
+引用时优先使用完整的自然段或独立临床命题。
+
+如果连续原文过长，可以拆成多个较短的连续引文，
+但不要为了缩短引文而省略合法临床信息。
+
+不得修改标点、空格、换行及原文措辞。
+
+### 6.1.1 提交前的来源内部时序复核
+
+完整选择不是复制整份文书，也不是复制整段患者历史。
+
+每个 release 区段都必须独立满足两个条件：
+
+1. 其中每一项临床事实，在当前目标决策发生之前
+   已经形成或具备合理可获得性。
+
+2. 其中不包含当前实际管理决定、执行过程或后续结果。
+
+特别注意以下情况：
+
+A. 后期回顾性文书
+
+后期文书可以记录早期合法历史，
+但不能因此释放该文书的整体标题、当前入院时间、
+后续治疗周期、后续疗效或后续诊疗状态。
+
+例如，六个月后形成的入院记录，
+其中的既往病史可能具备恢复资格，
+但六个月后的实际治疗经历不能提前释放。
+
+B. 出院文书
+
+区分既往入院信息、已经完成的治疗、
+出院决定、实际出院以及后续治疗安排。
+
+不能因为出院小结记录了合法既往病史，
+就一并释放出院日期、最终住院时长、
+实际出院决定及后续治疗安排。
+
+C. 手术文书
+
+如果目标决策发生于术中，
+应根据临床活动的实际先后顺序选择信息。
+
+术前评估及决策前探查可以具备恢复资格。
+
+手术结束时间、最终手术时长、实施术式、
+术中后续操作及术后状态，不得作为
+术中目标决策的前置事实释放。
+
+D. 历史管理计划
+
+既往已经形成的管理意向、知情同意和治疗承诺
+仍然属于合法历史信息。
+
+必须识别当前决策事件，而不是遮蔽所有相同术式
+或相同治疗名称。
+
+如果一个连续原文区段同时包含合法事实和未来信息，
+应拆成多个合法的连续引文。
+
+提交前逐项复核 release 中的所有引文，
+不要仅依据整份文书的总体 reason 判断其合法性。
 
 
 ### 6.2 晚发客观结果
@@ -571,6 +730,28 @@ class VisibilitySourceTools(SourceTools):
             "document_clocks": clocks,
         }
 
+def narrative_selection_handles(archive, visibility):
+    """Choose one public handle per identical narrative source group."""
+
+    pool = archive.pool
+    handles = {}
+
+    for row in archive.anchor_context[visibility.cp.label]:
+        handle = row["source_handle"]
+        source = pool.sources[handle]
+
+        if (
+            not source.authorized
+            or clinical_type(source) != NARRATIVE_TYPE
+        ):
+            continue
+
+        key = pool.duplicate_keys[handle]
+
+        if key not in handles:
+            handles[key] = handle
+
+    return sorted(handles.values())
 
 def model_input(archive, state, tools, fits, focus=None, review_options=None):
     cp = state.cp
@@ -663,6 +844,9 @@ def model_input(archive, state, tools, fits, focus=None, review_options=None):
             "scope": (
                 "Review only CP anchors, mixed decision documents, "
                 "and delayed objective reports."
+            ),
+            "narrative_selection_sources": narrative_selection_handles(
+                archive, state
             ),
         }
     if focus:
@@ -819,30 +1003,70 @@ def run_case(
         )
     for label in selected:
         visibility = CheckpointVisibility(archive.checkpoints[label], archive.pool)
+        required_selections = (
+            narrative_selection_handles(archive, visibility)
+            if transport is not None and not focus and not review_options
+            else None
+        )
         state, memory = visibility.materialize([])
         save_json(research / label / "default-state.json", state, immutable=True)
         save_json(research / label / "default-memory.json", memory, immutable=True)
         agent_receipt = {"status": "DEFAULT_ONLY"}
+
         if transport is not None and visibility.cp.boundary is None:
             agent_receipt = {"status": "HELD_UNKNOWN_BOUNDARY"}
+
         elif transport is not None:
             print(label, "Boyu visibility", flush=True)
+
             try:
                 assertions, run_receipt = run_agent(
-                    archive, visibility, transport, out, limits, focus, review_options
+                    archive,
+                    visibility,
+                    transport,
+                    out,
+                    limits,
+                    focus,
+                    review_options,
                 )
+
             except (RuntimeError, ValueError) as exc:
                 agent_receipt = {
                     "status": "FAILED_DEFAULTS_RETAINED",
                     "error_type": type(exc).__name__,
                     "traceback": traceback.format_exc(),
                 }
+
+                if required_selections:
+                    state, memory = visibility.materialize(
+                        [],
+                        required_selection_handles=required_selections,
+                    )
+
+                    agent_receipt["status"] = (
+                        "FAILED_REVIEW_CANDIDATES_HELD"
+                    )
+
             else:
                 state, memory = visibility.materialize(
-                    assertions, allowed_target_refs=review_options
+                    assertions,
+                    allowed_target_refs=review_options,
+                    required_selection_handles=required_selections,
                 )
-                agent_receipt = {"status": "COMPLETED", **run_receipt}
-        state["agent"] = {"review_mode": review_mode, **agent_receipt}
+
+                agent_receipt = {
+                    "status": (
+                        "COMPLETED_WITH_SELECTION_ISSUES"
+                        if state["source_selection_issues"]
+                        else "COMPLETED"
+                    ),
+                    **run_receipt,
+                }
+
+        state["agent"] = {
+            "review_mode": review_mode,
+            **agent_receipt,
+        }
         save_json(research / label / "evidence-state.json", state, immutable=True)
         material[label] = memory
         if memory["status"] == "HELD":
@@ -864,6 +1088,9 @@ def run_case(
             "memory_evidence_records": len(memory["evidence"]),
             "memory_excerpts": sum(
                 len(entry["excerpts"]) for entry in memory["evidence"]
+            ),
+            "source_selection_issues": len(
+                state.get("source_selection_issues", [])
             ),
         }
         save_json(research / "progress.json", summary)

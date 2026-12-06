@@ -12,7 +12,7 @@ from .binding import BindingError, SourceBinding, normalize_visibility_assertion
 from .runtime import BoundAnchor, SourceRecord, digest, identity
 from .semantic import Citation
 
-POLICY_VERSION = "evidence-visibility-v0.3"
+POLICY_VERSION = "evidence-visibility-v0.4"
 CLINICAL_STATUS = "DEVELOPMENT_PROVISIONAL"
 AVAILABLE, UNAVAILABLE, UNRESOLVED = "AVAILABLE", "UNAVAILABLE", "UNRESOLVED"
 OBJECTIVE_TYPES = {"检验", "影像", "病理"}
@@ -404,6 +404,34 @@ def projection_safe(text, cp):
 
     return True
 
+def selection_has_explicit_future_date(text, cp):
+    """Detect explicit later dates in selected narrative text.
+
+    Same-day and overlapping dates are not rejected here.
+    Future scheduled plans retain the existing exception.
+    """
+
+    for match in _BODY_DATE.finditer(text):
+        dates = list(quoted_dates(match.group(0)))
+
+        for date in dates:
+            if date is None:
+                continue
+
+            if date.relative_to(cp.boundary) != "AFTER":
+                continue
+
+            context = _date_clause(text, match)
+
+            if any(
+                marker in context
+                for marker in _FUTURE_PLAN_MARKERS
+            ):
+                continue
+
+            return True
+
+    return False
 
 def subtract_ranges(start, end, excluded):
     """Subtract half-open intervals from [start, end)."""
@@ -778,6 +806,185 @@ class CheckpointVisibility:
             and target.anchor.end <= trigger.end
         ]
 
+    def apply_source_selections(self, assertions, required_handles):
+        """Bind complete narrative source selections.
+
+        A selection replaces the default projection of a source.
+        It never modifies the original source text.
+        """
+        pool = self.pool
+
+        required = {
+            pool.duplicate_keys[h]: h
+            for h in required_handles
+        }
+
+        # Required sources remain held until a selection is accepted.
+        selections = {key: [] for key in required}
+
+        proposals = defaultdict(list)
+        legacy = []
+        receipts = []
+        issues = []
+
+        for index, row in enumerate(assertions):
+            if (
+                not isinstance(row, dict)
+                or row.get("operation") != "SELECT_SOURCE"
+            ):
+                legacy.append((index, row))
+                continue
+
+            receipt = {
+                "assertion_index": index,
+                "assertion": row,
+                "application": "REJECTED",
+            }
+            receipts.append(receipt)
+
+            handle = row.get("source_handle")
+
+            if (
+                not isinstance(handle, str)
+                or handle not in pool.sources
+                or pool.duplicate_keys[handle] not in required
+            ):
+                receipt["reason"] = "SOURCE_OUTSIDE_SELECTION_SCOPE"
+                issues.append({
+                    "source_handle": handle,
+                    "reason": receipt["reason"],
+                })
+                continue
+
+            key = pool.duplicate_keys[handle]
+            proposals[key].append((row, receipt))
+
+        for key, handle in required.items():
+            rows = proposals.get(key, [])
+
+            if not rows:
+                issues.append({
+                    "source_handle": handle,
+                    "reason": "MISSING_SOURCE_SELECTION",
+                })
+                continue
+
+            if len(rows) != 1:
+                for _, receipt in rows:
+                    receipt.update(
+                        application="CONFLICT",
+                        reason="MULTIPLE_SOURCE_SELECTIONS",
+                    )
+
+                issues.append({
+                    "source_handle": handle,
+                    "reason": "MULTIPLE_SOURCE_SELECTIONS",
+                })
+                continue
+
+            row, receipt = rows[0]
+
+            try:
+                handle = row["source_handle"]
+                source = pool.sources[handle]
+
+                pool.resolve(handle)
+
+                if clinical_type(source) != NARRATIVE_TYPE:
+                    raise ValueError("NARRATIVE_SOURCE_REQUIRED")
+
+                if self.cp.boundary is None:
+                    raise ValueError("CP_BOUNDARY_UNKNOWN")
+
+                if self.defaults[handle].future_acquisition_guard:
+                    raise ValueError(self.defaults[handle].reason)
+
+                if (
+                    not isinstance(row.get("reason"), str)
+                    or not row["reason"].strip()
+                    or not isinstance(row.get("release"), list)
+                ):
+                    raise ValueError("INVALID_SOURCE_SELECTION")
+
+                targets = []
+                excerpt_receipts = []
+
+                for item in row["release"]:
+                    try:
+                        if (
+                            not isinstance(item, dict)
+                            or not isinstance(item.get("reason"), str)
+                            or not item["reason"].strip()
+                        ):
+                            raise ValueError("EXCERPT_REASON_REQUIRED")
+
+                        citation = {
+                            "source_handle": handle,
+                            "quote": item.get("quote"),
+                        }
+
+                        if "occurrence" in item:
+                            citation["occurrence"] = item["occurrence"]
+
+                        target = pool.resolve(citation)
+
+                        if target.anchor is None:
+                            raise ValueError("EXACT_QUOTE_REQUIRED")
+
+                        if selection_has_explicit_future_date(
+                            target.anchor.exact_quote,
+                            self.cp,
+                        ):
+                            raise ValueError(
+                                "NARRATIVE_SELECTION_CONTAINS_EXPLICIT_FUTURE_DATE"
+                            )
+
+                        if target not in targets:
+                            targets.append(target)
+
+                        excerpt_receipts.append({
+                            "application": "APPLIED",
+                            "evidence": target.dump(),
+                            "reason": item["reason"],
+                        })
+
+                    except (TypeError, ValueError, BindingError) as exc:
+                        excerpt_receipts.append({
+                            "application": "REJECTED",
+                            "excerpt": item,
+                            "reason": str(exc),
+                        })
+
+                selections[key] = targets
+
+                rejected = sum(
+                    r["application"] == "REJECTED"
+                    for r in excerpt_receipts
+                )
+
+                receipt.update(
+                    application="PARTIAL" if rejected else "APPLIED",
+                    basis="AGENT_ADJUDICATED_NARRATIVE_SELECTION",
+                    selected_ranges=[t.dump() for t in targets],
+                    excerpt_receipts=excerpt_receipts,
+                )
+
+                if rejected:
+                    issues.append({
+                        "source_handle": handle,
+                        "reason": "PARTIAL_SOURCE_SELECTION",
+                        "rejected_excerpts": rejected,
+                    })
+
+            except (TypeError, ValueError, BindingError) as exc:
+                receipt["reason"] = str(exc)
+                issues.append({
+                    "source_handle": handle,
+                    "reason": str(exc),
+                })
+
+        return legacy, receipts, selections, issues
+
     def apply_assertions(self, assertions, *, allowed_target_refs=None):
         receipts, accepted = [], []
         paired = {}
@@ -975,7 +1182,7 @@ class CheckpointVisibility:
             effective.pop(target)
         return receipts, effective
 
-    def materialize_memory(self, overridden):
+    def materialize_memory(self, overridden, selections=None):
         """Publish exact original excerpts selected by the effective CP state."""
         pool, cp = self.pool, self.cp
         entries, provenance, withheld = [], {}, []
@@ -999,12 +1206,35 @@ class CheckpointVisibility:
                 continue
 
             candidates = list(original_spans(source))
-            default_available = all(self.defaults[h].status == AVAILABLE for h in group)
-            parts = []
+
+            selected = (
+                selections.get(copy_key)
+                if selections is not None
+                else None
+            )
+
+            default_available = selected is None and all(
+                self.defaults[h].status == AVAILABLE
+                for h in group
+            )
+
+            parts = (
+                [
+                    (target.anchor.start, target.anchor.end, "原文")
+                    for target in selected
+                ]
+                if selected is not None
+                else []
+            )
+
             if default_available and not candidates:
-                withheld.append(
-                    {"source_handles": group, "reason": "NO_ORIGINAL_EXCERPT"}
-                )
+                withheld.append({
+                    "source_handles": group,
+                    "reason": "NO_ORIGINAL_EXCERPT",
+                })
+
+            # Default projection applies only to sources without
+            # an explicit source-level selection.
             for label, start, end in candidates if default_available else ():
                 if projection_safe(source.text[start:end], cp):
                     parts.append((start, end, label))
@@ -1132,11 +1362,62 @@ class CheckpointVisibility:
             {"provenance": provenance, "withheld": withheld},
         )
 
-    def materialize(self, assertions, *, allowed_target_refs=None):
-        receipts, overrides = self.apply_assertions(
-            assertions, allowed_target_refs=allowed_target_refs
+    def materialize(
+        self,
+        assertions,
+        *,
+        allowed_target_refs=None,
+        required_selection_handles=None,
+    ):
+        legacy, selection_receipts, selections, selection_issues = (
+            self.apply_source_selections(
+                assertions,
+                required_selection_handles or [],
+            )
         )
-        memory, projection = self.materialize_memory(overrides)
+
+        receipts, overrides = self.apply_assertions(
+            [row for _, row in legacy],
+            allowed_target_refs=allowed_target_refs,
+        )
+
+        # Restore original assertion indices.
+        for receipt, (index, _) in zip(receipts, legacy):
+            receipt["assertion_index"] = index
+
+            handle = receipt.get("evidence", {}).get("source_handle")
+
+            if (
+                handle in self.pool.duplicate_keys
+                and self.pool.duplicate_keys[handle] in selections
+            ):
+                receipt.update(
+                    application="REJECTED",
+                    reason="USE_SOURCE_SELECTION_INSTEAD",
+                )
+
+        # Source selection is authoritative for its source group.
+        # Legacy operations cannot silently override it.
+        overrides = {
+            target: status
+            for target, status in overrides.items()
+            if self.pool.duplicate_keys[target.handle] not in selections
+        }
+
+        memory, projection = self.materialize_memory(
+            overrides,
+            selections=selections,
+        )
+
+        # Expose selected excerpts in the existing fragment audit.
+        for targets in selections.values():
+            for target in targets:
+                overrides[target] = AVAILABLE
+
+        receipts = sorted(
+            receipts + selection_receipts,
+            key=lambda row: row["assertion_index"],
+        )
         released = defaultdict(list)
         for version, locations in projection["provenance"].items():
             for row in locations:
@@ -1220,6 +1501,7 @@ class CheckpointVisibility:
                 entry for entry in evidence if entry["status"] == UNRESOLVED
             ],
             "assertions": receipts,
+            "source_selection_issues": selection_issues,
             "memory_projection": projection,
             "memory_content_sha256": digest(memory),
         }, memory
