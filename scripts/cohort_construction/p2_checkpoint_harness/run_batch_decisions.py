@@ -130,7 +130,7 @@ def execute_decision(target, common, provider, model, phase, run_plan):
             initial = first["call"]["raw_content"]
             if sha256(initial.encode()).hexdigest() != first["call"]["raw_content_sha256"]:
                 raise ValueError("PROBE_BASELINE_RESPONSE_CHANGED")
-        release = ReleasePackage.model_validate(common["release"])
+        release = ReleasePackage.model_validate_json(canonical(common["release"]), strict=True)
         verify_sealed(release)
         if release.packet_ref.sha256 != digest(common["packet"]):
             raise ValueError("COMMON_DECISION_PACKET_CHANGED")

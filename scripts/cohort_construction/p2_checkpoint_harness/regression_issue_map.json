@@ -5,6 +5,16 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "BATCH-B-001",
+      "problem": "All 15 first independent-decision jobs rejected a stored JSON release before sending a model request.",
+      "root_cause_layer": "strict_runtime_release_deserialization",
+      "real_counterexample": "Frozen B1 ledger with JSON string enums and array representations of tuple fields",
+      "implementation": "Load the sealed release through strict JSON validation and retain the existing seal and packet checks.",
+      "required_tests": [
+        "tests/sequential/test_batch_decisions.py::test_batch_b_001_restores_disk_release_before_natural_and_probe_dispatch"
+      ]
+    },
+    {
       "id": "EP12-REPLY-001",
       "problem": "A successful Discovery response contained an empty function name. Its rejected tool call and receipt became an invalid native tool call/result pair in the next outbound request.",
       "root_cause_layer": "agent_reply_to_session_projection",
