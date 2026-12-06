@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 
 from . import session as S
 
+from itertools import count
+
 STOP_ANSWERED = "answered"
 STOP_MAX_TURNS = "max_turns"
 STOP_REQUEST_BUDGET = "request_budget"
@@ -84,14 +86,18 @@ class Budget:
     max_turns: int = 12
     max_requests: int | None = 60
     max_total_tokens: int | None = 3_000_000
-    max_steps_per_turn: int = 12
+    max_steps_per_turn: int | None = 12
     spent_requests: int = 0
     spent_tokens: int = 0
 
     def __post_init__(self):
         for name in ("max_turns", "max_requests", "max_total_tokens", "max_steps_per_turn"):
             value = getattr(self, name)
-            if value is None and name in ("max_requests", "max_total_tokens"):
+            if value is None and name in (
+                "max_requests",
+                "max_total_tokens",
+                "max_steps_per_turn",
+            ):
                 continue
             if not isinstance(value, int) or value <= 0:
                 raise ValueError("AGENT_BUDGET_INVALID:" + name)
@@ -227,7 +233,13 @@ class Agent:
         self.session.append(S.USER_MESSAGE, dict(text=prompt), turn=turn)
         steps = []
         tool_calls = 0
-        for step in range(1, self.budget.max_steps_per_turn + 1):
+        step_iterator = (
+            count(1)
+            if self.budget.max_steps_per_turn is None
+            else range(1, self.budget.max_steps_per_turn + 1)
+        )
+
+        for step in step_iterator:
             if self.budget.exhausted() is not None:
                 return self._stop(self.budget.exhausted(), "", {}, turn, steps)
             if self.compaction is not None:

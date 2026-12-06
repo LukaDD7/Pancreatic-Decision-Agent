@@ -4,6 +4,41 @@
 
 临床判断为 **AGENT_PROVISIONAL**。程序校验与调用审计为 **ENGINEERING**。独立医生 Reference 为 **INDEPENDENT_CLINICAL**，本包不自动产生该 Reference、医生任务、正式资格或严格历史回放许可。
 
+## CP Construction V6 证据可见性重建 v0.1
+
+`visibility_live` 读取已完成的 V6 归档，核对来源清单、脱敏回执、引文绑定和归档版本。程序以完整的患者来源池计算每个 CP 的 `AVAILABLE`、`UNAVAILABLE`、`UNRESOLVED`。V6 原有引用用于定位决策语境和核对引文。每次运行写入新目录，工作状态标记为 `DEVELOPMENT_PROVISIONAL`。Episode 前驱关系与正式历史回放资格继续独立判定。
+
+```bash
+.venv/bin/python -m pancreatic_agent.episode_construction.visibility_live \
+  --archive /absolute/path/to/completed-v6-case \
+  --output private/evidence-visibility-v01 --execute
+```
+
+省略 `--execute` 可离线物化各 CP 的默认状态。可重复传入 `--checkpoint CP03` 等参数限定范围。单个 CP 可通过 `--focus` 传入定向复核的问题。`--focus-quotes` 还可提供由 `source_handle`、`quote` 和可选 `occurrence` 组成的引文数组。程序逐字绑定并给出供模型引用的短句柄。范围外的断言单独退回，其他断言继续核验。真实请求复用 Boyu 及运行授权台账。程序保留单次请求容量和超时配置，关闭通用 Compaction，使用可空的工具步数和累计调用限额。
+
+| 产物 | 用途 |
+| --- | --- |
+| `run-manifest.json`、`run-summary.json` | 输入文件、包版本、代码和提示哈希，调用进度与用量 |
+| `research/source-inventory.json` | 来源版本、全部原始时钟及完全相同的内容、类型和时钟分组 |
+| `research/CPxx/default-state.json`、`evidence-state.json` | 默认时间代理、绑定的断言、逐项应用结果、未解决原因和隔离材料溯源 |
+| `memory/CPxx.json` | 将来交给 Memory 的隔离输入。以客观结果为一项，保留同一原始来源的原文区段及稳定证据句柄 |
+| `requests/`、`sessions/`、`calls.jsonl`、`runs.sqlite3` | 实际模型输入、输出、工具结果、请求回执与授权记录 |
+
+默认时间规则按原始精度比较时间区间。同日或同分钟重叠保留未定。确定晚于 CP 的采样、检查或处置时钟约束可用性。早于 CP 的结果报告时钟只提供开发代理。晚报或后写支持的是特定原文范围，评估用证内容需要 Agent 判断。程序校验来源、范围、决定边界、证据时序和断言冲突。后写内容和早见断言留在研究审计，Memory 只接收默认时间代理支持的检验、影像和病理原文区段。此处会遗漏临床文书记载的有效病情和仍待语义核验的初步发现。
+
+VSCode 可启动模块 `pancreatic_agent.episode_construction.visibility_live`，工作目录设为项目根目录，使用上述命令的参数。
+
+| 断点 | 查看内容 |
+| --- | --- |
+| [`visibility_live.py` `Archive.checkpoint`](visibility_live.py#L138) | V6 `decision_window_end`、原始正文时间精度、绑定的临床记录区间 |
+| [`evidence_visibility.py` `default_temporal_policy`](evidence_visibility.py#L180) | `source`、`clocks`、`cp` 及默认判断依据 |
+| [`visibility_live.py` `run_agent`](visibility_live.py#L304) | 实际输入 `payload`、返回的 `result.final` |
+| [`live.py` `GatewayTransport.complete`](live.py#L274) | 条件 `self.stage == "evidence-visibility"`。查看 `wire_messages` 与实际返回 |
+| [`evidence_visibility.py` `apply_assertions`](evidence_visibility.py#L447) | 单项断言、引文区间、支持时钟和逐项回执 |
+| [`evidence_visibility.py` `materialize_memory`](evidence_visibility.py#L538) | 所选原文区段、复制来源、留在审计的证据 |
+
+离线回归在 `tests/episode_construction/test_evidence_visibility.py`。`EV-001` 覆盖晚报推断、跨 CP 支持和隔离发布，`EV-002` 覆盖原始早报结果、未来采样和空边界，`EV-003` 覆盖同原文副本和重叠断言的隔离。真实病例、原文复核和运行档案保存在本地私有目录。
+
 ## 科研开发与 VSCode
 
 在开发工作树根目录执行以下命令。本地 `.venv` 指向已验证的 Python 3.11 环境，`.env.local` 中的 `PDAC_EPISODE_PACKAGE` 指向已交付的脱敏病例包。可用 `--package` 指定另一份获准的交付包。模型默认从现有 Boyu 设置读取，可通过 `--model` 指定同一服务中的模型。
