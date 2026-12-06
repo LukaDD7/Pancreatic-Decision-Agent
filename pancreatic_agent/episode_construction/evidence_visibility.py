@@ -8,11 +8,11 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from .binding import BindingError, SourceBinding
+from .binding import BindingError, SourceBinding, normalize_visibility_assertion
 from .runtime import BoundAnchor, SourceRecord, digest, identity
 from .semantic import Citation
 
-POLICY_VERSION = "evidence-visibility-v0.2"
+POLICY_VERSION = "evidence-visibility-v0.3"
 CLINICAL_STATUS = "DEVELOPMENT_PROVISIONAL"
 AVAILABLE, UNAVAILABLE, UNRESOLVED = "AVAILABLE", "UNAVAILABLE", "UNRESOLVED"
 OBJECTIVE_TYPES = {"检验", "影像", "病理"}
@@ -302,6 +302,37 @@ _BODY_DATE = re.compile(
     r"(?<!\d)(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})(?:日)?(?!\d)"
     r"(?:[ T]*(\d{1,2})[:时](\d{2})(?::(\d{2}))?分?)?"
 )
+_FUTURE_PLAN_MARKERS = (
+    "定于",
+    "拟于",
+    "拟行",
+    "拟施",
+    "计划",
+    "安排",
+    "预约",
+    "预计",
+    "将于",
+    "手术时间",
+)
+_PLAN_CLAUSE_BOUNDARIES = "，,。；;！？!?\n\r"
+
+
+def _date_clause(text, match):
+    """Return the punctuation-bounded clause containing a date."""
+
+    left = 0
+    for separator in _PLAN_CLAUSE_BOUNDARIES:
+        left = max(left, text.rfind(separator, 0, match.start()) + 1)
+
+    right = len(text)
+    for separator in _PLAN_CLAUSE_BOUNDARIES:
+        position = text.find(separator, match.end())
+        if position >= 0:
+            right = min(right, position)
+
+    return text[left:right]
+
+
 _MEASUREMENT = re.compile(r"[<>≤≥]?\s*\d+(?:\.\d+)?\s*[°%]?")
 
 
@@ -345,9 +376,34 @@ def original_spans(source):
 
 
 def projection_safe(text, cp):
-    return all(
-        date is not None and cp.clearly_before(date) for date in quoted_dates(text)
-    )
+    for match in _BODY_DATE.finditer(text):
+        year, month, day, hour, minute, second = match.groups()
+
+        stamp = f"{year}-{int(month):02}-{int(day):02}"
+
+        if hour:
+            stamp += f"T{int(hour):02}:{minute}"
+            if second:
+                stamp += f":{second}"
+
+        date = clock_window(stamp)
+
+        if date is None:
+            return False
+
+        if cp.clearly_before(date):
+            continue
+
+        # Only inspect the clause containing this date.
+        context = _date_clause(text, match)
+
+        if any(marker in context for marker in _FUTURE_PLAN_MARKERS):
+            continue
+
+        return False
+
+    return True
+
 
 def subtract_ranges(start, end, excluded):
     """Subtract half-open intervals from [start, end)."""
@@ -462,6 +518,55 @@ class CheckpointVisibility:
             )
             for handle, source in pool.sources.items()
         }
+
+    def delayed_report_candidates(self):
+        """Find objective reports acquired before CP but reported after CP."""
+
+        if self.cp.boundary is None:
+            return []
+
+        candidates = []
+
+        for handle, source in self.pool.sources.items():
+            if not source.authorized:
+                continue
+
+            if clinical_type(source) not in OBJECTIVE_TYPES:
+                continue
+
+            clocks = self.pool.clocks[handle]
+
+            acquired = clocks_with(clocks, ACQUISITION_ROLES)
+            reported = clocks_with(clocks, REPORT) or clocks_with(
+                clocks, VERIFIED
+            )
+
+            if not acquired or not reported:
+                continue
+
+            if self.defaults[handle].future_acquisition_guard:
+                continue
+
+            # All acquisitions must be clearly before CP.
+            if not all(
+                self.cp.clearly_before(clock.window)
+                for clock in acquired
+            ):
+                continue
+
+            # At least one report clock must be after CP.
+            if not any(
+                clock.window.relative_to(self.cp.boundary) == "AFTER"
+                for clock in reported
+            ):
+                continue
+
+            if self.defaults[handle].status != UNRESOLVED:
+                continue
+
+            candidates.append(handle)
+
+        return sorted(candidates)
 
     def default_covers(self, target):
         group = self.pool.duplicate_groups[self.pool.duplicate_keys[target.handle]]
@@ -643,30 +748,39 @@ class CheckpointVisibility:
         return matching, sorted(alternatives)
 
     def current_note_witnesses(self, target, support):
-        """Bind a clause inside a documented decision passage for paired masking."""
+        """Use the bound CP trigger as the paired-answer context."""
+
+        if target.anchor is None:
+            return []
+
         if not any(
-            clock.window.relative_to(self.cp.boundary) in {"BEFORE", "OVERLAP"}
+            clock.window.relative_to(self.cp.boundary)
+            in {"BEFORE", "OVERLAP"}
             for clock in self.cp.trigger_records.get(target.handle, ())
         ):
             return []
-        return [
-            witness.anchor
-            for witness in support
-            if witness.handle == target.handle
-            and witness.anchor
+
+        has_same_source_support = any(
+            witness.handle == target.handle
+            and witness.anchor is not None
             and witness.anchor.start <= target.anchor.start
-            and target.anchor.end < witness.anchor.end
-            and any(
-                trigger.start <= witness.anchor.start
-                and witness.anchor.end <= trigger.end
-                for trigger in self.cp.trigger_spans.get(target.handle, ())
-            )
+            and target.anchor.end <= witness.anchor.end
+            for witness in support
+        )
+
+        if not has_same_source_support:
+            return []
+
+        return [
+            trigger
+            for trigger in self.cp.trigger_spans.get(target.handle, ())
+            if trigger.start <= target.anchor.start
+            and target.anchor.end <= trigger.end
         ]
 
     def apply_assertions(self, assertions, *, allowed_target_refs=None):
         receipts, accepted = [], []
         paired = {}
-        required = {"evidence", "operation", "supported_by", "reason"}
         for index, row in enumerate(assertions):
             receipt = {
                 "assertion_index": index,
@@ -675,12 +789,9 @@ class CheckpointVisibility:
             }
             receipts.append(receipt)
             try:
-                if (
-                    not isinstance(row, dict)
-                    or not required <= row.keys()
-                    or row.keys() - required - {"shared_finding"}
-                ):
-                    raise ValueError("INVALID_ASSERTION_FIELDS")
+                row, repair = normalize_visibility_assertion(row)
+                if repair is not None:
+                    receipt.update(normalized_assertion=row, normalization=repair)
                 operation = row["operation"]
                 if (
                     operation not in (AVAILABLE, UNAVAILABLE)
@@ -767,7 +878,7 @@ class CheckpointVisibility:
                         kind = clinical_type(source)
                         objective = kind in OBJECTIVE_TYPES
                         if objective and not any(
-                            lo <= target.anchor.start and target.anchor.end <= hi
+                            lo < target.anchor.end and target.anchor.start < hi
                             for _, lo, hi in objective_spans(source)
                         ):
                             raise ValueError("OUTSIDE_ORIGINAL_RESULT_SECTION")
@@ -785,18 +896,11 @@ class CheckpointVisibility:
                             raise ValueError("NO_TIMELY_CROSS_SOURCE_QUOTATION")
                         receipt["timely_support"] = [timing for _, _, timing in timely]
                         if objective:
-                            matching, alternatives = self.corroborate_result(
-                                target, row.get("shared_finding"), timely
-                            )
-                            receipt["competing_source_handles"] = alternatives
-                            if not matching:
-                                raise ValueError(
-                                    "COMPETING_EXAM_OR_RESULT"
-                                    if alternatives
-                                    else "WITNESS_DOES_NOT_IDENTIFY_SCOPED_FINDING"
-                                )
-                            receipt["matching_support"] = matching
-                            basis = "CORROBORATED_EARLY_RESULT_DEVELOPMENT_PROXY"
+                            basis = "AGENT_ADJUDICATED_EARLY_RESULT_PROXY"
+                            receipt["semantic_judgment"] = {
+                                "reason": row["reason"],
+                                "shared_finding": row.get("shared_finding"),
+                            }
                         elif any(
                             target.anchor.exact_quote in witness.anchor.exact_quote
                             for witness, _, _ in timely
@@ -846,7 +950,11 @@ class CheckpointVisibility:
                     and negative.handle == target.handle
                     and negative.anchor
                     and target.anchor.end <= negative.anchor.start
-                    and any(negative.anchor.end <= witness.end for witness in witnesses)
+                    and any(
+                        witness.start <= negative.anchor.start
+                        and negative.anchor.end <= witness.end
+                        for witness in witnesses
+                    )
                 ),
                 None,
             )
@@ -910,6 +1018,18 @@ class CheckpointVisibility:
                     anchor.start < mask.end and mask.start < anchor.end
                     for mask in masks
                 ):
+                    continue
+
+                # Project objective evidence into its original result sections.
+                # One assertion may span multiple sections.
+                if clinical_type(source) in OBJECTIVE_TYPES:
+                    for label, start, end in candidates:
+                        lo = max(start, anchor.start)
+                        hi = min(end, anchor.end)
+
+                        if lo < hi and source.text[lo:hi].strip():
+                            parts.append((lo, hi, label))
+
                     continue
                 label = next(
                     (

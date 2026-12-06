@@ -5,12 +5,71 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Iterable
 
+from pydantic import ValidationError
+
 from .runtime import BoundAnchor, SourceRecord, identity
 from .semantic import Citation
 
 
 class BindingError(ValueError):
     pass
+
+
+_VISIBILITY_ACTION_FIELDS = {"operation", "supported_by", "reason"}
+_VISIBILITY_ASSERTION_FIELDS = _VISIBILITY_ACTION_FIELDS | {"evidence"}
+_VISIBILITY_AUDIT_FIELDS = {"shared_finding", "note"}
+
+
+def normalize_visibility_assertion(row):
+    """Move a complete misplaced action out of a citation, without editing values."""
+    if not isinstance(row, dict):
+        raise BindingError("INVALID_ASSERTION_FIELDS")
+
+    evidence = row.get("evidence")
+    misplaced = (
+        evidence.keys() & _VISIBILITY_ACTION_FIELDS
+        if isinstance(evidence, dict)
+        else set()
+    )
+    repair = None
+    if misplaced:
+        if (
+            misplaced != _VISIBILITY_ACTION_FIELDS
+            or row.keys() - {"evidence"} - _VISIBILITY_AUDIT_FIELDS
+        ):
+            raise BindingError("AMBIGUOUS_NESTED_ASSERTION_FIELDS")
+
+        operation = evidence["operation"]
+        support = evidence["supported_by"]
+        reason = evidence["reason"]
+        if (
+            not isinstance(operation, str) or not operation.strip()
+            or not isinstance(support, (str, dict, list)) or not support
+            or not isinstance(reason, str) or not reason.strip()
+        ):
+            raise BindingError("INCOMPLETE_NESTED_ASSERTION_FIELDS")
+
+        citation = {key: value for key, value in evidence.items() if key not in misplaced}
+        try:
+            Citation.model_validate(citation, strict=True)
+        except ValidationError:
+            raise BindingError("INVALID_NESTED_ASSERTION_CITATION") from None
+
+        moved = sorted(misplaced)
+        row = {**row, "evidence": citation, **{key: evidence[key] for key in moved}}
+        repair = {
+            "issue_id": "EV-007",
+            "status": "REPAIRED",
+            "from": "evidence",
+            "moved_fields": moved,
+        }
+
+    if (
+        not _VISIBILITY_ASSERTION_FIELDS <= row.keys()
+        or row.keys() - _VISIBILITY_ASSERTION_FIELDS - _VISIBILITY_AUDIT_FIELDS
+    ):
+        raise BindingError("INVALID_ASSERTION_FIELDS")
+    return row, repair
 
 
 class SourceBinding:

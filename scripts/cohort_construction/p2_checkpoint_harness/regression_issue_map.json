@@ -55,10 +55,21 @@
     {
       "id": "EP12-PROFILE-005",
       "problem": "Visibility inherited capacity and timeout from an archived run and could accept a final answer after removing unread bodies.",
-      "implementation": "Resolve the current route profile. Inline complete authorized bodies when they fit and verify required page coverage before accepting a final.",
+      "implementation": "Resolve the current route profile. Inline complete authorized CP candidate bodies when they fit and verify required page coverage before accepting a final.",
       "required_tests": [
         "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_005_archive_limits_do_not_override_live_visibility",
         "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete"
+      ]
+    },
+    {
+      "id": "EV-007",
+      "problem": "A complete Visibility action was placed inside its evidence citation, causing INVALID_ASSERTION_FIELDS at Runtime and omission from Memory.",
+      "implementation": "Binding moves only the three complete misplaced action fields with no outer counterpart, then applies existing quote and Runtime checks. Original and normalized assertions and the repair receipt stay in the audit.",
+      "positive_control": "A nested assertion projects both original result sections and produces the same Memory as its canonical counterpart.",
+      "negative_control": "Conflicting and incomplete nesting and altered quotes are rejected locally while a valid sibling remains effective. Audit notes do not enter Memory.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_ev007_binding_repairs_nested_assertion_and_preserves_exact_projection",
+        "tests/episode_construction/test_evidence_visibility.py::test_ev007_conflicting_and_incomplete_nesting_only_rejects_affected_assertions"
       ]
     },
     {

@@ -2,15 +2,15 @@
 
 当前开发路径是 Clinical Event Discovery → CP Construction V6 → Evidence Visibility Reconstruction → Runtime Episode Materialization。已完成的 V6 归档从证据可见性阶段接续。临床时点和释出的证据是 `DEVELOPMENT_PROVISIONAL`。独立临床审核、正式历史回放及医生 Reference 仍由研究方案处理。[验证协议](../../EPISODE_HARNESS_VALIDATION_PROTOCOL.md)
 
-## Evidence Visibility V0.2 与 Episode 物化
+## Evidence Visibility v0.3 与 Episode 物化
 
-`visibility_live` 读取已完成的 V6 归档，核对患者身份、来源清单、脱敏回执、引文绑定和归档版本。对每个 CP 的完整原始来源池计算 `AVAILABLE`、`UNAVAILABLE`、`UNRESOLVED`。每次运行写入新目录。未被 V6 引用的来源也参加时间判断。程序根据独立的观察时间范围物化可排序 CP 的环境，源码保留旧的 Normalization、Lifecycle 与 Transition 流程供历史研究使用。
+`visibility_live` 读取已完成的 V6 归档，核对患者身份、来源清单、脱敏回执、引文绑定和归档版本。对每个 CP 的完整原始来源池计算 `AVAILABLE`、`UNAVAILABLE`、`UNRESOLVED`。Agent 围绕 CP 锚点、同期混合决策文书和晚报客观检查复核候选证据。程序按独立观察时间范围物化可排序 CP 的环境，每次运行写入新目录。[临床工作流程先验](../../docs/episode-v1.2/evidence-visibility-clinical-prior.md)
 
 ```bash
 .venv/bin/python -m pancreatic_agent.episode_construction.visibility_live \
   --archive /absolute/path/to/completed-v6-case \
   --observation-scope /absolute/path/to/observation.json \
-  --output private/evidence-visibility-v02 --execute
+  --output private/evidence-visibility-v03 --execute
 ```
 
 观察范围文件的格式如下。开始和结束使用原始精度区间，日期含当天。研究方在运行前定义范围。同一患者的多个范围可分别物化，观察界限本身没有患者记忆重置的含义。
@@ -19,20 +19,22 @@
 {"observation_id":"development-window","start":"2020-01-01","end":"2020-02-01"}
 ```
 
-省略 `--execute` 可离线物化默认状态。省略 `--observation-scope` 时只计算 CP 可见性。用 `--checkpoint` 可选取一个或多个 CP。`--focus` 为一个 CP 指定临床复核问题。`--focus-quotes` 接受由 `source_handle`、`quote` 和可选 `occurrence` 组成的数组。程序先逐字绑定，并单独退回范围之外的返回项。运行记录区分 `AUTONOMOUS`、`FOCUS`、`FOCUS_QUOTES` 和 `DEFAULT_ONLY`。模型执行采用当前 Development Profile。容量允许时，程序把许可正文直接放进请求。若容量要求改为分页，程序核对必读页实际交付范围，未覆盖时记录 `FAILED_DEFAULTS_RETAINED`。
+省略 `--execute` 可离线物化默认状态。省略 `--observation-scope` 时只计算 CP 可见性。用 `--checkpoint` 可选取一个或多个 CP。`--focus` 为一个 CP 指定临床复核问题。`--focus-quotes` 接受由 `source_handle`、`quote` 和可选 `occurrence` 组成的数组。程序先逐字绑定，并单独退回范围之外的返回项。运行记录区分 `AUTONOMOUS`、`FOCUS`、`FOCUS_QUOTES` 和 `DEFAULT_ONLY`。模型执行采用当前 Development Profile，交付授权来源目录和候选正文。若候选正文因容量改为分页，程序核对必读页实际交付范围，未覆盖时记录 `FAILED_DEFAULTS_RETAINED`。
 
 | 产物 | 用途 |
 | --- | --- |
 | `run-manifest.json`、`run_config.json`、`run-summary.json` | 归档和实现绑定、生效配置、调用进度及用量。启用模型时写入 `run_config.json` |
 | `research/source-inventory.json` | 来源版本、全部原始时钟、完全相同的正文与时钟分组 |
 | `research/CPxx/default-state.json`、`default-memory.json` | 同一 CP 的默认时间代理和后台初始投影 |
-| `research/CPxx/evidence-state.json` | 默认与有效状态、逐项回执、实测支持时差、未解决范围与原文溯源 |
+| `research/CPxx/evidence-state.json` | 默认与有效状态、原始断言、结构归一化结果及回执、实测支持时差、未解决范围与原文溯源 |
 | `memory/CPxx.json` | CP 本地开发材料。只包括标识、版本和逐字原文，适用时保留原始观察时间 |
 | `research/CPxx/held-memory.json` | 未交付给 Memory 的诊断输出 |
 | `research/episode.json` | 有效观察范围、候选与待核原因、可按时序读取的包及哈希、相邻可读环境的新增、修订和撤回 |
 | `requests/`、`sessions/`、`calls.jsonl`、`runs.sqlite3` | 模型输入、原始输出、工具结果、供应商与授权回执 |
 
-默认时间代理按原始精度比较。结果的发出时间和检查/采样时间分别核对。明确早于 CP 的临床文书可保留病史、查体、既往治疗及管理承诺；触及未定或未来日期的混合区段进入待核。同日近时点的决策引用先收窄到可核对的原文。晚发客观报告的局部放行需要时序独立的实际用证引文，并核对共享发现、有无其他候选检查以及引文支持的细节。对于同一条绑定的当前决策引文，Agent 可分别标出前置临床事实和后续目标答案，经 Runtime 成对校验后只发布前置区段。程序按原文、类型和时钟合并完全相同的副本，局部遮蔽同步作用到副本。事实身份与可见版本分别记录，避免局部释出扩大后被计为新事实。
+默认时间代理按原始精度比较，分别核对检查或采样、结果记录及同期临床用证的时间。既往已经形成的管理计划可以保留晚于 CP 的预定执行日期，未来结果继续待核。Agent 按病例证据判断晚发报告可恢复的范围，程序对符合时序和引文要求的断言记录 `AGENT_ADJUDICATED_EARLY_RESULT_PROXY`，按原始结果栏目投影逐字区段。同期混合文书的前置临床事实与当前目标答案须成对校验。程序按原文、类型和时钟合并相同副本，遮蔽同步作用到副本。
+
+当完整的 `operation`、`supported_by` 和 `reason` 误放在 `evidence` 内，且外层没有这些字段时，Binding 将三项原值移动到外层，再执行逐字引文和时序校验。冲突或不完整的结构仅退回对应断言。`assertion` 保留模型提交的原始条目，`normalized_assertion` 与 `normalization` 记录修复结果和所移动的字段。`note` 和模型理由供审计使用，Memory 交付逐字原文。
 
 Episode 索引用归档的 CP 时间精度和较早绑定的临床记录构成保守排序区间。时间未知、区间重叠、范围不可比及无证据等候选保留待核记录。只有可用的条目提供 Memory 材料的 Episode 入口。两点间的证据差分描述原文投影的机械变化，不能推定临床意义。当前发行包仍可能遗漏独一份晚写的历史、过程信息或同一决策内尚无法精确切开的信息。近时点转述、后补但未标注的事实、原交付缺少的旧检查及初读用证时间需要独立复核。
 
@@ -40,18 +42,18 @@ VSCode 在项目根目录启动模块 `pancreatic_agent.episode_construction.vis
 
 | 断点 | 查看内容 |
 | --- | --- |
-| [Archive.checkpoint](visibility_live.py#L141) | CP 原始边界、时间精度、原文触发区间 |
+| [Archive.checkpoint](visibility_live.py#L476) | CP 原始边界、时间精度、原文触发区间 |
 | [default_temporal_policy](evidence_visibility.py#L183) | 原始时钟与默认判断 |
-| [run_agent](visibility_live.py#L311)、[GatewayTransport.complete](live.py#L311) | 模型输入、原始返回及已读来源。Gateway 断点可用条件 `self.stage == "evidence-visibility"` |
-| [corroborate_result](evidence_visibility.py#L556)、[apply_assertions](evidence_visibility.py#L644) | 逐项绑定、时差、替代来源、遮蔽及冲突 |
-| [materialize_memory](evidence_visibility.py#L809) | 实际选出的可见原文与版本 |
+| [run_agent](visibility_live.py#L733)、[GatewayTransport.complete](live.py#L335) | 模型输入、原始返回及已读来源。Gateway 断点可用条件 `self.stage == "evidence-visibility"` |
+| [normalize_visibility_assertion](binding.py#L23)、[apply_assertions](evidence_visibility.py#L781) | 结构修复、引文、时序、配对遮蔽及局部拒绝 |
+| [materialize_memory](evidence_visibility.py#L978) | 实际选出的可见原文与版本 |
 | [materialize_episode](episode_materialization.py#L94) | 扣留原因、可排序 CP 以及证据差分 |
 
-回归地点为 `tests/episode_construction/test_evidence_visibility.py`。EV-001 覆盖晚报断言曾未进入实际交付的缺陷。EV-002 覆盖早报结果、未来采样及空边界。EV-003 覆盖同源副本及断言冲突。EV-004 覆盖同名发现误配先前检查。EV-005 覆盖既往管理信息、混合段落和当前答案。EV-006 覆盖未知、重叠、空材料及真实组包入口。真实病例、原文复核和运行档案仅保存于本地私有目录。
+回归位于 `tests/episode_construction/test_evidence_visibility.py`。EV-001 至 EV-006 覆盖晚报投影、时序、同源副本、检查对应判断、混合文书遮蔽和组包。EV-007 覆盖误嵌操作字段的修复、局部拒绝和原文投影。真实输出用于离线 Runtime 重放，原归档及回执留在本地私有目录。
 
 ## 历史开发入口与 VSCode
 
-以下命令供旧版 Normalization、Lifecycle 和 Transition 实验复查。历史 Pilot 及既有归档保持原状。需要重新建立 V6 归档时，使用包含 V6 Construction 的本地开发环境，设置 `PDAC_CP_CONSTRUCTION_EXPERIMENT=1` 后运行 Discovery 与 CP Construction。验证协议适用于以 V6 归档接续的 V0.2 路径。
+以下命令供旧版 Normalization、Lifecycle 和 Transition 实验复查。需要重新建立 V6 归档时，使用包含 V6 Construction 的本地开发环境，设置 `PDAC_CP_CONSTRUCTION_EXPERIMENT=1` 后运行 Discovery 与 CP Construction。现行 Visibility 以已完成的 V6 归档为输入。
 
 在开发工作树根目录执行以下命令。本地 `.venv` 指向已验证的 Python 3.11 环境，`.env.local` 中的 `PDAC_EPISODE_PACKAGE` 指向已交付的脱敏病例包。可用 `--package` 指定另一份获准的交付包。主入口与证据可见性入口的 Development Profile 默认使用 Boyu 的 `deepseek-v4-pro-0813`，可用 `BOYU_MODEL`、`--model` 依次覆盖。模型、端点和 thinking 模式以能力表绑定。[能力表](../../config/episode_provider_capabilities.json)
 

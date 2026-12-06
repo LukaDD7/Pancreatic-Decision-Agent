@@ -60,8 +60,9 @@ def test_ep12_profile_005_archive_limits_do_not_override_live_visibility(tmp_pat
                     clock("REPORTED", "2020-01-01 10:01:00"))
     status, out, request, payload = execute_visibility(tmp_path, monkeypatch, source)
     assert status == 0
-    assert payload["sources"][0]["body_delivery"] == "INLINE"
-    assert payload["sources"][0]["text"] == source.text
+    row = payload["sources"][0]
+    assert row["body_delivery"] == "PAGED_ON_DEMAND"
+    assert "text" not in row
     assert "next_start" in request.messages[0].content
     config = json.loads((out / "run_config.json").read_text())
     manifest = json.loads((out / "run-manifest.json").read_text())
@@ -73,10 +74,14 @@ def test_ep12_profile_005_archive_limits_do_not_override_live_visibility(tmp_pat
 
 
 def test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete(tmp_path, monkeypatch):
-    source = record("note", "临床文书 · 合成", "合成。" * 4_000,
-                    clock("CREATED", "2020-01-01 10:01:00"))
+    source = record(
+        "delayed-report", "影像 · 合成", "[original_findings]\n" + "合成。" * 4_000,
+        clock("EXAMINED", "2020-01-01 10:01:00"),
+        clock("REPORTED", "2020-01-03 10:01:00"),
+    )
     status, out, _, payload = execute_visibility(tmp_path, monkeypatch, source, "--context-window", "12000")
     assert status == 1
+    assert payload["review_tasks"]["delayed_objective_report_candidates"] == ["S0001"]
     row, = payload["sources"]
     assert row["body_delivery"] == "PAGED_FOR_CONTEXT"
     assert row["total_characters"] == len(source.text)

@@ -113,52 +113,67 @@ NONE：尚未释放原文。
 
 default_withheld_excerpts 明确列出程序没有释放的原文区段。
 
-## 2.1 复核任务组织
+## 2.1 CP-centered review scope
 
-输入中的 review_tasks 是本次任务的工作索引，
-sources 是完整临床资料池。
+本次任务以当前 CP 为唯一审查中心。
 
-依次完成以下三个复核域：
+review_tasks 提供程序生成的候选来源。
+sources 提供来源目录及候选文书正文。
 
-A. Default Projection Review
+不得重新审查全患者资料，不得重新分类
+已经确定 AVAILABLE 或 UNAVAILABLE 的证据。
 
-逐一检查 default_projection_review 中列出的来源，
-复核其全部 default_withheld_excerpts。
+A. Delayed Objective Reports
 
-判断原文是否描述决策前已形成的临床事实、历史计划
-或管理承诺。恢复合法但被默认投影遗漏的内容。
+逐一复核 delayed_objective_report_candidates。
 
-如果来源在决策前已经形成，正文中的较晚日期仅表示
-预定检查、治疗安排或历史管理承诺的计划执行时间，
-可以使用该文书自身的完整原文作为支持，
-提交 AVAILABLE 恢复合法信息。
+判断检查身份、检查发生时间、报告发布时间、
+同期临床活动以及可能的信息获取渠道。
 
-B. Temporal Reconstruction
+你的任务是判断临床信息的可获得性，
+而不是判断信息对当前决策是否重要。
 
-检查 temporal_reconstruction 中的来源，
-识别有充分依据支持提前可获得的临床事实。
+如果有充分依据支持整组检查发现提前可获得，
+可以恢复整组发现。
 
-优先利用直接临床记载，必要时进行跨来源重建。
+如果仅部分发现具有充分依据，则局部恢复。
 
-复核同期混合决策文书时，同时考虑前置临床事实的
-恢复与当前目标答案的遮蔽，不能只考虑其中一个方向。
+不得因为某项发现没有直接支持实际管理决定，
+就将其排除在合法证据之外。
 
-C. Answer Contamination Review
+对于每个候选报告，必须完成整体可获得性判断，
+不能只找到一个支持当前决策的发现就结束复核。
 
-检查默认释放材料及拟新增材料是否包含当前目标答案、
-后发事实或后续结局。
+B. Current CP Decision Documents
 
-需要遮蔽时，仅定位不合法的原文范围，
-保留同一记录中的合法临床上下文。
+检查 CP anchor sources。
 
-默认没有释放的内容不需要重复遮蔽，
-除非该遮蔽操作是局部恢复混合决策文书所需的配套操作。
+当同期文书同时包含前置临床事实和当前实际管理答案时，
+必须拆分为独立断言：
 
-完成全部三个复核域后再提交 final。
+- 前置临床事实：AVAILABLE。
+- 当前实际决策及其执行后果：UNAVAILABLE。
 
-任务索引不是证据范围限制。
-不需要对每个来源输出确认记录。
-只有需要改变实际释放范围时才提交断言。
+两项必须配对提交。
+
+supported_by 使用同一来源中支持目标事实的原文。
+程序已经绑定的 CP trigger 提供配对上下文。
+
+C. Historical Plans
+
+既往形成的治疗计划、知情同意、管理承诺，
+即使计划执行日期晚于 CP，也属于合法历史信息。
+
+不得仅因为预定执行日期晚于 CP 而遮蔽。
+
+D. Scope restriction
+
+不需要检查全部默认 AVAILABLE 证据。
+不需要逐项确认默认未释放的证据。
+不需要重新扫描全部 UNRESOLVED 来源。
+
+只提交必要的增量断言。
+证据不足时保持原状态。
 
 
 ## 3. 临床信息可获得性的判断原则
@@ -216,32 +231,57 @@ C. Answer Contamination Review
 需要结合实际临床关系、决策时钟及原文语义判断。
 
 
-### 3.4 晚写文书与晚发检查报告
+### 3.4 临床工作流程与延迟报告
 
-晚写文书可能包含：
-- 决策前已经形成的事实；
-- 当前决策的实际答案；
-- 后来才发生或获得的信息。
+以下临床工作流程依据本院医生调查获得，
+作为本任务的临床先验，而不是个体病例的确定事实。
 
-不要将整份文书简单视为全部可见或全部不可见。
-必要时按原文区段处理。
+1. CT/MRI 检查时间代表扫描开始时间。
+   扫描结束后，临床医生通常在30分钟以内
+   可以查看完整诊断影像序列。
 
-若希望从晚发客观报告中额外恢复信息，需要判断：
+2. 正式影像报告发布之前，临床医生可以通过
+   自行阅片、电子胶片、初步报告以及与影像科医生
+   沟通等途径获得影像信息。
 
-1. 同期临床记录是否指向同一次检查或采样；
-2. 哪项具体临床发现当时已被明确使用或记录；
-3. 拟释放的原文是否超出了已有支持范围；
-4. 是否存在其他检查或既往结果等替代解释。
+3. 对于肿瘤可切除性、血管侵犯及疑似远处转移，
+   医生通常等待正式影像报告，但并非绝对如此。
 
-时间接近不能单独证明结果提前可见。
+4. 上级医师查房、会诊及MDT记录是提前形成
+   影像判断的重要病例级证据。
 
-不得将某一解剖部位的临床发现，扩大为其他部位的发现；
-不得将定性描述扩大为未经支持的具体测量值、角度或阴性结果。
+5. 检验结果通常在报告发布后可见。
+   危急值通知或与检验科沟通可能提前提供部分结果。
 
-保留最小但语义完整的临床命题，而不是孤立关键词。
+6. 病理结果通常在正式签发后可见。
+   临床医生也可能通过与病理科沟通提前获得信息。
 
-对于已经存在的早报检验，优先保留原始检验记录。
-没有必要为了恢复同一检验值，额外释放后来记载该数值的文书。
+7. 临床文书创建时间不等于完整正文形成时间。
+   文书可能事后补写或在创建后追加新事实。
+
+判断延迟报告的可获得性时，综合考虑：
+
+- 检查与CP之间的时间间隔；
+- 具体检查及采样身份；
+- 同期临床文书和实际用证行为；
+- 可能的信息获取渠道；
+- 不同临床发现形成判断所需的条件；
+- 是否存在其他合理解释。
+
+允许医学同义表达及临床语义推理。
+不要求支持文书逐字重复正式报告的每项发现。
+
+不得仅凭一般临床工作流程认定所有报告内容
+必然提前可获得。
+
+如果判断医生已经具备获取完整检查信息的条件，
+应进一步评价整份报告，而不是仅选择支持
+当前管理决定的发现。
+
+必须同等考虑阳性、阴性、正常及不确定发现。
+
+可获得性与临床相关性是两个独立问题。
+证据的临床相关性由下游Memory Agent判断。
 
 
 ## 4. 目标决策答案遮蔽
@@ -325,17 +365,23 @@ reason 与 evidence 的实际原文范围必须一致。
 
 ### 6.2 晚发客观结果
 
-额外释放晚发检验、影像或病理结果时，
-需要提交精确的报告原文范围及另一来源中的支持引文。
+恢复晚发检查报告时：
 
-另提供 shared_finding，填写目标原文与支持原文中
-逐字一致的具体发现对象。
+- evidence：需要恢复的连续原文范围；
+- operation：AVAILABLE；
+- supported_by：支持提前可获得性的病例级原文；
+- reason：说明检查对应关系、临床工作流程、
+  时间依据以及拟恢复范围的合理性。
 
-当前运行时要求一次操作仅对应一个受支持的具体发现，
-且不能引入支持原文没有提供的测量数值。
+允许一次恢复具有共同可获得性依据的多个临床发现。
 
-如果直接临床记录已经完整表达该发现，应优先恢复直接记录，
-不必重复释放晚发报告。
+允许恢复完整原始结果区段，也允许局部恢复。
+
+shared_finding 是可选字段，
+不要求目标原文与支持原文逐字相同。
+
+不能将临床相关性作为可获得性的替代依据。
+不能将尚未发生的检查或尚未形成的事实提前释放。
 
 
 ## 7. 工具与最终输出
@@ -528,15 +574,38 @@ class VisibilitySourceTools(SourceTools):
 
 def model_input(archive, state, tools, fits, focus=None, review_options=None):
     cp = state.cp
-    rows = [
-        {
+    anchor_handles = {
+        row["source_handle"] for row in archive.anchor_context[cp.label]
+    }
+
+    delayed_handles = set(state.delayed_report_candidates())
+
+    option_handles = {
+        citation["source_handle"]
+        for citation in (review_options or {}).values()
+    }
+
+    candidate_handles = (
+        anchor_handles | delayed_handles | option_handles
+    )
+
+    rows = []
+
+    for handle, source in archive.pool.sources.items():
+        if not source.authorized:
+            continue
+
+        row = {
             **tools.metadata(source, handle),
             "default": state.defaults[handle].status,
-            "text": source.text,
         }
-        for handle, source in archive.pool.sources.items()
-        if source.authorized
-    ]
+
+        # Only CP-related candidate documents receive inline bodies.
+        if handle in candidate_handles:
+            row["text"] = source.text
+
+        rows.append(row)
+
     # Expose the actual default projection to the reviewing Agent.
     _, default_projection = state.materialize_memory({})
 
@@ -588,19 +657,12 @@ def model_input(archive, state, tools, fits, focus=None, review_options=None):
     }
     if not focus and not review_options:
         payload["review_tasks"] = {
-            "default_projection_review": [
-                row["source_handle"]
-                for row in rows
-                if row.get("default_withheld_excerpts")
-            ],
-            "temporal_reconstruction": [
-                row["source_handle"]
-                for row in rows
-                if row["default"] == "UNRESOLVED"
-            ],
-            "answer_contamination_review": (
-                "Review all default-released material "
-                "and proposed new releases."
+            "cp_anchor_sources": sorted(anchor_handles),
+            "delayed_objective_report_candidates": sorted(delayed_handles),
+            "candidate_handles": sorted(candidate_handles),
+            "scope": (
+                "Review only CP anchors, mixed decision documents, "
+                "and delayed objective reports."
             ),
         }
     if focus:
@@ -624,7 +686,7 @@ def model_input(archive, state, tools, fits, focus=None, review_options=None):
         anchor_handles.update(row["source_handle"] for row in review_options.values())
         payload["source_coverage"] = "SCOPED_BODIES_AND_COMPLETE_DIRECTORY"
         for row in rows:
-            if row["source_handle"] not in anchor_handles:
+            if row["source_handle"] not in candidate_handles:
                 row.pop("text", None)
                 row["body_delivery"] = "PAGED_ON_DEMAND"
     else:
@@ -721,6 +783,7 @@ def run_agent(
         or not isinstance(result.final["assertions"], list)
     ):
         raise ValueError("VISIBILITY_AGENT_INCOMPLETE_FINAL:" + result.stop)
+
     missing = unread_required_sources(payload, tools.coverage)
     if missing:
         raise ValueError("VISIBILITY_REQUIRED_SOURCE_PAGES_UNREAD:" + ",".join(missing))
@@ -838,7 +901,7 @@ def main(argv=None):
         help="CP01 etc. Repeatable. Default: every archived CP.",
     )
     parser.add_argument(
-        "--output", type=Path, default=ROOT / "private/evidence-visibility-v02"
+        "--output", type=Path, default=ROOT / "private/evidence-visibility-v03"
     )
     parser.add_argument(
         "--observation-scope",
@@ -931,6 +994,7 @@ def main(argv=None):
             file.name: hashlib.sha256(file.read_bytes()).hexdigest()
             for file in (
                 Path(__file__),
+                Path(__file__).with_name("binding.py"),
                 Path(__file__).with_name("evidence_visibility.py"),
                 Path(__file__).with_name("episode_materialization.py"),
             )
