@@ -24,7 +24,7 @@ from pancreatic_agent.sequential.replay import episode_membership_binding
 from scripts.cohort_construction.model_api import load_boyu_settings
 
 from .run_batch_environment_review import ROOT, check_vote, verify_projection, with_archive
-from .run_batch_validation import DECISION_MODELS, file_hash, git, key, read
+from .run_batch_validation import DECISION_MODELS, file_hash, git, key, packet_hold, read
 from .tokens import estimate_messages
 
 
@@ -111,7 +111,9 @@ def b_messages(common, phase, initial=None):
 
 
 def execute_decision(target, common, provider, model, phase, run_plan, *,
-                     probe_baseline=None, max_output_tokens=16384):
+                     probe_baseline=None, max_output_tokens=16384, matrix=None):
+    if matrix is not None and packet_hold(matrix, common):
+        return "HELD_POSTRELEASE_REVIEW"
     stage = target / key(model) / phase
     stage.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (stage / "lock").open("a") as lock:
@@ -174,6 +176,8 @@ def execute_decision(target, common, provider, model, phase, run_plan, *,
                     return "HELD_LEDGER_OUTCOME_UNKNOWN"
                 if prior and not prior["result_json"]:
                     return "HELD_TERMINAL_RECEIPT_UNAVAILABLE"
+                if matrix is not None and packet_hold(matrix, common):
+                    return "HELD_POSTRELEASE_REVIEW"
                 call = (ModelCallResult.model_validate_json(prior["result_json"], strict=True) if prior
                         else runner.run(gateway.invoke(request, ctx)))
                 repository.verify_model_result(request, call, ctx)
@@ -264,7 +268,7 @@ def main():
         target, common, model, anchor = job
         try:
             status = execute_decision(target, common, provider, model, args.phase, plan,
-                                      probe_baseline=anchor, max_output_tokens=args.probe_max_output_tokens)
+                                      probe_baseline=anchor, max_output_tokens=args.probe_max_output_tokens, matrix=matrix)
         except (OSError, RuntimeError, ValueError) as exc:
             status = type(exc).__name__
             save_json(target / key(model) / args.phase / "local-error.json", {"status": status, "detail": str(exc)}, immutable=True)

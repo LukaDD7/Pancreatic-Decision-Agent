@@ -18,7 +18,7 @@ from scripts.cohort_construction.model_api import load_boyu_settings
 
 from .run_batch_decisions import frozen_material
 from .run_batch_environment_review import REVIEW_MODEL, ROOT, audit_call, with_archive
-from .run_batch_validation import DECISION_MODELS, file_hash, git, key, read
+from .run_batch_validation import DECISION_MODELS, file_hash, git, key, packet_hold, read
 
 
 ACTION_DOMAINS = (
@@ -193,6 +193,9 @@ def main():
         archive, visibility, label, unit = job
         try:
             common = frozen_material(audit, unit, archive, visibility, label, audit_plan, b_plan)
+            if packet_hold(matrix, common):
+                return print(json.dumps({"alias": archive.alias, "checkpoint": label,
+                                         "status": "HELD_POSTRELEASE_REVIEW"}), flush=True)
             inputs, bindings = {}, {}
             blinded = sorted(DECISION_MODELS, key=lambda model: digest([common["release"]["content_sha256"], model]))
             for i, model in enumerate(blinded, 1):

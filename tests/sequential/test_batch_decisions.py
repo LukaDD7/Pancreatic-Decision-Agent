@@ -6,6 +6,7 @@ from pancreatic_agent.sequential.contracts import seal
 from pancreatic_agent.sequential.model_gateway import OpenAISDKAdapter
 from scripts.cohort_construction.p2_checkpoint_harness import run_batch_decisions as batch
 from scripts.cohort_construction.p2_checkpoint_harness import run_batch_environment_review as environment
+from scripts.cohort_construction.p2_checkpoint_harness import run_batch_packet_review as packet_review
 from scripts.cohort_construction.p2_checkpoint_harness import run_batch_sequential as sequential
 from tests.sequential.synthetic import checkpoint
 from tests.sequential.test_memory_decision import release_at
@@ -61,6 +62,28 @@ def test_batch_b_001_restores_disk_release_before_natural_and_probe_dispatch(tmp
     assert len(calls) == 3
 
 
+    # A later finding blocks the matched successful cache and a new probe.
+    packet_sha = release.packet_ref.sha256
+    hold = tmp_path / "audit" / "packet-holds" / f"{packet_sha}.json"
+    batch.save_json(hold, {"status": "HELD_POSTRELEASE_REVIEW", "patient": release.patient_id,
+                          "packet_sha256": packet_sha}, immutable=True)
+    assert batch.execute_decision(tmp_path, reloaded, provider, model, "b1", plan,
+                                  matrix=tmp_path) == "HELD_POSTRELEASE_REVIEW"
+    assert batch.execute_decision(tmp_path / "held-probe", reloaded, provider, model, "b2", plan,
+                                  probe_baseline=tmp_path, matrix=tmp_path) == "HELD_POSTRELEASE_REVIEW"
+    assert not (tmp_path / "held-probe").exists()
+    assert len(calls) == 3
+    assert batch.read(path) == reloaded
+
+
+def test_packet_review_binds_findings_to_an_offered_passage():
+    finding = {"passage": "P1", "kind": "TARGET_ACTION", "reason": "合成证据记载实际切除。"}
+    assert packet_review.validate_vote({"findings": [finding]}, {"P1": {}})["findings"] == [finding]
+    assert packet_review.validate_vote({"findings": []}, {}) == {"findings": []}
+    with pytest.raises(ValueError, match="PACKET_REVIEW_PASSAGE_OR_VOTE_INVALID"):
+        packet_review.validate_vote({"findings": [finding]}, {"P2": {}})
+
+
 def test_batch_c_002_combines_disjoint_c0_conditions_for_exactly_one_visibility_run(tmp_path, monkeypatch):
     matrix = tmp_path
     batch.save_json(matrix / "manifest.json", {"cohort": "same"})
@@ -81,6 +104,8 @@ def test_batch_c_002_combines_disjoint_c0_conditions_for_exactly_one_visibility_
     monkeypatch.setattr(sequential, "verified_response", lambda *args: ("response", "hash"))
     args = (SimpleNamespace(alias="case"), source["path"], ["CP01", "CP02"], by_alias["case"])
     assert list(sequential.sealed_packets(*args)) == ["CP01", "CP02"]
+    monkeypatch.setattr(sequential, "packet_hold", lambda matrix, common: common["label"] == "CP02")
+    assert list(sequential.sealed_packets(*args, matrix=matrix)) == ["CP01"]
     with pytest.raises(ValueError, match="MULTIPLE_C0_BASELINES_FOR_SAME_CHECKPOINT"):
         sequential.sealed_packets(*args[:-1], by_alias["case"] * 2)
 

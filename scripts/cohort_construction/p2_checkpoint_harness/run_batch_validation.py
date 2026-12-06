@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 
 from pancreatic_agent.episode_construction.evidence_visibility import clock_window
 from pancreatic_agent.episode_construction.live import DEVELOPMENT_SCOPE, prepare_sources, save_json
+from pancreatic_agent.episode_construction.runtime import digest
 from pancreatic_agent.episode_construction.visibility_live import Archive
 
 
@@ -40,6 +41,20 @@ def git(code, *args):
 
 def key(model):
     return model.replace("/", "_")
+
+
+def packet_hold(matrix, common):
+    """Find a disposition for this exact clinical packet, including on reuse."""
+    packet = digest(common["packet"])
+    path = matrix / "audit" / "packet-holds" / (packet + ".json")
+    if not path.is_file():
+        return None
+    receipt = read(path)
+    release = common["release"]
+    if (receipt["packet_sha256"] != packet or release["packet_ref"]["sha256"] != packet
+            or receipt["patient"] != release["patient_id"] or receipt["status"] != "HELD_POSTRELEASE_REVIEW"):
+        raise ValueError("PACKET_DISPOSITION_BINDING_INVALID")
+    return receipt
 
 
 def observation_window(sources, alias):

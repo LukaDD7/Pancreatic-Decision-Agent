@@ -38,8 +38,7 @@ from .export_research_contract import ContractExport, _times, _anchor_ref
 from .run_batch_decisions import frozen_material, json_ref, provider_attempts
 from .run_batch_environment_review import ROOT, REVIEW_MODEL, audit_call, with_archive
 from .run_batch_outcome_review import verified_response
-from .run_batch_validation import ANCHOR, file_hash, git
-from .run_batch_validation import read
+from .run_batch_validation import ANCHOR, file_hash, git, packet_hold, read
 from .run_development_transition import _safe_error
 from .run_longitudinal_development import new_adapter
 from .stages.candidate_checkpoints import _action_space
@@ -319,7 +318,7 @@ def collect_sealed_conditions(matrix, pairs, output):
     return by_alias
 
 
-def sealed_packets(archive, visibility, labels, conditions):
+def sealed_packets(archive, visibility, labels, conditions, *, matrix=None):
     commons = {}
     for audit, decisions, _, audit_plan, b_plan in conditions:
         for label in labels:
@@ -332,6 +331,8 @@ def sealed_packets(archive, visibility, labels, conditions):
             if not (unit / "common.json").is_file():
                 raise ValueError("SEALED_C0_PACKET_MISSING")
             common = frozen_material(audit, unit, archive, visibility, label, audit_plan, b_plan)
+            if matrix is not None and packet_hold(matrix, common):
+                continue
             if verified_response(first, common, "b1", ANCHOR) is None:
                 raise ValueError("SEALED_C0_RESPONSE_MISSING")
             if label in commons:
@@ -382,7 +383,7 @@ def main():
             if file_hash(visibility / "run-manifest.json") != source["manifest_sha256"]:
                 raise ValueError("AUDITED_VISIBILITY_RUN_CHANGED")
             archive, manifest = with_archive(visibility, cases)
-            commons = sealed_packets(archive, visibility, manifest["checkpoints"], conditions)
+            commons = sealed_packets(archive, visibility, manifest["checkpoints"], conditions, matrix=matrix)
             result = review_links(archive, commons, target, plan, provider)
             groups = reviewed_groups(result["pairs"])
             save_json(target / "eligibility.json", {"review_status": result["status"], "eligible_b_packets": sorted(commons),
@@ -392,6 +393,9 @@ def main():
                 for group in groups:
                     if group["status"] == "DEVELOPMENT_NAVIGATION":
                         try:
+                            if any(packet_hold(matrix, commons[label]) for label in group["labels"]):
+                                outcomes.append("HELD_POSTRELEASE_REVIEW")
+                                continue
                             outcomes.append(replay(target, archive, commons, group, plan, provider))
                         except (OSError, ValueError, RuntimeError) as exc:
                             group_dir = target / ("trajectory-" + "-".join(group["labels"]))

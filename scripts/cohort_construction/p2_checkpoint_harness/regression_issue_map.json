@@ -5,6 +5,21 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "BATCH-B-003",
+      "problem": "The actual operative choice was visible in a later discharge summary inside a packet sent to all three independent decision models. The independently reviewed byte-exact projection had been marked provisionally eligible.",
+      "first_observed_stage": "postrelease_review_of_actual_decision_requests",
+      "root_cause_layer": "visibility_cross_source_action_identity_and_independent_semantic_review",
+      "real_counterexample": "Exact packet, spans and B1 request hashes bound in the private packet disposition receipt.",
+      "implementation": "Screen the exact dispatched projection in a separate condition. Match a recorded hold by clinical packet hash before performing B1/B2, reusing a decision response or admitting its checkpoint to a Memory trajectory. Retain historical artifacts and exclude dependent observations from comparison.",
+      "positive_control": "A cached response for the held packet and a new probe are blocked before provider use; its checkpoint is omitted before C0 consumption.",
+      "negative_control": "A different checkpoint remains available; an unoffered passage cannot support a screening finding. Document timing and text features only select passages for review.",
+      "required_tests": [
+        "tests/sequential/test_batch_decisions.py::test_batch_b_001_restores_disk_release_before_natural_and_probe_dispatch",
+        "tests/sequential/test_batch_decisions.py::test_batch_c_002_combines_disjoint_c0_conditions_for_exactly_one_visibility_run",
+        "tests/sequential/test_batch_decisions.py::test_packet_review_binds_findings_to_an_offered_passage"
+      ]
+    },
+    {
       "id": "BATCH-B-002",
       "problem": "Real retrospective reviewers returned unlocatable free-text references while reporting no blocking clinical concern. The first rounds of scoped rebinding frequently left the evidence unresolved.",
       "root_cause_layer": "audit_evidence_reference_interface",
