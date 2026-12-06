@@ -1,0 +1,183 @@
+"""Deterministic development environments over a declared observation window."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from itertools import pairwise
+
+from .evidence_visibility import CLINICAL_STATUS, Checkpoint, ClockWindow, clock_window
+from .runtime import digest
+
+
+@dataclass(frozen=True)
+class ObservationScope:
+    observation_id: str
+    start: str
+    end: str
+    window: ClockWindow
+
+    @classmethod
+    def parse(cls, value):
+        if not isinstance(value, dict) or value.keys() != {
+            "observation_id",
+            "start",
+            "end",
+        }:
+            raise ValueError("OBSERVATION_SCOPE_REQUIRES_ID_START_AND_END")
+        if (
+            not isinstance(value["observation_id"], str)
+            or not value["observation_id"].strip()
+        ):
+            raise ValueError("OBSERVATION_ID_REQUIRED")
+        start, end = clock_window(value["start"]), clock_window(value["end"])
+        if (
+            start is None
+            or end is None
+            or start.relative_to(end) in {"UNKNOWN", "AFTER"}
+        ):
+            raise ValueError("INVALID_OR_INCOMPARABLE_OBSERVATION_INTERVAL")
+        return cls(**value, window=ClockWindow(start.start, end.end, "OBSERVATION"))
+
+    def declaration(self):
+        return {
+            "observation_id": self.observation_id,
+            "start": self.start,
+            "end": self.end,
+        }
+
+
+def decision_interval(checkpoint: Checkpoint):
+    boundary = checkpoint.boundary
+    if boundary is None:
+        return None
+    # A coarse V6 upper bound can follow the documentation of the decision by
+    # a day or more. Expand the ordering envelope without assigning an instant.
+    start = min(
+        (
+            clock.window.start
+            for clocks in checkpoint.earlier_documentary_clocks().values()
+            for clock in clocks
+        ),
+        default=boundary.start,
+    )
+    return ClockWindow(start, boundary.end, boundary.precision)
+
+
+def evidence_changes(earlier, later):
+    def versions(memory):
+        result = defaultdict(set)
+        for row in memory["evidence"]:
+            result[row["evidence"]].add(row["version"])
+        return result
+
+    before, after = versions(earlier), versions(later)
+    return {
+        "added": [
+            {"evidence": key, "versions": sorted(after[key])}
+            for key in sorted(after.keys() - before.keys())
+        ],
+        "revised": [
+            {
+                "evidence": key,
+                "prior_versions": sorted(before[key]),
+                "versions": sorted(after[key]),
+            }
+            for key in sorted(before.keys() & after.keys())
+            if before[key] != after[key]
+        ],
+        "withdrawn": [
+            {"evidence": key, "prior_versions": sorted(before[key])}
+            for key in sorted(before.keys() - after.keys())
+        ],
+    }
+
+
+def materialize_episode(
+    scope, checkpoints, candidate_statuses, material, review_statuses
+):
+    """Index CP packages and compute only mechanical, time-ordered differences."""
+    intervals = {label: decision_interval(cp) for label, cp in checkpoints.items()}
+    rows, ready = {}, []
+    for label, cp in checkpoints.items():
+        interval = intervals[label]
+        memory = material.get(label)
+        row = {
+            "checkpoint_id": cp.checkpoint_id,
+            "construction_status": candidate_statuses[label],
+            "decision_boundary": cp.boundary_raw,
+            "decision_boundary_precision": cp.boundary.precision
+            if cp.boundary
+            else None,
+            "ordering_interval": (
+                [interval.start.isoformat(), interval.end.isoformat()]
+                if interval
+                else None
+            ),
+            "visibility_review": review_statuses.get(label),
+            "status": "HELD",
+        }
+        rows[label] = row
+        if interval is None:
+            row["reason"] = "CP_BOUNDARY_UNKNOWN"
+            continue
+        relation = interval.relative_to(scope.window)
+        if relation in {"BEFORE", "AFTER"}:
+            row.update(
+                status="OUTSIDE_OBSERVATION", reason="CP_OUTSIDE_OBSERVATION_WINDOW"
+            )
+            continue
+        if relation == "UNKNOWN":
+            row["reason"] = "INCOMPARABLE_OBSERVATION_CLOCK"
+            continue
+        if interval.start < scope.window.start or interval.end > scope.window.end:
+            row["reason"] = "CP_INTERVAL_CROSSES_OBSERVATION_BOUNDARY"
+            continue
+        overlaps = sorted(
+            other
+            for other, other_interval in intervals.items()
+            if other != label
+            and other_interval
+            and interval.relative_to(other_interval) not in {"BEFORE", "AFTER"}
+        )
+        if overlaps:
+            row.update(
+                reason="CP_ORDER_UNRESOLVED", overlapping_or_incomparable=overlaps
+            )
+        elif (
+            cp.boundary_status == "UNRESOLVED"
+            or candidate_statuses[label] != "verified"
+        ):
+            row["reason"] = "CONSTRUCTION_CANDIDATE_UNRESOLVED"
+        elif memory is None:
+            row["reason"] = "CP_NOT_MATERIALIZED_IN_RUN"
+        elif memory["checkpoint_id"] != cp.checkpoint_id:
+            raise ValueError("EPISODE_MEMORY_CHECKPOINT_MISMATCH")
+        elif review_statuses.get(label) == "FAILED_DEFAULTS_RETAINED":
+            row["reason"] = "VISIBILITY_REVIEW_INCOMPLETE"
+        elif not memory["evidence"]:
+            row["reason"] = "NO_VISIBLE_EVIDENCE"
+        else:
+            row.update(
+                status="PROVISIONAL_READY",
+                memory_path=f"memory/{label}.json",
+                memory_content_sha256=digest(memory),
+            )
+            ready.append(label)
+
+    ordered = sorted(ready, key=lambda label: intervals[label].start)
+    comparisons = []
+    for previous, current in pairwise(ordered):
+        assert intervals[previous].relative_to(intervals[current]) == "BEFORE"
+        comparisons.append(
+            {
+                "earlier_checkpoint": previous,
+                "later_checkpoint": current,
+                **evidence_changes(material[previous], material[current]),
+            }
+        )
+    return {
+        "clinical_status": CLINICAL_STATUS,
+        "observation_scope": scope.declaration(),
+        "checkpoints": rows,
+        "provisional_order": ordered,
+        "evidence_comparisons": comparisons,
+    }

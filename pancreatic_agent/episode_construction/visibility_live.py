@@ -1,4 +1,4 @@
-"""Read a frozen V6 archive and run the isolated developmental visibility stage."""
+"""Reconstruct CP visibility from V6 and materialize a declared observation window."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ from scripts.cohort_construction.p2_checkpoint_harness.tools import ToolRegistry
 
 from .binding import BindingError, SourceBinding, assert_model_surface
 from .budget import EpisodeBudget
+from .episode_materialization import ObservationScope, materialize_episode
 from .evidence_visibility import (
     BODY,
     CLINICAL_STATUS,
@@ -59,13 +60,15 @@ ROOT = Path(__file__).resolve().parents[2]
 STAGE = "evidence-visibility"
 CONTRACT = "EPISODE12_EVIDENCE_VISIBILITY"
 
-SYSTEM_PROMPT = """你是回顾性 Evidence Visibility Agent。依据同一患者的许可原文，逐项判断当前 CP 决策前哪些患者信息已经可用。目录包含全部来源与默认时间代理。你可读完整原文，主动查找 Construction 未引用的证据。Construction 的决策问题、时间说明和引用用于定位场景，原文才是事实依据。日期表示整日范围，同日记录不能按日推断先后。使用查房等原文中的时刻线索时，分别说明它和原始 CP 粒度。
+SYSTEM_PROMPT = """你是回顾性 Evidence Visibility Agent。你的任务是核对当前临床决策之前患者的哪些原文已经可见。使用同一患者的全来源目录、完整原文、默认可见性和记录时钟。临床决策问题及 Construction 的引文用于定位。决策上界若只有日期，仍保留日期精度；查房或手术时刻可作为独立时钟依据。无需逐条重复默认判断。优先报告有临床影响的遗漏、时间冲突和需要局部放行或遮蔽的文本。
 
-对晚发报告，先找到临床团队当时使用该发现的直接引文，再在报告里逐项选择引文明示的最短对应范围。若早期用证引文只写明某条动脉被包绕，晚发报告可以只截到对应的「与某动脉接触」，避免带入角度、尺寸、其他血管和转移判断。每条动脉单独断言。若不能从引用的早期原文指认某个细节，保持该细节未解决。报告和用证记录在同一天时比较各自时刻。影像检查后4–6小时可能已有初步发现是待医院核实的假设，时差本身不足以推定可见。
+临床病史、症状、查体、实际既往治疗或管理承诺、耐受性、意愿与障碍可用时应保留原文。已经发生的既往行动可以成为当前事实。当前目标决策实际采取了哪项管理及其后果必须遮蔽，注意不同文书可能重复同一决定。指出已默认纳入的混合记录中需要遮蔽的原文。晚写或混合文书优先用独立的较早原文支持。若当前已绑定的临床决策引文在同一原文范围内明确先写给定的病史、发现或患者意愿，随后写出当前采取的管理，可同时提交两条断言：将最小的前置临床原文标为 AVAILABLE，将同一引文内后续的当前管理答案精确标为 UNAVAILABLE，两条都引用该原文范围作为支持。仅靠字面位置无法证明时间，需说明临床先后。整份当前文书或事后结果保留遮蔽。请勿给出 E/B/U、患者总结、管理建议或决策结论。
 
-对晚写文书，查找独立的早报原始检验，逐项对照项目、数值、单位、采样和报告时钟。匹配时以早报的原始检验作 evidence，以记载相同值的晚写引文作 supported_by。已发生的管理决定并非决策前患者信息，所在原文可作审计引文。检查或送检时间不能证明结果已出。采样、检查、治疗若明确晚于决策，应可用其时钟确认 UNAVAILABLE；不要把未解决当作不可见。可确认具有代表性的同期显著异常是否进入默认池，包括未被 Construction 引用的结果。默认充分且无关键复核时，允许空断言。
+对尚未报告的检验、影像、病理，提前可见性需要找到决策前或在本次决策中明确使用检查发现的临床原文。先核对该原文是否指向同一次检查或采样，考虑不同日期、模态、部位、已有旧检查和泛化临床描述，允许未定。再比较原文中实际使用的细节。只从晚发报告选一个可与临床原文对应的最短连续片段，保留必要的阴性或不确定措辞。不得把一个发现扩大为同一句中的其他部位、角度、尺寸、结果或术式。晚发客观结果的 AVAILABLE 项另提供 shared_finding，填写两处逐字相同的具体对象名称，例如某条命名血管。两处完整表述可以不同：临床记录的明确病灶包绕可以支持报告中对同一命名血管的接触，前提是有充分临床依据识别同一次检查。在 reason 写明检查匹配及替代解释。若只有大类发现或时间接近，保持未解决并跳过该断言。检查后4–6小时可能有初步发现是待医院核实的假设，时差本身不足以推定可见。
 
-如需读原文，使用 {"tool_calls":[{"name":"read_source","arguments":{"source_handle":"…"}}]} 或 list_sources / search_sources。完成时输出一个 JSON 对象 {"final":{"assertions":[...]}}。每项仅有 evidence、operation、supported_by、reason，operation 只能是 AVAILABLE 或 UNAVAILABLE。evidence 是目录内的来源句柄、已列出的 evidence_ref，或 {"source_handle":"…","quote":"一段连续原文"}。逐字引文重复时用足够长的引文，或附 1 起始的 occurrence。supported_by 是非空的同类引用数组。对于默认未判为 AVAILABLE 的证据，需要原文范围；报告尚未形成或临床文书晚写时，支持项须包含另一来源的临床使用原文或更早客观报告引文，不要只写来源句柄。reason 说明临床和时间依据。断言仅作用于这里的 CP，由程序绑定。"""
+对晚写检验回顾，逐项核对早报原始检验的项目、数值、单位、采样和报告时钟，用早报原始检验作 evidence、晚写原文作 supported_by。检查或送检的时间不能证明结果已出。晚于决策的实际采样、检查、治疗及其结果阻断放行。检查默认池中未被 Construction 引用的关键证据。对时序判断正确却需语义复核的代表性证据可确认默认，必要时使用空断言数组。
+
+需读原文时使用 {"tool_calls":[{"name":"read_source","arguments":{"source_handle":"…"}}]} 或 list_sources / search_sources。完成时返回 {"final":{"assertions":[...]}}。每项使用 evidence、operation、supported_by、reason，晚发客观结果提前可见时另给 shared_finding。operation 只能是 AVAILABLE 或 UNAVAILABLE。evidence 是一个引用，supported_by 是引用数组。每个引用可以是来源句柄、已有 evidence_ref，或 {"source_handle":"…","quote":"一段连续原文"}。重复引文附 1 起始的 occurrence。反转默认判断使用非空支持引文，提前放行一律绑定精确原文范围和另一来源的逐字引文。报告晚发且临床用证未定时省略该项，只有证据支持当时不可见时提交 UNAVAILABLE。当前 CP 身份由运行时绑定。"""
 
 
 class Archive:
@@ -178,10 +181,10 @@ class Archive:
                 }
             )
             if role == "trigger":
+                trigger_spans[target.handle].append(target.anchor)
                 body = clocks_with(self.pool.clocks[target.handle], BODY)
                 if body:
                     trigger_records[target.handle] = body
-                    trigger_spans[target.handle].append(target.anchor)
         # V6 may serialize a minute-level document clock with trailing ':00'.
         if boundary and boundary.precision == "SECOND":
             for clocks in trigger_records.values():
@@ -206,6 +209,7 @@ class Archive:
             row.get("time_basis"),
             trigger_records,
             dict(trigger_spans),
+            row.get("boundary_status"),
         ), context
 
 
@@ -265,11 +269,14 @@ def model_input(archive, state, tools, input_limit, focus=None, review_options=N
         payload["review_instruction"] = (
             "本次仅复核 review_options 中已逐字绑定的范围。evidence 字段必须是该表的句柄字符串，"
             "不能重抄或扩大引文。支持项仍可查整个来源池。证据不足以判定时跳过该项。"
+            "晚发客观结果的 AVAILABLE 必须包含 shared_finding，取目标和支持原文中逐字相同的具体对象。"
+            '例如字段结构 {"evidence":"Q0001","operation":"AVAILABLE","supported_by":["E…"],'
+            '"shared_finding":"某处的具体命名","reason":"原文支持同次检查及该发现的依据"}。'
         )
     for row in rows:
         if row["source_handle"] in refs:
             row["existing_evidence_refs"] = refs[row["source_handle"]]
-    coverage = "ALL_SOURCE_BODIES_INLINE"
+    coverage = "COMPLETE_DIRECTORY_NARRATIVE_AND_REPORT_BODIES_LAB_RESULT_EXCERPTS"
     anchor_handles = {row["source_handle"] for row in archive.anchor_context[cp.label]}
     if review_options:
         anchor_handles.update(row["source_handle"] for row in review_options.values())
@@ -277,18 +284,18 @@ def model_input(archive, state, tools, input_limit, focus=None, review_options=N
             if row["source_handle"] not in anchor_handles:
                 row.pop("text")
         coverage = "SCOPED_BODIES_AND_COMPLETE_DIRECTORY"
-    meter = TokenMeter()
-    if meter.measure_text(canonical(payload)) > input_limit:
-        coverage = "COMPLETE_DIRECTORY_NARRATIVE_AND_REPORT_BODIES_LAB_RESULT_EXCERPTS"
+    else:
         for row in rows:
             source = archive.pool.sources[row["source_handle"]]
             if clinical_type(source) == "检验":
-                row.pop("text", None)
-                row["lab_result_excerpt"] = {
-                    name: source.text[start:end]
+                # Include the complete clinical result and all its original
+                # clocks inline. Registry fields remain available via read_source.
+                row.pop("text")
+                row["lab_result_excerpts"] = [
+                    [name, source.text[start:end]]
                     for name, start, end in objective_spans(source)
-                    if name in {"检验结果值", "检验结果单位", "结果正常标志"}
-                }
+                ]
+    meter = TokenMeter()
     if meter.measure_text(canonical(payload)) > input_limit:
         # Complete directory remains visible. The existing read tools supply
         # bodies on demand; no document is dropped to meet request capacity.
@@ -370,18 +377,28 @@ def run_case(
     limits=None,
     focus=None,
     review_options=None,
+    observation_scope=None,
 ):
     research = out / "research"
     save_json(
         research / "source-inventory.json", archive.pool.inventory(), immutable=True
     )
-    summary = {}
+    summary, material = {}, {}
+    if transport is None:
+        review_mode = "DEFAULT_ONLY"
+    else:
+        review_mode = (
+            "FOCUS_QUOTES" if review_options else "FOCUS" if focus else "AUTONOMOUS"
+        )
     for label in selected:
         visibility = CheckpointVisibility(archive.checkpoints[label], archive.pool)
         state, memory = visibility.materialize([])
         save_json(research / label / "default-state.json", state, immutable=True)
+        save_json(research / label / "default-memory.json", memory, immutable=True)
         agent_receipt = {"status": "DEFAULT_ONLY"}
-        if transport is not None:
+        if transport is not None and visibility.cp.boundary is None:
+            agent_receipt = {"status": "HELD_UNKNOWN_BOUNDARY"}
+        elif transport is not None:
             print(label, "Boyu visibility", flush=True)
             try:
                 assertions, run_receipt = run_agent(
@@ -398,13 +415,18 @@ def run_case(
                     assertions, allowed_target_refs=review_options
                 )
                 agent_receipt = {"status": "COMPLETED", **run_receipt}
-        state["agent"] = agent_receipt
+        state["agent"] = {"review_mode": review_mode, **agent_receipt}
         save_json(research / label / "evidence-state.json", state, immutable=True)
-        save_json(out / "memory" / f"{label}.json", memory, immutable=True)
+        material[label] = memory
+        if memory["status"] == "HELD":
+            save_json(research / label / "held-memory.json", memory, immutable=True)
+        else:
+            save_json(out / "memory" / f"{label}.json", memory, immutable=True)
         summary[label] = {
             "agent": agent_receipt["status"],
             "checkpoint_id": visibility.cp.checkpoint_id,
             "v6_validation": archive.candidate_statuses[label],
+            "memory_status": memory["status"],
             "counts": {
                 status: len(state[status])
                 for status in ("available", "unavailable", "unresolved")
@@ -425,6 +447,15 @@ def run_case(
             summary[label]["assertions"],
             flush=True,
         )
+    if observation_scope:
+        episode = materialize_episode(
+            observation_scope,
+            archive.checkpoints,
+            archive.candidate_statuses,
+            material,
+            {label: row["agent"] for label, row in summary.items()},
+        )
+        save_json(research / "episode.json", episode, immutable=True)
     return summary
 
 
@@ -442,7 +473,12 @@ def main(argv=None):
         help="CP01 etc. Repeatable. Default: every archived CP.",
     )
     parser.add_argument(
-        "--output", type=Path, default=ROOT / "private/evidence-visibility-v01"
+        "--output", type=Path, default=ROOT / "private/evidence-visibility-v02"
+    )
+    parser.add_argument(
+        "--observation-scope",
+        type=Path,
+        help="Predeclared JSON with observation_id, start and end for Episode materialization",
     )
     parser.add_argument(
         "--execute",
@@ -458,6 +494,14 @@ def main(argv=None):
         help="JSON array of citations to bind as targets for a scoped review",
     )
     args = parser.parse_args(argv)
+    observation_scope = None
+    if args.observation_scope:
+        try:
+            observation_scope = ObservationScope.parse(
+                json.loads(args.observation_scope.read_bytes())
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     archive = Archive(args.archive.expanduser().resolve())
     selected = list(dict.fromkeys(args.checkpoint or archive.checkpoints))
     if unknown := set(selected) - archive.checkpoints.keys():
@@ -502,6 +546,18 @@ def main(argv=None):
         "archive": str(archive.path),
         "archive_file_sha256": archive.hashes,
         "checkpoints": selected,
+        "review_mode": (
+            "FOCUS_QUOTES"
+            if review_options
+            else "FOCUS"
+            if args.focus
+            else "AUTONOMOUS"
+            if args.execute
+            else "DEFAULT_ONLY"
+        ),
+        "observation_scope": observation_scope.declaration()
+        if observation_scope
+        else None,
         "formal_historical_replay": False,
         "independent_clinical_review": False,
         "normalization_used": False,
@@ -511,6 +567,7 @@ def main(argv=None):
             for file in (
                 Path(__file__),
                 Path(__file__).with_name("evidence_visibility.py"),
+                Path(__file__).with_name("episode_materialization.py"),
             )
         },
     }
@@ -614,7 +671,7 @@ def main(argv=None):
                 settings.model,
                 out / "requests",
                 contract_prefix="EPISODE12",
-                request_prefix="EV01",
+                request_prefix="EV02",
                 limits=limits,
                 development=True,
                 timeout_seconds=timeout,
@@ -630,6 +687,7 @@ def main(argv=None):
             limits=limits,
             focus=args.focus,
             review_options=review_options,
+            observation_scope=observation_scope,
         )
         save_json(
             out / "run-summary.json",
