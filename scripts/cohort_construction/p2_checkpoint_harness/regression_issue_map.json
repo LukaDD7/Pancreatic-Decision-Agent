@@ -5,6 +5,20 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "BATCH-C-001",
+      "problem": "Real C1 Memory E ADD responses repeatedly placed evidence_change inside changes. The strict evidence value rejected it and the entire batch was regenerated.",
+      "first_observed_stage": "operation_memory_validation",
+      "root_cause_layer": "model_operation_to_runtime_field_binding",
+      "real_counterexample": "Saved real C1 proposal with evidence_change=NEW_OBSERVATION only under changes and rejection INVALID_E_CHANGES",
+      "implementation": "Move only explicitly supplied E ADD change kind into its canonical slot. Save the original proposal and the exact binding moves. Audit recomputes each move when replaying the sealed memory and decision.",
+      "positive_control": "A misplaced evidence_change reaches committed E/B/U and mediated Decision with an unchanged quote and no regeneration.",
+      "negative_control": "Duplicate bindings, invented kinds, unauthorized or nonverbatim citations and unproven revisions fail.",
+      "required_tests": [
+        "tests/sequential/test_cognitive_v0.py::test_batch_c_001_nested_evidence_change_reaches_mediated_decision_and_audit",
+        "tests/sequential/test_cognitive_v0.py::test_batch_c_001_binding_preserves_evidence_validation"
+      ]
+    },
+    {
       "id": "BATCH-B-001",
       "problem": "All 15 first independent-decision jobs rejected a stored JSON release before sending a model request.",
       "root_cause_layer": "strict_runtime_release_deserialization",

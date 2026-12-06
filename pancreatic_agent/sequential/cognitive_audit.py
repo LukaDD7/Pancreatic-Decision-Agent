@@ -222,6 +222,7 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
     core, assessments, application = separate_assessments(effective) if skills is not None else (effective, {}, None)
     rebuild = apply_operations(previous, old_revisions, core, scope=scope, aliases=aliases,
                                historical_aliases=history.citations if history else None, run_id=after.memory.run_id, policy=policy)
+    _require(list(rebuild.binding_moves) == execution.get('binding_moves', []), 'AUDIT_OPERATION_BINDING_CHANGED')
     _require(rebuild.revisions == revisions and rebuild.update_log == after.memory.update_log
              and list(rebuild.changes) == execution['changes']
              and (after.memory.evidence, after.memory.beliefs, after.memory.uncertainties) == tuple(rebuild.components.values()),

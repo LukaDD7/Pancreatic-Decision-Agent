@@ -414,6 +414,7 @@ class AppliedOperations:
     revisions: dict[str, ObjectRevision]
     changes: tuple[dict[str, Any], ...]
     update_log: tuple[MemoryUpdate, ...]
+    binding_moves: tuple[dict[str, Any], ...] = ()
 
 
 def _payload(operation, old, *, aliases, historical_aliases, scope, typed):
@@ -470,6 +471,29 @@ def _parse(model, payload, code):
         raise OperationError(code, detail=fields) from exc
 
 
+def _bind_evidence_change(candidate):
+    """Bind the model's explicitly stated E ADD change kind to the operation."""
+    operation_rows = candidate.get('operations') if isinstance(candidate, dict) else None
+    if not isinstance(operation_rows, (list, tuple)):
+        return candidate, ()
+    bound = list(operation_rows)
+    moves = []
+    for index, row in enumerate(operation_rows):
+        if not isinstance(row, dict) or row.get('component') != 'E' or row.get('operation') != 'ADD':
+            continue
+        changes = row.get('changes')
+        if not isinstance(changes, dict) or 'evidence_change' not in changes:
+            continue
+        if 'evidence_change' in row:
+            raise OperationError('DUPLICATE_EVIDENCE_CHANGE_BINDING', index, 'evidence_change')
+        changes = dict(changes)
+        kind = changes.pop('evidence_change')
+        bound[index] = {**row, 'changes': changes, 'evidence_change': kind}
+        moves.append({'operation_index': index, 'from': 'changes.evidence_change',
+                      'to': 'evidence_change', 'value': kind})
+    return ({**candidate, 'operations': bound} if moves else candidate), tuple(moves)
+
+
 def _ordered_operations(operations):
     indexed = dict(enumerate(operations))
     evidence = [index for index, op in indexed.items() if op.component == 'E']
@@ -507,7 +531,8 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
         raise OperationError('HISTORICAL_CITATIONS_REQUIRE_TYPED_OPERATIONS')
     historical_aliases = historical_aliases or {}
     schema = BeliefStateOperations if typed else CognitiveOperations
-    operations = _parse(schema, candidate, 'INVALID_OPERATION_CONTRACT').operations
+    bound, binding_moves = _bind_evidence_change(candidate)
+    operations = _parse(schema, bound, 'INVALID_OPERATION_CONTRACT').operations
     old = model_objects(previous)
     if previous is not None and (previous.run_id != run_id or previous.patient_id != scope.release.patient_id):
         raise OperationError('OPERATION_MEMORY_RUN_OR_PATIENT_MISMATCH')
@@ -736,7 +761,7 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                 update_type='NOT_REASSESSED', reason='No accepted operation reassessed this object.')
     return AppliedOperations(
         {component: tuple(value for group, value in values.values() if group == component) for component in _COMPONENTS},
-        revisions, tuple(rows[index] for index in range(len(operations))), tuple(logs.values()))
+        revisions, tuple(rows[index] for index in range(len(operations))), tuple(logs.values()), binding_moves)
 
 
 def _basis(revisions, refs, source):
