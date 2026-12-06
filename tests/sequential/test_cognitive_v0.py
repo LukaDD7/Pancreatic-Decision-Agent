@@ -9,7 +9,7 @@ from pancreatic_agent.contracts.pdac_v21.common import ArtifactRef, Usage
 from pancreatic_agent.contracts.pdac_v21.environment import SnapshotDisposition
 from pancreatic_agent.sequential.belief_state import BELIEF_STATE_POLICY
 from pancreatic_agent.sequential.cognitive_acceptance import compare_acceptance
-from pancreatic_agent.sequential.cognitive_audit import verify_operation_checkpoint
+from pancreatic_agent.sequential.cognitive_audit import CognitiveAuditError, verify_operation_checkpoint
 from pancreatic_agent.sequential.cognitive_episode import DECISION_WIRE_V2, OPERATION_WIRE_V2, CognitiveEpisodeRunner
 from pancreatic_agent.sequential.cognitive_operations import OperationError, SourcePermissions, apply_operations, prior_memory_body, working_memory
 from pancreatic_agent.sequential.contracts import canonical_json, seal
@@ -171,6 +171,68 @@ def test_pdac_cog_003_cycles_and_type_mismatch_are_atomic(typed_episode):
     with pytest.raises(OperationError, match='BELIEF_TYPE_OUTSIDE_S0_DOMAIN'):
         apply_operations(None, {}, {'operations': [belief('BIOCHEMICAL_RESPONSE', 'new_wrong')]}, **options)
     assert apply_operations(None, {}, {'operations': []}, **options).components['B'] == ()
+
+
+def test_batch_c_001_nested_evidence_change_reaches_mediated_decision_and_audit(tmp_path):
+    class NestedEvidenceChange(TypedProvider):
+        async def send_once(self, request):
+            reply = await super().send_once(request)
+            if request.output_contract != OPERATION_WIRE_V2 or self.memories != 1:
+                return reply
+            body = json.loads(reply.raw_content)
+            evidence = body['operations'][-1]
+            evidence['changes']['evidence_change'] = evidence.pop('evidence_change')
+            return replace(reply, raw_content=canonical_json(body))
+
+    provider = NestedEvidenceChange()
+    runner = setup_run(tmp_path, provider)
+    try:
+        run = runner.execute_episode(checkpoint_limit=2)
+        first, second = run.checkpoints.values()
+        execution = first.operation_execution
+        assert len(first.requests) == 2 and len(second.requests) == 2
+        evidence = execution['proposal']['operations'][-1]
+        assert 'evidence_change' not in evidence
+        assert evidence['changes']['evidence_change'] == 'NEW_OBSERVATION'
+        assert first.memory.evidence[0].exact_quote == evidence['changes']['exact_quote']
+        assert execution['binding_moves'] == [{'operation_index': 3, 'from': 'changes.evidence_change',
+                                               'to': 'evidence_change', 'value': 'NEW_OBSERVATION'}]
+        assert not execution['operation_attempts']
+        assert verify_operation_checkpoint(runner.harness, None, first, runner.artifacts, 'MEDIATED')['status'] == 'PASS'
+        assert verify_operation_checkpoint(runner.harness, first, second, runner.artifacts, 'MEDIATED',
+                                           transition=run.schedule[1][2])['status'] == 'PASS'
+        changed = {key: value for key, value in execution.items() if key not in {'execution_ref', 'binding_moves'}}
+        changed_ref = runner._store(changed, 'COUNTERFACTUAL-EXECUTION')
+        tampered = replace(first, operation_execution={**changed, 'execution_ref': changed_ref.model_dump(mode='json')})
+        with pytest.raises(CognitiveAuditError, match='AUDIT_OPERATION_BINDING_CHANGED'):
+            verify_operation_checkpoint(runner.harness, None, tampered, runner.artifacts, 'MEDIATED')
+    finally:
+        runner.repository.close()
+
+
+@pytest.mark.parametrize(('defect', 'code'), [
+    ('duplicate', 'DUPLICATE_EVIDENCE_CHANGE_BINDING'),
+    ('invented_kind', 'INVALID_OPERATION_CONTRACT'),
+    ('nonverbatim', 'QUOTE_NOT_VERBATIM'),
+    ('outside_scope', 'CITATION_OUTSIDE_CURRENT_H'),
+    ('unproven_revision', 'SOURCE_REVISION_REQUIRES_PRIOR_OBSERVATION'),
+])
+def test_batch_c_001_binding_preserves_evidence_validation(typed_episode, defect, code):
+    runner, run = typed_episode
+    first = next(iter(run.checkpoints.values()))
+    execution = first.operation_execution
+    entry = json.loads(canonical_json(execution['proposal']['operations'][-1]))
+    entry['changes']['evidence_change'] = entry.pop('evidence_change')
+    edits = {'invented_kind': ('evidence_change', 'INVENTED'), 'nonverbatim': ('exact_quote', 'not in source'),
+             'outside_scope': ('citation_id', 'SRC-FORGED'), 'unproven_revision': ('evidence_change', 'SOURCE_REVISION')}
+    if defect == 'duplicate':
+        entry['evidence_change'] = 'NEW_OBSERVATION'
+    else:
+        field, value = edits[defect]
+        entry['changes'][field] = value
+    with pytest.raises(OperationError, match=code):
+        apply_operations(None, {}, {'operations': [entry]}, scope=runner._scope(first.release),
+            aliases=runner._citation_aliases(first.release), run_id=runner.settings.run_id, policy=BELIEF_STATE_POLICY)
 
 
 def test_pdac_cog_004_unknown_provider_result_stops_decision_retry(tmp_path):

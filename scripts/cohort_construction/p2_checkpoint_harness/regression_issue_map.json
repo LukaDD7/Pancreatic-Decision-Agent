@@ -5,6 +5,79 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "BATCH-B-003",
+      "problem": "The actual operative choice was visible in a later discharge summary inside a packet sent to all three independent decision models. The independently reviewed byte-exact projection had been marked provisionally eligible.",
+      "first_observed_stage": "postrelease_review_of_actual_decision_requests",
+      "root_cause_layer": "visibility_cross_source_action_identity_and_independent_semantic_review",
+      "real_counterexample": "Exact packet, spans and B1 request hashes bound in the private packet disposition receipt.",
+      "implementation": "Screen the exact dispatched projection in a separate condition. Match a recorded hold by clinical packet hash before performing B1/B2, reusing a decision response or admitting its checkpoint to a Memory trajectory. Retain historical artifacts and exclude dependent observations from comparison.",
+      "positive_control": "A cached response for the held packet and a new probe are blocked before provider use; its checkpoint is omitted before C0 consumption.",
+      "negative_control": "A different checkpoint remains available; an unoffered passage cannot support a screening finding. Document timing and text features only select passages for review.",
+      "required_tests": [
+        "tests/sequential/test_batch_decisions.py::test_batch_b_001_restores_disk_release_before_natural_and_probe_dispatch",
+        "tests/sequential/test_batch_decisions.py::test_batch_c_002_combines_disjoint_c0_conditions_for_exactly_one_visibility_run",
+        "tests/sequential/test_batch_decisions.py::test_packet_review_binds_findings_to_an_offered_passage",
+        "tests/sequential/test_batch_decisions.py::test_batch_b_003_snapshot_retains_dispatches_but_breaks_contaminated_c1_chain"
+      ]
+    },
+    {
+      "id": "BATCH-B-002",
+      "problem": "Real retrospective reviewers returned unlocatable free-text references while reporting no blocking clinical concern. The first rounds of scoped rebinding frequently left the evidence unresolved.",
+      "root_cause_layer": "audit_evidence_reference_interface",
+      "implementation": "In a separate condition, reviewers select identifiers of exact projected or withheld passages. Binding restores verbatim citation bytes and offsets before the unchanged release checks. No semantic holds enter this recheck.",
+      "positive_control": "A selected passage reaches the existing review gate with the original source wording and projection status.",
+      "negative_control": "An unoffered passage or prior semantic HOLD cannot qualify through reference binding.",
+      "required_tests": [
+        "tests/sequential/test_batch_decisions.py::test_batch_b_002_indexed_review_keeps_exact_source_and_holds_unlicensed_references"
+      ]
+    },
+    {
+      "id": "EV-009",
+      "problem": "A valid narrative source selection can contain a rejected historical excerpt or a rejected excerpt with an explicit future date.",
+      "first_observed_stage": "visibility_selection_resolution",
+      "root_cause_layer": "agent_citation_or_temporal_scope",
+      "implementation": "A separate repair condition binds feedback to the rejected excerpt or assertion and verifies the newly materialized scope against the original projection.",
+      "positive_control": "An exact corrected excerpt is projected and the accepted excerpt remains unchanged.",
+      "negative_control": "Out-of-scope changes are rejected, and the model can withdraw a future excerpt without releasing it.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_batch_visibility_feedback_repairs_only_rejected_excerpts"
+      ]
+    },
+    {
+      "id": "BATCH-C-001",
+      "problem": "Real C1 Memory E ADD responses repeatedly placed evidence_change inside changes. The strict evidence value rejected it and the entire batch was regenerated.",
+      "first_observed_stage": "operation_memory_validation",
+      "root_cause_layer": "model_operation_to_runtime_field_binding",
+      "real_counterexample": "Saved real C1 proposal with evidence_change=NEW_OBSERVATION only under changes and rejection INVALID_E_CHANGES",
+      "implementation": "Move only explicitly supplied E ADD change kind into its canonical slot. Save the original proposal and the exact binding moves. Audit recomputes each move when replaying the sealed memory and decision.",
+      "positive_control": "A misplaced evidence_change reaches committed E/B/U and mediated Decision with an unchanged quote and no regeneration.",
+      "negative_control": "Duplicate bindings, invented kinds, unauthorized or nonverbatim citations and unproven revisions fail.",
+      "required_tests": [
+        "tests/sequential/test_cognitive_v0.py::test_batch_c_001_nested_evidence_change_reaches_mediated_decision_and_audit",
+        "tests/sequential/test_cognitive_v0.py::test_batch_c_001_binding_preserves_evidence_validation"
+      ]
+    },
+    {
+      "id": "BATCH-B-001",
+      "problem": "All 15 first independent-decision jobs rejected a stored JSON release before sending a model request.",
+      "root_cause_layer": "strict_runtime_release_deserialization",
+      "real_counterexample": "Frozen B1 ledger with JSON string enums and array representations of tuple fields",
+      "implementation": "Load the sealed release through strict JSON validation and retain the existing seal and packet checks.",
+      "required_tests": [
+        "tests/sequential/test_batch_decisions.py::test_batch_b_001_restores_disk_release_before_natural_and_probe_dispatch"
+      ]
+    },
+    {
+      "id": "EP12-REPLY-001",
+      "problem": "A successful Discovery response contained an empty function name. Its rejected tool call and receipt became an invalid native tool call/result pair in the next outbound request.",
+      "root_cause_layer": "agent_reply_to_session_projection",
+      "real_counterexample": "Frozen batch GLM Discovery request after a nameless call",
+      "implementation": "Return focused format feedback when no named call survives. In a mixed response retain named sibling calls and identify the rejected indices in ordinary feedback.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request"
+      ]
+    },
+    {
       "id": "EP12-DEV-001",
       "problem": "Ordinary experiments inherited historical Pilot authorization, cumulative caps, and patient-wide quarantine after an unknown call.",
       "implementation": "Use the prepared deidentified delivery and a fresh experiment and ledger. EP12-PROFILE-001 supersedes optional development cumulative caps.",
@@ -59,6 +132,27 @@
       "required_tests": [
         "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_005_archive_limits_do_not_override_live_visibility",
         "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete"
+      ]
+    },
+    {
+      "id": "EP12-PROVIDER-001",
+      "problem": "Boyu accepted the Kimi route on synthetic capability probes but rejected the actual JSON-mode Construction request at the shared temperature of zero.",
+      "implementation": "Use the verified required temperature for this route in ModelRequest before hashing, authorization and dispatch.",
+      "positive_control": "A Kimi request with temperature 0.6 returns successfully on the compatibility probe and through the regular SDK request path.",
+      "negative_control": "The matched synthetic Kimi request fails at temperature 0.0 and the DeepSeek path retains temperature 0.0.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop"
+      ]
+    },
+    {
+      "id": "EV-008",
+      "problem": "Three archived Visibility assertions placed only reason inside the citation. Rejection removed the complete result for one CT report.",
+      "root_cause_layer": "visibility_binding_rejected_disjoint_partial_nesting",
+      "implementation": "Merge a disjoint, complete action from the two containers and keep the unchanged citation and Runtime policy.",
+      "positive_control": "Replay the original mixed structure and verify exact report sections against the canonical counterfactual.",
+      "negative_control": "Reject duplicate action fields and preserve the valid sibling projection.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_ev008_recovers_report_when_only_reason_is_nested"
       ]
     },
     {

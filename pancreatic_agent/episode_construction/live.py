@@ -341,7 +341,7 @@ class GatewayTransport:
             raise PilotBudgetStop("FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
         rid=digest([self.context.run_id,self.stage,self.unit,task,wire_messages])
         request=ModelRequest.model_validate_json(canonical(dict(request_id=self.request_prefix+"-"+rid,
-            messages=wire_messages, model=self.model, temperature=0,
+            messages=wire_messages, model=self.model, temperature=self.execution.temperature,
             max_output_tokens=self.execution.output_tokens_for(estimated),timeout_seconds=self.execution.timeout_seconds,
             output_contract=self.contract_prefix+"_"+self.stage.replace("-","_").upper(),response_mode="JSON_OBJECT")),strict=True)
         self.gateway.bind_source_request(request,self.context,self.scope,self.config_hash)

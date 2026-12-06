@@ -167,6 +167,34 @@ def test_tech012_sdk_adapter_preserves_refusal_usage_and_tool_request_semantics(
     assert "thinking" not in completions.kwargs
 
 
+def test_batch_natural_response_retains_text_through_licensed_gateway(tmp_path):
+    raw = "  临床判断\n\n建议与依据。\n"
+
+    class Completions:
+        async def create(self, **kwargs):
+            self.kwargs = kwargs
+            return SimpleNamespace(id="provider-req", model="synthetic-model", usage=None,
+                choices=[SimpleNamespace(message=SimpleNamespace(content=raw, refusal=None), finish_reason="stop")])
+
+    completions = Completions()
+    adapter = OpenAISDKAdapter(api_key="not-used", client=SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+    gateway = new_gateway(tmp_path, adapter)
+    text_request = request().model_copy(update={"response_mode": "TEXT"})
+    authorize(gateway, req=text_request)
+    observed = asyncio.run(gateway.invoke(text_request, context()))
+    assert observed.status == "SUCCESS" and observed.raw_content == raw
+    assert observed.parsed_json is None and observed.response_mode == "TEXT"
+    assert "response_format" not in completions.kwargs
+    gateway.repository.verify_model_result(text_request, observed, context())
+    assert asyncio.run(gateway.invoke(text_request, context())).cache_hit
+    json_request = request("JSON-CONTROL")
+    authorize(gateway, req=json_request)
+    observed_json = asyncio.run(gateway.invoke(json_request, context()))
+    assert observed_json.status == "PARSE_ERROR" and observed_json.raw_content == raw
+    assert completions.kwargs["response_format"] == {"type": "json_object"}
+    gateway.repository.close()
+
+
 def test_sdk_adapter_can_isolate_and_close_each_provider_connection(monkeypatch, tmp_path):
     clients = []
 

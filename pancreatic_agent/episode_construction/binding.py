@@ -21,7 +21,7 @@ _VISIBILITY_AUDIT_FIELDS = {"shared_finding", "note"}
 
 
 def normalize_visibility_assertion(row):
-    """Move a complete misplaced action out of a citation, without editing values."""
+    """Move misplaced action fields out of a citation when they have one owner."""
     if not isinstance(row, dict):
         raise BindingError("INVALID_ASSERTION_FIELDS")
 
@@ -33,15 +33,18 @@ def normalize_visibility_assertion(row):
     )
     repair = None
     if misplaced:
+        outer_action = row.keys() & _VISIBILITY_ACTION_FIELDS
         if (
-            misplaced != _VISIBILITY_ACTION_FIELDS
-            or row.keys() - {"evidence"} - _VISIBILITY_AUDIT_FIELDS
+            misplaced & outer_action
+            or misplaced | outer_action != _VISIBILITY_ACTION_FIELDS
+            or row.keys() - _VISIBILITY_ASSERTION_FIELDS - _VISIBILITY_AUDIT_FIELDS
         ):
             raise BindingError("AMBIGUOUS_NESTED_ASSERTION_FIELDS")
 
-        operation = evidence["operation"]
-        support = evidence["supported_by"]
-        reason = evidence["reason"]
+        action = {**{key: row[key] for key in outer_action}, **{key: evidence[key] for key in misplaced}}
+        operation = action["operation"]
+        support = action["supported_by"]
+        reason = action["reason"]
         if (
             not isinstance(operation, str) or not operation.strip()
             or not isinstance(support, (str, dict, list)) or not support
@@ -56,9 +59,9 @@ def normalize_visibility_assertion(row):
             raise BindingError("INVALID_NESTED_ASSERTION_CITATION") from None
 
         moved = sorted(misplaced)
-        row = {**row, "evidence": citation, **{key: evidence[key] for key in moved}}
+        row = {**row, "evidence": citation, **action}
         repair = {
-            "issue_id": "EV-007",
+            "issue_id": "EV-007" if not outer_action else "EV-008",
             "status": "REPAIRED",
             "from": "evidence",
             "moved_fields": moved,

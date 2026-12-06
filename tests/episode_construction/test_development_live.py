@@ -15,7 +15,7 @@ import openai
 import pytest
 
 from pancreatic_agent.contracts.pdac_v21.common import Usage
-from pancreatic_agent.episode_construction import live
+from pancreatic_agent.episode_construction import budget, live
 from pancreatic_agent.episode_construction.budget import DEFAULT_DEVELOPMENT_MODEL, EpisodeExecutionProfile
 from pancreatic_agent.episode_construction.runtime import digest
 from pancreatic_agent.sequential.model_gateway import (
@@ -145,12 +145,44 @@ def test_independent_development_ignores_historical_unknown(development_cli, tmp
     assert len(adapter.calls) == 2
 
 
-def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli, monkeypatch, retry_delays):
+@pytest.mark.parametrize("named_sibling", [False, True])
+def test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request(development_cli, named_sibling):
+    run, _, _ = development_cli
+    calls = [{"function": {"name": "", "arguments": "{}"}}]
+    if named_sibling:
+        calls.append({"name": "read_source", "arguments": {"source_handle": "S0001"}})
+    malformed = ProviderObservation(status="SUCCESS", raw_content=json.dumps({"tool_calls": calls}))
+    root, adapter = run([malformed, observation([DISCOVERY])], "--stop-after", "discovery")
+    assert len(adapter.calls) == 2
+    requests = [json.loads(p.read_text()) for p in (root / "requests").glob("*.request.json")]
+    second = max(requests, key=lambda row: len(row["request"]["messages"]))
+    messages = second["request"]["messages"]
+    assert any("缺少有效工具名" in (m["content"] or "") for m in messages)
+    assert sum(m["role"] == "tool" for m in messages) == int(named_sibling)
+    assert all(call["function"]["name"] for m in messages for call in m.get("tool_calls", []))
+    assert sum(row["status"] == "SUCCESS" for row in map(json.loads, (root / "calls.jsonl").read_text().splitlines())) == 2
+
+
+@pytest.mark.parametrize("model, temperature, context, output_limit", [
+    ("deepseek-v4-pro-0813", 0.0, 1_000_000, 393_216),
+    ("kimi-k3.1-pro", 0.6, 299_126, 131_072),
+])
+def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
+    development_cli, monkeypatch, retry_delays, tmp_path, model, temperature, context, output_limit,
+):
     """The previous path stopped on either SDK exception and used a new loop per turn."""
     _, delivery, output = development_cli
+    endpoint = "https://provider.example.test/v1"
+    capabilities = tmp_path / "synthetic-provider-capabilities.json"
+    capabilities.write_text(json.dumps([{
+        "endpoint": endpoint, "thinking": "disabled", "model": model,
+        "context_tokens": context, "output_tokens": output_limit, "evidence": "SYNTHETIC_CONTROL_ONLY",
+    }]))
+    monkeypatch.setattr(budget, "PROVIDER_CAPABILITIES_PATH", capabilities)
+
     def settings(*, repo, default_model):
         return SimpleNamespace(
-            api_key="SYNTHETIC", chat_completions_url="https://apicz.boyuerichdata.com/v1/chat/completions",
+            api_key="SYNTHETIC", chat_completions_url=endpoint + "/chat/completions",
             thinking="disabled", model=default_model,
         )
 
@@ -169,6 +201,8 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
     async def respond(request):
         loops.append(asyncio.get_running_loop())
         bodies.append(json.loads(request.content))
+        if model == "kimi-k3.1-pro" and bodies[-1]["temperature"] != 0.6:
+            return httpx.Response(400, json={"error": {"message": "only 0.6 is allowed"}})
         if len(bodies) == 1:
             raise httpx.ConnectError("synthetic TLS failure")
         if len(bodies) == 2:
@@ -193,7 +227,8 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
 
     monkeypatch.setattr(openai, "AsyncOpenAI", sdk)
     assert cli.main(["--patient", ALIAS, "--package", str(delivery.parents[2]),
-                     "--output", str(output), "--stop-after", "episode-lifecycle"]) == 0
+                     "--output", str(output), "--model", model,
+                     "--stop-after", "episode-lifecycle"]) == 0
     assert len(clients) == 1
     assert len(set(loops)) == 1 and close_loops == [loops[0]]
     assert bodies[0] == bodies[1] == bodies[2] == bodies[3]
@@ -201,11 +236,13 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
     experiment, = output.iterdir()
     config = json.loads((experiment / "run_config.json").read_text())
     assert config["execution_profile"] == "development"
-    assert config["model"] == config["provider_capacity"]["model"] == "deepseek-v4-pro-0813"
+    assert config["model"] == config["provider_capacity"]["model"] == model
     assert {body["model"] for body in bodies} == {config["model"]}
-    assert config["budget"]["effective_request_tokens"] == 1_000_000
-    assert config["request_input_token_limit"] == 997_999
-    assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == 393_216
+    assert {body["temperature"] for body in bodies} == {temperature}
+    assert config.get("temperature", 0) == temperature
+    assert config["budget"]["effective_request_tokens"] == context
+    assert config["request_input_token_limit"] == context - 2_001
+    assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == output_limit
     assert config["timeout_seconds"] == 1_800
     assert config["http_max_attempts"] == 4
     result = json.loads((experiment / "result.json").read_text())

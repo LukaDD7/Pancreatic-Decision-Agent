@@ -141,13 +141,15 @@ def _reported_cost(response, usage):
 
 class UnifiedModelGateway:
     def __init__(self, adapter: ProviderAdapter, *, repository: RunRepository | None = None,
-                 max_attempts: int = 2, sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep):
+                 max_attempts: int = 2, sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                 record_attempts: bool = False):
         if max_attempts < 1:
             raise ValueError("max_attempts must be positive")
         self.adapter = adapter
         self.repository = repository
         self.max_attempts = max_attempts
         self.sleeper = sleeper
+        self.record_attempts = record_attempts
         self._memory_cache: dict[tuple[str, str], ModelCallResult] = {}
 
     @property
@@ -303,7 +305,7 @@ class UnifiedModelGateway:
                 final = self._result(
                     request.request_id, invocation_id, request_hash,
                     "EXTERNAL_OUTCOME_UNKNOWN", observation, attempts)
-                if source_construction:
+                if source_construction or self.record_attempts:
                     self._record_source_attempt(invocation_id, request_hash, attempts[-1],
                         observation, started, (), None, unresolved is not None)
                 if self.repository is not None:
@@ -344,7 +346,11 @@ class UnifiedModelGateway:
                     "error_code": None if permitted else "UNEXPECTED_PROVIDER_TOOL_CALLS"})
                 attempt_status = "SUCCESS"
             elif observation.status == "SUCCESS":
-                parsed, parse_error = _parse_provider_json(observation.raw_content)
+                if request.response_mode == "TEXT":
+                    parsed = None
+                    parse_error = None if (observation.raw_content or "").strip() else "PROVIDER_CONTENT_MISSING"
+                else:
+                    parsed, parse_error = _parse_provider_json(observation.raw_content)
                 observation = ProviderObservation(**{**observation.__dict__, "parsed_json": parsed,
                     "status": "SUCCESS" if parse_error is None else "PARSE_ERROR",
                     "error_code": parse_error})
@@ -363,7 +369,8 @@ class UnifiedModelGateway:
                                      "EXTERNAL_OUTCOME_UNKNOWN", unresolved, attempts)
             else:
                 final = self._result(request.request_id, invocation_id, request_hash,
-                                     observation.status, observation, attempts)
+                                     observation.status, observation, attempts,
+                                     response_mode="TEXT" if request.response_mode == "TEXT" else None)
             delay = None
             if attempt_number < max_attempts and attempt_status != "SUCCESS":
                 if (development and observation.retryable and not retry_after_unknown
@@ -372,7 +379,7 @@ class UnifiedModelGateway:
                                 observation.retry_after_seconds or 0)
                 elif not development and attempt_status == "FAILED" and observation.retryable:
                     delay = min(0.1 * (2 ** (attempt_number - 1)), 2.0)
-            if source_construction:
+            if source_construction or self.record_attempts:
                 self._record_source_attempt(invocation_id, request_hash, attempt, observation,
                                                  started, chain, delay, retry_after_unknown)
             if delay is None:
@@ -420,14 +427,16 @@ class UnifiedModelGateway:
 
     @staticmethod
     def _result(request_id: str, invocation_id: str, request_hash: str,
-                status: str, observation: ProviderObservation, attempts: list[HTTPAttempt]) -> ModelCallResult:
+                status: str, observation: ProviderObservation, attempts: list[HTTPAttempt],
+                *, response_mode=None) -> ModelCallResult:
         raw = observation.raw_content
         return ModelCallResult(request_id=request_id, invocation_id=invocation_id,
             request_sha256=request_hash, status=status, raw_content=raw,
             raw_content_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest() if raw is not None else None,
             parsed_json=observation.parsed_json, tool_calls=observation.tool_calls, refusal=observation.refusal,
             finish_reason=observation.finish_reason, provider_request_id=observation.provider_request_id,
-            usage=observation.usage, attempts=tuple(attempts), error_code=observation.error_code)
+            usage=observation.usage, attempts=tuple(attempts), error_code=observation.error_code,
+            response_mode=response_mode)
 
     @staticmethod
     def _classify_exception(exc: Exception) -> ProviderObservation:
@@ -532,7 +541,7 @@ class OpenAISDKAdapter:
                 raise ValueError("JSON_SCHEMA response mode requires a wire schema")
             kwargs["response_format"] = {"type": "json_schema", "json_schema": {
                 "name": "pdac_v21_output", "schema": request.wire_schema, "strict": True}}
-        else:
+        elif request.response_mode == "JSON_OBJECT":
             kwargs["response_format"] = {"type": "json_object"}
         client = openai.AsyncOpenAI(
             api_key=self.api_key, base_url=self.base_url, max_retries=0

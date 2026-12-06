@@ -3,9 +3,11 @@
 import json
 from dataclasses import replace
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
+from pancreatic_agent.episode_construction import visibility_live
 from pancreatic_agent.episode_construction.binding import BindingError, SourceBinding
 from pancreatic_agent.episode_construction.episode_materialization import (
     ObservationScope,
@@ -28,6 +30,10 @@ from pancreatic_agent.episode_construction.live import (
 )
 from pancreatic_agent.episode_construction.runtime import SourceRecord, digest
 from pancreatic_agent.episode_construction.visibility_live import main
+from scripts.cohort_construction.p2_checkpoint_harness.run_batch_visibility_repair import (
+    apply_repairs,
+    scoped_targets,
+)
 
 PATIENT = "SYNTHETIC-VISIBILITY"
 
@@ -92,6 +98,34 @@ def assertion(target, op, *support, shared_finding=None):
     if shared_finding is not None:
         row["shared_finding"] = shared_finding
     return row
+
+
+def test_batch_visibility_feedback_repairs_only_rejected_excerpts():
+    note = record(
+        "note", "临床文书 · 测试", "无新症状。既往见结节。2020-03-01发现新症状。",
+        clock("CREATED", "2020-01-01 10:00:00"),
+    )
+    pool = pool_of(note)
+    visibility = CheckpointVisibility(checkpoint("2020-01-03"), pool)
+    original = [{"operation": "SELECT_SOURCE", "source_handle": "S1", "reason": "reviewed note",
+                 "release": [{"quote": "无新症状。", "reason": "prior fact"},
+                             {"quote": "既往发现结节。", "reason": "prior finding"},
+                             {"quote": "2020-03-01发现新症状。", "reason": "later fact"}]}]
+    required = ["S1"]
+    state, memory = visibility.materialize(original, required_selection_handles=required)
+    targets = scoped_targets(state["assertions"], pool)
+    assert list(targets) == ["R1", "R2"]
+    with pytest.raises(ValueError, match="REPAIR_OUTSIDE_REJECTED_ITEM_SCOPE"):
+        apply_repairs(original, state, memory, targets, {"S1": None}, visibility, required)
+
+    repaired, _, projected, receipts = apply_repairs(
+        original, state, memory, targets,
+        {"R1": {"quote": "既往见结节。", "reason": "bound original"}, "R2": None}, visibility, required,
+    )
+    assert repaired[0]["release"][0] == original[0]["release"][0]
+    assert {r["status"] for r in receipts.values()} == {"REPAIRED", "WITHDRAWN"}
+    assert "既往见结节" in json.dumps(projected, ensure_ascii=False)
+    assert "2020-03-01" not in json.dumps(projected, ensure_ascii=False)
 
 
 def test_ev001_late_report_scope_reaches_memory_without_audit_or_unverified_details():
@@ -433,6 +467,33 @@ def test_ev005_mixed_note_projects_prior_management_and_a_paired_current_clause(
     )[1]
     assert mixed_text in json.dumps(later, ensure_ascii=False)
     assert later["evidence"][1]["evidence"] == memory["evidence"][1]["evidence"]
+
+
+def test_ev009_failed_narrative_review_keeps_default_evidence_out_of_episode(tmp_path, monkeypatch):
+    objective = record("image", "影像 · 测试", "[original_findings]\n已见病灶。",
+                       clock("EXAMINED", "2020-01-01 08:30:00"),
+                       clock("REPORTED", "2020-01-01 10:00:00"))
+    narrative = record("note", "临床文书 · 测试", "既往讨论需补做影像。",
+                       clock("CREATED", "2020-01-01 12:00:00"))
+    checkpoints = {"CP01": checkpoint("2020-01-02"), "CP02": checkpoint("2020-01-04", "CP02")}
+    archive = SimpleNamespace(pool=pool_of(objective, narrative), checkpoints=checkpoints,
+                              candidate_statuses=dict.fromkeys(checkpoints, "verified"))
+    scope = ObservationScope.parse({"observation_id": "test", "start": "2020-01-01", "end": "2020-01-08"})
+
+    def run_agent(archive, state, *args):
+        if state.cp.checkpoint_id == checkpoints["CP01"].checkpoint_id:
+            raise RuntimeError("synthetic incomplete review")
+        return [], {}
+
+    monkeypatch.setattr(visibility_live, "run_agent", run_agent)
+    monkeypatch.setattr(visibility_live, "narrative_selection_handles", lambda *_: ["S2"])
+    result = visibility_live.run_case(archive, checkpoints, tmp_path, transport=object(), observation_scope=scope)
+    episode = json.loads((tmp_path / "research/episode.json").read_text())
+    assert result["CP01"]["agent"] == "FAILED_REVIEW_CANDIDATES_HELD"
+    assert result["CP01"]["memory_evidence_records"] > 0
+    assert episode["checkpoints"]["CP01"]["reason"] == "VISIBILITY_REVIEW_INCOMPLETE"
+    assert "memory_path" not in episode["checkpoints"]["CP01"]
+    assert episode["provisional_order"] == ["CP02"]
 
 
 def test_ev006_episode_holds_unknown_overlapping_and_empty_candidates():
@@ -805,3 +866,26 @@ def test_ev007_conflicting_and_incomplete_nesting_only_rejects_affected_assertio
         == altered["evidence"]["quote"]
     )
     assert memory == scope.materialize([valid])[1]
+
+
+def test_ev008_recovers_report_when_only_reason_is_nested():
+    raw = "[original_findings]\n合成部位邻近动脉。\n[original_impression]\n性质待定。"
+    witness = "较早记录记载已阅片，发现合成部位邻近动脉。"
+    pool = pool_of(
+        record("report", "影像 · 合成", raw, clock("EXAMINED", "2020-01-01 09:00:00"),
+               clock("REPORTED", "2020-01-04 10:00:00")),
+        record("witness", "临床文书 · 合成", witness, clock("CREATED", "2020-01-01 11:00:00")),
+    )
+    scope = CheckpointVisibility(checkpoint("2020-01-03"), pool)
+    regular = assertion(quote("S1", raw), AVAILABLE, quote("S2", witness))
+    mixed = {**regular, "evidence": {**regular["evidence"], "reason": regular["reason"]}}
+    del mixed["reason"]
+    conflict = {**mixed, "reason": "第二份解释"}
+    state, memory = scope.materialize([mixed, conflict])
+    moved, rejected = state["assertions"]
+    assert moved["assertion"] == mixed and moved["normalized_assertion"] == regular
+    assert moved["normalization"]["issue_id"] == "EV-008" and moved["application"] == "APPLIED"
+    assert rejected["reason"] == "AMBIGUOUS_NESTED_ASSERTION_FIELDS"
+    assert memory == scope.materialize([regular])[1]
+    report = next(item for item in memory["evidence"] if item["evidence"] == pool.evidence_ids["S1"])
+    assert [item["text"] for item in report["excerpts"]] == ["合成部位邻近动脉。", "性质待定。"]

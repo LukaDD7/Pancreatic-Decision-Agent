@@ -215,7 +215,7 @@ class ModelRequest(ContractModel):
     timeout_seconds: float = Field(gt=0, description="单次HTTP请求超时。")
     wire_schema: dict[str, Any] | None = Field(default=None, description="供应商支持的结构化输出子集，不替代完整研究Schema。")
     output_contract: NonEmptyStr = Field(description="本地完整输出契约名称及版本。")
-    response_mode: Literal["JSON_OBJECT", "JSON_SCHEMA"] = Field(default="JSON_OBJECT", description="预登记的供应商输出模式。")
+    response_mode: Literal["JSON_OBJECT", "JSON_SCHEMA", "TEXT"] = Field(default="JSON_OBJECT", description="预登记的供应商输出模式。")
 
 
 class InvocationContext(ContractModel):
@@ -260,11 +260,17 @@ class ModelCallResult(ContractModel):
     error_code: NonEmptyStr | None = Field(description="脱敏技术错误码；成功为null。")
     cache_hit: bool = Field(default=False, description="是否复用同一运行、同一精确请求的已封存结果。")
     provider_invocation_occurred: bool = Field(default=True, description="本次返回是否伴随新的供应商调用；缓存命中为false。")
+    response_mode: Literal["TEXT"] | None = Field(default=None, exclude_if=lambda mode: mode is None,
+        description="仅标记预登记的自然文本请求；既有结构化回执继续按JSON校验。")
 
     @model_validator(mode="after")
     def consistent_payload(self):
-        if self.status == "SUCCESS" and (self.raw_content is None or self.parsed_json is None):
-            raise ValueError("SUCCESS requires raw content and parsed object")
+        if self.status == "SUCCESS":
+            if self.response_mode == "TEXT":
+                if not self.raw_content or not self.raw_content.strip() or self.parsed_json is not None:
+                    raise ValueError("TEXT success requires nonempty unmodified text")
+            elif self.raw_content is None or self.parsed_json is None:
+                raise ValueError("JSON success requires raw content and parsed object")
         if self.status == "TOOL_CALLS" and (not self.tool_calls or self.parsed_json is not None):
             raise ValueError("TOOL_CALLS requires calls and no final JSON result")
         if self.status == "EXTERNAL_OUTCOME_UNKNOWN" and self.usage.status != "UNKNOWN":

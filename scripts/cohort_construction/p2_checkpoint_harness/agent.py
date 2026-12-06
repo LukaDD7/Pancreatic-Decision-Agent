@@ -273,6 +273,12 @@ class Agent:
             results = self.tools.execute(calls, turn=turn, step=step, session=self.session)
             steps.append(dict(step=step, calls=[call.get("name") for call in calls],
                               errors=sum(result.is_error for result in results)))
+            if rejected := content.get("_rejected_tool_slots"):
+                self.session.append(S.USER_MESSAGE, dict(text=(
+                    "程序已处理具名的工具调用。以下位置的调用缺少有效工具名，未执行："
+                    + "、".join(map(str, rejected))
+                    + "。如仍需这些调用，请指定相应的工具名称。"
+                )), turn=turn, step=step)
             self.session.append(S.STEP_END, dict(tool_calls=len(calls),
                                                  errors=sum(r.is_error for r in results)),
                                 turn=turn, step=step)
@@ -605,15 +611,21 @@ def _read_reply(text, tools):
         return None, "上一条回复不是可解析的 JSON 对象。", "unparseable"
 
     if isinstance(parsed.get("tool_calls"), list) and parsed["tool_calls"]:
-        calls, nested = [], False
-        for call in parsed["tool_calls"]:
+        calls, rejected, nested = [], [], False
+        for slot, call in enumerate(parsed["tool_calls"], 1):
             if isinstance(call, dict) and isinstance(call.get("function"), dict):
                 inner = call["function"]
                 call = dict(id=call.get("id"), name=inner.get("name"),
                             arguments=inner.get("arguments"))
                 nested = True
-            calls.append(call)
-        return (dict(parsed, tool_calls=calls),
+            name = call.get("name") if isinstance(call, dict) else None
+            if isinstance(name, str) and name.strip():
+                calls.append(call)
+            else:
+                rejected.append(slot)
+        if not calls:
+            return None, "上一条回复的工具调用缺少有效工具名，程序无法执行。", "unnamed_tool_calls"
+        return (dict(parsed, tool_calls=calls, _rejected_tool_slots=rejected),
                 None, "wire_calls" if nested else "calls")
 
     if isinstance(parsed.get("final"), dict):

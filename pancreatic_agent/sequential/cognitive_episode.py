@@ -595,6 +595,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                      'proposal_ref': raw_ref.model_dump(mode='json'), 'proposal': proposal,
                      'operation_attempts': list(attempts), 'changes': list(applied.changes),
                      'not_reassessed': [item.current_object_id for item in memory.update_log if item.update_type == 'NOT_REASSESSED']}
+        if applied.binding_moves:
+            execution['binding_moves'] = list(applied.binding_moves)
         if locator is not None:
             key = 'field_repair' if locator.get('mode') == 'FIELD_REPAIR' else 'locator_repair'
             execution[key] = locator
