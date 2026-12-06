@@ -30,6 +30,10 @@ from pancreatic_agent.episode_construction.live import (
 )
 from pancreatic_agent.episode_construction.runtime import SourceRecord, digest
 from pancreatic_agent.episode_construction.visibility_live import main
+from scripts.cohort_construction.p2_checkpoint_harness.run_batch_visibility_repair import (
+    apply_repairs,
+    scoped_targets,
+)
 
 PATIENT = "SYNTHETIC-VISIBILITY"
 
@@ -94,6 +98,34 @@ def assertion(target, op, *support, shared_finding=None):
     if shared_finding is not None:
         row["shared_finding"] = shared_finding
     return row
+
+
+def test_batch_visibility_feedback_repairs_only_rejected_excerpts():
+    note = record(
+        "note", "临床文书 · 测试", "无新症状。既往见结节。2020-03-01发现新症状。",
+        clock("CREATED", "2020-01-01 10:00:00"),
+    )
+    pool = pool_of(note)
+    visibility = CheckpointVisibility(checkpoint("2020-01-03"), pool)
+    original = [{"operation": "SELECT_SOURCE", "source_handle": "S1", "reason": "reviewed note",
+                 "release": [{"quote": "无新症状。", "reason": "prior fact"},
+                             {"quote": "既往发现结节。", "reason": "prior finding"},
+                             {"quote": "2020-03-01发现新症状。", "reason": "later fact"}]}]
+    required = ["S1"]
+    state, memory = visibility.materialize(original, required_selection_handles=required)
+    targets = scoped_targets(state["assertions"], pool)
+    assert list(targets) == ["R1", "R2"]
+    with pytest.raises(ValueError, match="REPAIR_OUTSIDE_REJECTED_ITEM_SCOPE"):
+        apply_repairs(original, state, memory, targets, {"S1": None}, visibility, required)
+
+    repaired, _, projected, receipts = apply_repairs(
+        original, state, memory, targets,
+        {"R1": {"quote": "既往见结节。", "reason": "bound original"}, "R2": None}, visibility, required,
+    )
+    assert repaired[0]["release"][0] == original[0]["release"][0]
+    assert {r["status"] for r in receipts.values()} == {"REPAIRED", "WITHDRAWN"}
+    assert "既往见结节" in json.dumps(projected, ensure_ascii=False)
+    assert "2020-03-01" not in json.dumps(projected, ensure_ascii=False)
 
 
 def test_ev001_late_report_scope_reaches_memory_without_audit_or_unverified_details():

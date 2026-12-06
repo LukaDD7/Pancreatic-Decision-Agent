@@ -183,12 +183,12 @@ def review_one(path, archive, label, target, provider, plan):
 
 
 def audit_call(archive, label, target, provider, plan, payload, *,
-               stage="batch-environment-review", prompt=REVIEW_PROMPT):
+               stage="batch-environment-review", prompt=REVIEW_PROMPT, model=REVIEW_MODEL):
     adapter = OpenAISDKAdapter(api_key=provider.api_key, thinking=provider.thinking,
         base_url=provider.chat_completions_url.removesuffix("/chat/completions"))
     with asyncio.Runner() as runner, closing(RunRepository(target / "runs.sqlite3", ArtifactRepository(target / "artifacts"))) as repository:
         try:
-            profile = EpisodeExecutionProfile.for_development(adapter, REVIEW_MODEL, max_output_tokens=16384, http_max_attempts=2)
+            profile = EpisodeExecutionProfile.for_development(adapter, model, max_output_tokens=16384, http_max_attempts=2)
             is_environment_review = stage == "batch-environment-review"
             gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=profile.http_max_attempts,
                                           record_attempts=not is_environment_review)
@@ -206,9 +206,9 @@ def audit_call(archive, label, target, provider, plan, payload, *,
                       "authorization_basis": source.authorization_basis}
                      for internal, source in archive.pool.binding.sources.items()]
             contract = "EPISODE12_" + stage.replace("-", "_").upper()
-            gateway.start_source_construction(ctx, scope, REVIEW_MODEL, [contract], config_hash,
+            gateway.start_source_construction(ctx, scope, model, [contract], config_hash,
                 authorized_by=DEVELOPMENT_SCOPE, expires_at=None)
-            transport = GatewayTransport(gateway, ctx, scope, config_hash, REVIEW_MODEL, target / "requests",
+            transport = GatewayTransport(gateway, ctx, scope, config_hash, model, target / "requests",
                 contract_prefix="EPISODE12", request_prefix="ENV", execution=profile, runner=runner)
             transport.stage, transport.unit = stage, label
             return transport.complete([{"role": "system", "content": prompt},

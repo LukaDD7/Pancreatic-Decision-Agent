@@ -5,6 +5,18 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "EV-009",
+      "problem": "A valid narrative source selection can contain a rejected historical excerpt or a rejected excerpt with an explicit future date.",
+      "first_observed_stage": "visibility_selection_resolution",
+      "root_cause_layer": "agent_citation_or_temporal_scope",
+      "implementation": "A separate repair condition binds feedback to the rejected excerpt or assertion and verifies the newly materialized scope against the original projection.",
+      "positive_control": "An exact corrected excerpt is projected and the accepted excerpt remains unchanged.",
+      "negative_control": "Out-of-scope changes are rejected, and the model can withdraw a future excerpt without releasing it.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_batch_visibility_feedback_repairs_only_rejected_excerpts"
+      ]
+    },
+    {
       "id": "BATCH-C-001",
       "problem": "Real C1 Memory E ADD responses repeatedly placed evidence_change inside changes. The strict evidence value rejected it and the entire batch was regenerated.",
       "first_observed_stage": "operation_memory_validation",
