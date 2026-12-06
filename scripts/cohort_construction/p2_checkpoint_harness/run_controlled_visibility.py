@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--execution", type=Path, required=True, help="Previously frozen compatibility group")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--historical-archive", type=Path, action="append", default=[])
+    parser.add_argument("--anchor-alias", action="append", help="Run a subset of available prespecified anchor archives")
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
     matrix, execution, output = (x.resolve() for x in (args.matrix, args.execution, args.output))
@@ -35,6 +36,9 @@ def main():
     if frozen["cases"] != manifest["cases"]:
         raise ValueError("CONTROLLED_COHORT_MISMATCH")
     cases = {c["alias"]: c for c in manifest["cases"] if c["preflight"] == "PREPARED"}
+    aliases = args.anchor_alias or cases
+    if set(aliases) - cases.keys() or (args.anchor_alias and args.historical_archive):
+        parser.error("--anchor-alias must refer to prepared prespecified anchor cases")
     archives = {}
     if args.historical_archive:
         candidates = [p.resolve() for p in args.historical_archive]
@@ -42,7 +46,7 @@ def main():
     else:
         candidates = []
         condition = "PRESPECIFIED_DEEPSEEK_V4_PRO_V6"
-        for alias in cases:
+        for alias in dict.fromkeys(aliases):
             receipt = matrix / "a1" / alias / ANCHOR / "construction/receipt.json"
             if receipt.is_file() and (r := read(receipt))["exit_code"] == 0 and r["run_dir"]:
                 candidates.append(Path(r["run_dir"]))
