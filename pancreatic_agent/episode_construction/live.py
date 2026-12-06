@@ -24,7 +24,7 @@ from pancreatic_agent.sequential.persistence import (
     EPISODE_DEVELOPMENT_BUDGET_ID, ModelInvocationUnresolved,
 )
 from scripts.cohort_construction.p2_checkpoint_harness.harness import Harness, HarnessConfig
-from scripts.cohort_construction.p2_checkpoint_harness.agent import Budget
+from scripts.cohort_construction.p2_checkpoint_harness.agent import Agent, Budget
 from scripts.cohort_construction.p2_checkpoint_harness.tools import Tool, ToolError
 from scripts.cohort_construction.p2_checkpoint_harness import session as S
 from scripts.cohort_construction.p2_checkpoint_harness.tokens import TokenMeter
@@ -207,7 +207,21 @@ def _development_reuse_config_compatible(previous, current, *, legacy_provider_p
     task_checked = {"skills", "effective_prompts", "stage_schemas", "enable_transition_analysis"}
     provenance = {"request_contract_sources"}
     transport = {"provider_profile", "http_max_attempts", "unknown_outcome_policy", "timeout_seconds"}
-    ignored = task_checked | provenance | transport
+    # Relaxing the step limit does not invalidate
+    # previously completed and validated tasks.
+    previous_steps = previous.get("max_steps_per_turn", 12)
+    current_steps = current.get("max_steps_per_turn", 12)
+
+    if current_steps is not None:
+        if previous_steps is None or current_steps < previous_steps:
+            return False
+
+    ignored = (
+        task_checked
+        | provenance
+        | transport
+        | {"max_steps_per_turn"}
+    )
     return {k: v for k, v in previous.items() if k not in ignored} == {
         k: v for k, v in current.items() if k not in ignored
     }
@@ -574,8 +588,7 @@ class LiveCase:
                 http_max_attempts=gateway.max_attempts,
                 source_delivery_sha256=ingress.get("delivery_file_sha256"),
             )
-            if max_steps_per_turn is not None:
-                config["max_steps_per_turn"] = max_steps_per_turn
+            config["max_steps_per_turn"] = max_steps_per_turn
             dev_sources = [
                 *sorted((self.root / "pancreatic_agent/episode_construction").glob("*.py")),
                 *(self.root / path for path in (
@@ -641,7 +654,9 @@ class LiveCase:
             development=development,timeout_seconds=timeout_seconds,runner=runner)
         harness_config=HarnessConfig(context_window=budget.effective_request_tokens,output_reservation=budget.max_output_tokens,
             headroom_tokens=budget.headroom_tokens,max_requests=budget.case_request_cap,max_total_tokens=budget.case_token_cap,
-            max_steps_per_turn=12 if max_steps_per_turn is None else max_steps_per_turn,max_inline_tool_tokens=budget.max_inline_tool_tokens)
+            max_steps_per_turn=(
+                None if self.development else 12
+            ) if max_steps_per_turn is None else max_steps_per_turn,max_inline_tool_tokens=budget.max_inline_tool_tokens)
         self.harness=Harness(case_id=alias,run_dir=self.out/"harness",cache_dir=self.out/"unused-cache",
             transport=self.transport,config=harness_config,skills_dirs=[self.registry.skills_root])
         self.harness.case_budget=GatewayLedgerBudget(**dataclasses.asdict(self.harness.case_budget))
@@ -1172,16 +1187,23 @@ class LiveCase:
         registry.spill = None
         self.source_tools.install(registry)
 
-        agent = self.harness.agent(
-            registry=registry,
+        agent = Agent(
+            session=session,
+            transport=self.transport,
+            tools=registry,
+            skills=None,
+            compaction=None,
+            meter=self.harness.meter,
+            budget=self.harness.case_budget,
             system_prompt=(
                 LIVE_SYSTEM_PROMPT
-                + "\n本次任务是独立的 CP Construction 实验。"
-                + "\n以本次已加载的 cp-construction-experiment Skill 为唯一任务契约。"
-                + "\n无需加载其他阶段的 Skill，不沿用旧 CP Adjudication 的输出字段。"
+                + "\n本次任务是独立的 CP Construction。"
+                + "\n完整任务说明已直接注入当前会话。"
+                + "\n不需要加载任何其他 Skill。"
+                + "\n只构建决策机会及其成立依据，不构建完整决策时点证据状态。"
             ),
-            session=session,
         )
+
         agent.compaction = None
 
         session.append(
@@ -1200,38 +1222,79 @@ class LiveCase:
             flush=True,
         )
 
-        # The Agent sees the entire event set in one Session.
+
+        from datetime import datetime
+
+        # Run the construction task and preserve the original response.
         turn = agent.act(canonical(task_input))
 
-        # Preserve the original experimental output.
-        output = {
-            "classification": "DEVELOPMENT_EXPERIMENT",
-            "clinical_status": "AGENT_PROVISIONAL",
-            "model": self.model,
-            "normalization_used": False,
-            "discovery_event_count": len(events),
-            "input_sha256": digest(task_input),
-            "skill_sha256": digest(skill_body),
-            "ok": turn.ok,
-            "stop": turn.stop,
-            "final": turn.final,
-            "usage": self.usage(),
-        }
+        def snapshot(turn):
+            return {
+                "classification": "DEVELOPMENT_EXPERIMENT",
+                "clinical_status": "AGENT_PROVISIONAL",
+                "construction_version": "V6",
+                "model": self.model,
+                "normalization_used": False,
+                "discovery_event_count": len(events),
+                "input_sha256": digest(task_input),
+                "skill_sha256": digest(skill_body),
+                "ok": turn.ok,
+                "stop": turn.stop,
+                "final": turn.final,
+                "usage": self.usage(),
+            }
+
+        save_json(
+            self.out / "cp-construction-initial.json",
+            snapshot(turn),
+        )
+
+        def valid_final(turn):
+            if not turn.ok or not isinstance(turn.final, dict):
+                return False
+
+            items = turn.final.get("items")
+            if not isinstance(items, list):
+                return False
+
+            if items:
+                return True
+
+            # Zero CP is allowed, but must be explicitly justified.
+            reason = turn.final.get("no_cp_reason")
+            note = turn.final.get("note")
+            placeholders = {
+                "", "占位", "无", "待完成",
+                "placeholder", "none", "n/a",
+            }
+
+            return (
+                isinstance(reason, str)
+                and isinstance(note, str)
+                and reason.strip().lower() not in placeholders
+                and note.strip().lower() not in placeholders
+            )
+
+        if turn.ok and not valid_final(turn):
+            turn = agent.act(
+                "上一轮未完成有效提交。请继续完成原任务。"
+                "如果确实不存在可重建的CP，必须具体说明"
+                "no_cp_reason及资料覆盖情况。禁止占位输出。"
+            )
+
+        output = snapshot(turn)
 
         save_json(
             self.out / "cp-construction-experiment.json",
             output,
         )
 
-        if not turn.ok or not isinstance(turn.final, dict):
-            raise RuntimeError("CP_CONSTRUCTION_NOT_COMPLETE")
+        if not valid_final(turn):
+            raise RuntimeError("CP_CONSTRUCTION_INCOMPLETE_FINAL")
 
-        items = turn.final.get("items")
-        if not isinstance(items, list):
-            raise ValueError("CP_CONSTRUCTION_INVALID_ITEMS")
+        items = list(turn.final["items"])
 
-        # Resolve existing evidence references programmatically.
-        # Only newly discovered quotations require source binding.
+        # Construction anchors are NOT the decision-time evidence state.
         reverse = {v: k for k, v in self.handles.items()}
 
         evidence_index = {
@@ -1243,73 +1306,175 @@ class LiveCase:
             for evidence in event["evidence"]
         }
 
-        verified = []
-        review_required = []
-        rejected = []
+        def clock_is_later(value, upper):
+            # Compare clock hints only; never verify clinical availability.
+            if not isinstance(value, str):
+                return False
+            if not isinstance(upper, str):
+                return False
 
-        for item in items:
+            try:
+                a = datetime.fromisoformat(value)
+                b = datetime.fromisoformat(upper)
+
+                # Date-only clocks must not imply midnight precision.
+                if len(value) == 10 or len(upper) == 10:
+                    return a.date() > b.date()
+
+                return a > b
+
+            except (ValueError, TypeError):
+                return False
+
+        def validate_cp(item, index):
             if not isinstance(item, dict):
-                rejected.append({
+                return {
+                    "item_index": index,
                     "item": item,
                     "error": "INVALID_CP_OBJECT",
-                })
-                continue
+                    "validation_status": "REJECTED",
+                }
 
-            refs = item.get("evidence_refs", [])
-            new_citations = item.get("new_citations", [])
-
-            resolved_citations = []
+            resolved = []
             event_handles = []
             reference_issues = []
             contract_issues = []
+            temporal_flags = []
+            used_refs = set()
 
-            # Existing evidence: resolve IDs, no repeated quote binding.
-            if not isinstance(refs, list):
-                reference_issues.append("INVALID_EVIDENCE_REFS")
-                refs = []
+            upper = item.get("decision_window_end")
 
-            for ref in refs:
-                if not isinstance(ref, str) or ref not in evidence_index:
-                    reference_issues.append(
-                        f"UNKNOWN_EVIDENCE_REF:{ref}"
-                    )
+            if "decision_window_end" not in item:
+                contract_issues.append("MISSING_DECISION_WINDOW_END")
+            elif upper is not None:
+                try:
+                    if not isinstance(upper, str):
+                        raise ValueError("INVALID_TIME_TYPE")
+                    datetime.fromisoformat(upper)
+                except ValueError:
+                    contract_issues.append("INVALID_DECISION_WINDOW_END")
+                    upper = None
+
+            def check_trigger_clock(citation):
+                source_handle = citation["source_handle"]
+                source = self.binding.require(
+                    reverse.get(source_handle, source_handle)
+                )
+
+                for clock in source.clocks:
+                    role = clock.get("role")
+                    value = clock.get("parsed_value")
+
+                    if not clock_is_later(value, upper):
+                        continue
+
+                    if role in {"SAMPLED", "EXAMINED"}:
+                        temporal_flags.append({
+                            "code": "TRIGGER_EVENT_CLOCK_AFTER_CP",
+                            "source_handle": source_handle,
+                            "evidence_ref": citation.get("evidence_ref"),
+                            "role": role,
+                            "clock": value,
+                            "decision_window_end": upper,
+                        })
+
+                    elif role == "REPORTED":
+                        temporal_flags.append({
+                            "code": "TRIGGER_REPORT_AFTER_CP_UNVERIFIED",
+                            "source_handle": source_handle,
+                            "evidence_ref": citation.get("evidence_ref"),
+                            "clock": value,
+                            "decision_window_end": upper,
+                        })
+
+            # Resolve existing anchors without rebinding quotations.
+            for field, role in (
+                ("trigger_refs", "trigger"),
+                ("reconstruction_refs", "reconstruction"),
+            ):
+                refs = item.get(field)
+
+                if not isinstance(refs, list):
+                    reference_issues.append(f"INVALID_LIST:{field}")
                     continue
 
-                entry = evidence_index[ref]
+                for ref in refs:
+                    if not isinstance(ref, str) or ref not in evidence_index:
+                        reference_issues.append(
+                            f"UNKNOWN_EVIDENCE_REF:{ref}"
+                        )
+                        continue
 
-                if entry["citation"] not in resolved_citations:
-                    resolved_citations.append(entry["citation"])
+                    # Runtime handles redundant reference identities.
+                    if ref in used_refs:
+                        continue
 
-                if entry["event_handle"] not in event_handles:
-                    event_handles.append(entry["event_handle"])
+                    used_refs.add(ref)
 
-            # Newly discovered evidence: verify against permitted sources.
+                    entry = evidence_index[ref]
+                    citation = {
+                        **entry["citation"],
+                        "role": role,
+                    }
+
+                    resolved.append(citation)
+
+                    handle = entry["event_handle"]
+                    if handle not in event_handles:
+                        event_handles.append(handle)
+
+                    if role == "trigger":
+                        check_trigger_clock(citation)
+
+            # Bind only genuinely new quotations.
+            new_citations = item.get("new_citations")
+
             if not isinstance(new_citations, list):
                 reference_issues.append("INVALID_NEW_CITATIONS")
                 new_citations = []
+
+            new_bound_anchors = []
 
             for citation in new_citations:
                 try:
                     if not isinstance(citation, dict):
                         raise ValueError("INVALID_CITATION")
 
-                    if not citation.get("source_handle") or not citation.get("quote"):
-                        raise ValueError("MISSING_SOURCE_OR_QUOTE")
+                    role = citation.get("role")
 
-                    self.validate_item(
-                        "discovery",
-                        translate({"citations": [citation]}, reverse),
+                    if role not in {"trigger", "reconstruction"}:
+                        raise ValueError("INVALID_CITATION_ROLE")
+
+                    body = {
+                        k: v
+                        for k, v in citation.items()
+                        if k != "role"
+                    }
+
+                    bound_anchor = self.binding.bind(
+                        Citation.model_validate(
+                            translate(body, reverse)
+                        )
                     )
 
-                    resolved_citations.append(citation)
+                    if citation not in resolved:
+                        resolved.append(citation)
 
-                except (ValueError, BindingError, TypeError, AttributeError) as exc:
+                    new_bound_anchors.append({
+                        "role": role,
+                        "anchor": bound_anchor.model_dump(mode="json"),
+                    })
+
+                    if role == "trigger":
+                        check_trigger_clock(citation)
+
+                except (ValueError, TypeError, AttributeError) as exc:
                     reference_issues.append({
                         "citation": citation,
                         "error": str(exc),
                     })
 
-            # Check semantic field presence without making clinical judgments.
+            # Check required fields, not clinical correctness.
             for field in (
                 "decision_question",
                 "clinical_phase",
@@ -1318,51 +1483,201 @@ class LiveCase:
                 "distinctness_reason",
                 "observed_management",
             ):
-                if not isinstance(item.get(field), str) or not item[field].strip():
-                    contract_issues.append(f"MISSING_OR_INVALID:{field}")
+                value = item.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    contract_issues.append(
+                        f"MISSING_OR_INVALID:{field}"
+                    )
 
-            if item.get("boundary_status") not in {"DISTINCT", "UNRESOLVED"}:
+            if item.get("boundary_status") not in (
+                "DISTINCT", "UNRESOLVED"
+            ):
                 contract_issues.append("INVALID_BOUNDARY_STATUS")
 
-            enriched_item = {
+            if not isinstance(item.get("uncertainties"), list):
+                contract_issues.append("INVALID_UNCERTAINTIES")
+
+            enriched = {
                 **item,
+                "item_index": index,
+
+                # Runtime-derived compatibility fields.
+                "evidence_refs": [
+                    c["evidence_ref"]
+                    for c in resolved
+                    if "evidence_ref" in c
+                ],
                 "event_handles": event_handles,
-                "resolved_citations": resolved_citations,
+                "resolved_citations": resolved,
+                "new_bound_anchors": new_bound_anchors,
+
+                # Explicit separation from clinical replay eligibility.
+                "reference_role": "CP_CONSTRUCTION_ONLY",
+                "clinical_availability": "UNKNOWN",
                 "reference_issues": reference_issues,
                 "contract_issues": contract_issues,
+                "temporal_flags": temporal_flags,
             }
 
-            if not resolved_citations:
-                rejected.append({
-                    "item": enriched_item,
-                    "error": "NO_RESOLVABLE_EVIDENCE",
-                })
-            elif reference_issues or contract_issues:
-                review_required.append(enriched_item)
+            if not resolved:
+                enriched["validation_status"] = "REJECTED"
+                enriched["error"] = "NO_RESOLVABLE_EVIDENCE"
+
+            elif reference_issues or contract_issues or temporal_flags:
+                enriched["validation_status"] = "REVIEW_REQUIRED"
+
             else:
-                verified.append(enriched_item)
+                enriched["validation_status"] = "VERIFIED"
+
+            return enriched
+
+        checked = [
+            validate_cp(item, index)
+            for index, item in enumerate(items)
+        ]
+
+        def validation_artifact(rows):
+            return {
+                "verified": [
+                    r for r in rows
+                    if r["validation_status"] == "VERIFIED"
+                ],
+                "review_required": [
+                    r for r in rows
+                    if r["validation_status"] == "REVIEW_REQUIRED"
+                ],
+                "rejected": [
+                    r for r in rows
+                    if r["validation_status"] == "REJECTED"
+                ],
+            }
+
+        # Persist valid siblings before attempting any reference repair.
+        save_json(
+            self.out / "cp-construction-validation-initial.json",
+            validation_artifact(checked),
+        )
 
         save_json(
             self.out / "cp-construction-validation.json",
+            validation_artifact(checked),
+        )
+
+        # Local repair: only failed reference fields, not clinical decisions.
+        repair_targets = [
             {
-                "verified": verified,
-                "review_required": review_required,
-                "rejected": rejected,
-            },
+                "item_index": r["item_index"],
+                "decision_question": r["decision_question"],
+                "reference_issues": r["reference_issues"],
+            }
+            for r in checked
+            if r.get("reference_issues")
+            and isinstance(r.get("decision_question"), str)
+        ]
+
+        if repair_targets:
+            repair = agent.act(canonical({
+                "repair_only": repair_targets,
+                "instruction": (
+                    "仅修复指定CP的引用身份和新引文。"
+                    "重新检查输入及必要原文，删除无效、无关引用，"
+                    "补充支持同一决策机会的真实引用。"
+                    "不得改变决策问题、时间、临床判断或CP数量。"
+                    "不得修改未指定的CP。"
+                    "通过final.items返回修复对象，字段仅包含"
+                    "item_index、trigger_refs、"
+                    "reconstruction_refs、new_citations。"
+                ),
+            }))
+
+            save_json(
+                self.out / "cp-construction-reference-repair.json",
+                snapshot(repair),
+            )
+
+            allowed = {
+                r["item_index"]
+                for r in repair_targets
+            }
+
+            repaired_indices = []
+
+            if repair.ok and isinstance(repair.final, dict):
+                patches = repair.final.get("items")
+
+                if isinstance(patches, list):
+                    for patch in patches:
+                        if not isinstance(patch, dict):
+                            continue
+
+                        index = patch.get("item_index")
+
+                        if (
+                            type(index) is not int
+                            or index not in allowed
+                        ):
+                            continue
+
+                        fields = (
+                            "trigger_refs",
+                            "reconstruction_refs",
+                            "new_citations",
+                        )
+
+                        if not all(k in patch for k in fields):
+                            continue
+
+                        candidate = {
+                            **items[index],
+                            **{k: patch[k] for k in fields},
+                        }
+
+                        validated = validate_cp(candidate, index)
+
+                        # Never replace an item with another invalid repair.
+                        if (
+                            not validated.get("reference_issues")
+                            and validated["validation_status"] != "REJECTED"
+                        ):
+                            items[index] = candidate
+                            checked[index] = validated
+                            repaired_indices.append(index)
+                            allowed.remove(index)
+
+            output["reference_repaired_indices"] = repaired_indices
+
+        validation = validation_artifact(checked)
+
+        save_json(
+            self.out / "cp-construction-validation.json",
+            validation,
+        )
+
+        output["final"] = {
+            **turn.final,
+            "items": items,
+        }
+
+        output["usage"] = self.usage()
+
+        save_json(
+            self.out / "cp-construction-experiment.json",
+            output,
         )
 
         print(
             self.alias,
-            "CP Construction completed",
+            "CP Construction V6 completed",
             "proposed:", len(items),
-            "verified:", len(verified),
-            "review_required:", len(review_required),
-            "rejected:", len(rejected),
+            "verified:", len(validation["verified"]),
+            "review_required:", len(validation["review_required"]),
+            "rejected:", len(validation["rejected"]),
             flush=True,
         )
 
-        # Do not mix experimental CPs into the official Pipeline.
+        # Experimental construction remains outside the formal Pipeline.
         return self._save_run_result("discovery")
+
 
     def run(self, *, stop_after=None):
         if self.development:

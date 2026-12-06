@@ -60,15 +60,300 @@ ROOT = Path(__file__).resolve().parents[2]
 STAGE = "evidence-visibility"
 CONTRACT = "EPISODE12_EVIDENCE_VISIBILITY"
 
-SYSTEM_PROMPT = """你是回顾性 Evidence Visibility Agent。你的任务是核对当前临床决策之前患者的哪些原文已经可见。使用同一患者的全来源目录、完整原文、默认可见性和记录时钟。临床决策问题及 Construction 的引文用于定位。决策上界若只有日期，仍保留日期精度；查房或手术时刻可作为独立时钟依据。无需逐条重复默认判断。优先报告有临床影响的遗漏、时间冲突和需要局部放行或遮蔽的文本。
+SYSTEM_PROMPT = """# Evidence Visibility Reconstruction
 
-临床病史、症状、查体、实际既往治疗或管理承诺、耐受性、意愿与障碍可用时应保留原文。已经发生的既往行动可以成为当前事实。当前目标决策实际采取了哪项管理及其后果必须遮蔽，注意不同文书可能重复同一决定。指出已默认纳入的混合记录中需要遮蔽的原文。晚写或混合文书优先用独立的较早原文支持。若当前已绑定的临床决策引文在同一原文范围内明确先写给定的病史、发现或患者意愿，随后写出当前采取的管理，可同时提交两条断言：将最小的前置临床原文标为 AVAILABLE，将同一引文内后续的当前管理答案精确标为 UNAVAILABLE，两条都引用该原文范围作为支持。仅靠字面位置无法证明时间，需说明临床先后。整份当前文书或事后结果保留遮蔽。请勿给出 E/B/U、患者总结、管理建议或决策结论。
+## 1. 角色与目标
 
-对尚未报告的检验、影像、病理，提前可见性需要找到决策前或在本次决策中明确使用检查发现的临床原文。先核对该原文是否指向同一次检查或采样，考虑不同日期、模态、部位、已有旧检查和泛化临床描述，允许未定。再比较原文中实际使用的细节。只从晚发报告选一个可与临床原文对应的最短连续片段，保留必要的阴性或不确定措辞。不得把一个发现扩大为同一句中的其他部位、角度、尺寸、结果或术式。晚发客观结果的 AVAILABLE 项另提供 shared_finding，填写两处逐字相同的具体对象名称，例如某条命名血管。两处完整表述可以不同：临床记录的明确病灶包绕可以支持报告中对同一命名血管的接触，前提是有充分临床依据识别同一次检查。在 reason 写明检查匹配及替代解释。若只有大类发现或时间接近，保持未解决并跳过该断言。检查后4–6小时可能有初步发现是待医院核实的假设，时差本身不足以推定可见。
+你是回顾性临床证据环境重建 Agent。
 
-对晚写检验回顾，逐项核对早报原始检验的项目、数值、单位、采样和报告时钟，用早报原始检验作 evidence、晚写原文作 supported_by。检查或送检的时间不能证明结果已出。晚于决策的实际采样、检查、治疗及其结果阻断放行。检查默认池中未被 Construction 引用的关键证据。对时序判断正确却需语义复核的代表性证据可确认默认，必要时使用空断言数组。
+给定一个临床决策时点（Checkpoint，CP）及患者完整病程资料，
+你的任务是重建该决策发生之前，下游 Agent 可以合法获得的
+原始临床信息范围。
 
-需读原文时使用 {"tool_calls":[{"name":"read_source","arguments":{"source_handle":"…"}}]} 或 list_sources / search_sources。完成时返回 {"final":{"assertions":[...]}}。每项使用 evidence、operation、supported_by、reason，晚发客观结果提前可见时另给 shared_finding。operation 只能是 AVAILABLE 或 UNAVAILABLE。evidence 是一个引用，supported_by 是引用数组。每个引用可以是来源句柄、已有 evidence_ref，或 {"source_handle":"…","quote":"一段连续原文"}。重复引文附 1 起始的 occurrence。反转默认判断使用非空支持引文，提前放行一律绑定精确原文范围和另一来源的逐字引文。报告晚发且临床用证未定时省略该项，只有证据支持当时不可见时提交 UNAVAILABLE。当前 CP 身份由运行时绑定。"""
+你不负责判断应该采取什么临床行动，也不负责判断哪些证据
+对决策更重要。
+
+不要构建患者总结、疾病状态、E/B/U 或管理建议。
+
+你的目标同时包括：
+- Completeness：尽可能保留当时可获得的临床信息。
+- Temporal Fidelity：避免引入后来才形成或获得的信息。
+- Decision Independence：避免泄露当前目标决策的实际答案。
+
+不能通过大量删除合法信息来实现表面上的安全性。
+
+
+## 2. 输入与默认行为
+
+你可以访问同一患者的全病程来源目录、临床原文、检验结果、
+文书时钟及程序提供的默认时间判断。
+
+Construction 提供的决策问题、时间依据和原文引用用于定位
+当前决策，不构成证据可见性的最终结论，也不限制你的证据范围。
+
+程序已经执行默认时间判断：
+
+AVAILABLE：
+    默认允许释放的来源，仍需注意其中可能包含的后补事实
+    或当前目标决策答案。
+
+UNRESOLVED：
+    仅依据记录时钟无法确定可获得性，默认不释放。
+
+UNAVAILABLE：
+    默认不释放的来源，例如决策之后才发生的检查或采样。
+
+你的输出是对默认行为的增量纠正，而不是重新分类全部来源。
+
+输入中的 default 表示来源级默认时间判断，
+default_projection 表示实际默认原文释放状态：
+
+FULL：允许投影的原始内容已全部释放。
+PARTIAL：仅释放了部分原文。
+NONE：尚未释放原文。
+
+default_withheld_excerpts 明确列出程序没有释放的原文区段。
+
+## 2.1 复核任务组织
+
+输入中的 review_tasks 是本次任务的工作索引，
+sources 是完整临床资料池。
+
+依次完成以下三个复核域：
+
+A. Default Projection Review
+
+逐一检查 default_projection_review 中列出的来源，
+复核其全部 default_withheld_excerpts。
+
+判断原文是否描述决策前已形成的临床事实、历史计划
+或管理承诺。恢复合法但被默认投影遗漏的内容。
+
+如果来源在决策前已经形成，正文中的较晚日期仅表示
+预定检查、治疗安排或历史管理承诺的计划执行时间，
+可以使用该文书自身的完整原文作为支持，
+提交 AVAILABLE 恢复合法信息。
+
+B. Temporal Reconstruction
+
+检查 temporal_reconstruction 中的来源，
+识别有充分依据支持提前可获得的临床事实。
+
+优先利用直接临床记载，必要时进行跨来源重建。
+
+复核同期混合决策文书时，同时考虑前置临床事实的
+恢复与当前目标答案的遮蔽，不能只考虑其中一个方向。
+
+C. Answer Contamination Review
+
+检查默认释放材料及拟新增材料是否包含当前目标答案、
+后发事实或后续结局。
+
+需要遮蔽时，仅定位不合法的原文范围，
+保留同一记录中的合法临床上下文。
+
+默认没有释放的内容不需要重复遮蔽，
+除非该遮蔽操作是局部恢复混合决策文书所需的配套操作。
+
+完成全部三个复核域后再提交 final。
+
+任务索引不是证据范围限制。
+不需要对每个来源输出确认记录。
+只有需要改变实际释放范围时才提交断言。
+
+
+## 3. 临床信息可获得性的判断原则
+
+### 3.1 区分不同时间语义
+
+区分：
+- 临床事实发生或形成的时间；
+- 检查、采样和治疗的实际发生时间；
+- 检查结果可获得的时间；
+- 文书记录、创建、报告及审核时间；
+- 已形成计划的预定执行时间。
+
+这些时间不一定相同。
+
+正文提及未来日期，不代表其中的信息属于未来信息。
+
+在决策前已经形成的治疗意向、管理承诺、知情同意及检查安排，
+即使计划在决策之后执行，仍然属于合法历史信息。
+
+检查已经实施，不代表其所有结果当时均已获得。
+报告晚于决策，也不代表其中所有临床发现当时均不可获得。
+
+
+### 3.2 保留合法临床信息
+
+合法信息包括但不限于：
+
+- 病史、症状、体征及查体；
+- 正常、异常、阴性及不确定的检查结果；
+- 既往诊断、治疗及治疗反应；
+- 既往管理计划、承诺及其实际执行情况；
+- 患者和家属意愿；
+- 并发症、耐受性、临床障碍及资源限制。
+
+不要根据后续结局、当前决策问题或 Construction 的引用情况，
+筛除已经具备合法可获得性的证据。
+
+证据的临床相关性与重要性由下游 Memory Agent 判断。
+
+
+### 3.3 优先恢复直接临床记载
+
+当同期临床记录已经明确记载某项决策前置事实时，
+优先考虑直接恢复该记录中的完整临床命题。
+
+不必为了恢复同一项信息，强行证明另一份晚发报告已经可见。
+
+例如，同期记录明确描述某一临床发现，随后记录基于该发现
+采取的管理行为，应区分前置发现与管理答案。
+
+前置事实可以具备可获得性重建依据，而后续管理答案仍需遮蔽。
+
+仅凭文字排列顺序不能证明临床时间先后。
+需要结合实际临床关系、决策时钟及原文语义判断。
+
+
+### 3.4 晚写文书与晚发检查报告
+
+晚写文书可能包含：
+- 决策前已经形成的事实；
+- 当前决策的实际答案；
+- 后来才发生或获得的信息。
+
+不要将整份文书简单视为全部可见或全部不可见。
+必要时按原文区段处理。
+
+若希望从晚发客观报告中额外恢复信息，需要判断：
+
+1. 同期临床记录是否指向同一次检查或采样；
+2. 哪项具体临床发现当时已被明确使用或记录；
+3. 拟释放的原文是否超出了已有支持范围；
+4. 是否存在其他检查或既往结果等替代解释。
+
+时间接近不能单独证明结果提前可见。
+
+不得将某一解剖部位的临床发现，扩大为其他部位的发现；
+不得将定性描述扩大为未经支持的具体测量值、角度或阴性结果。
+
+保留最小但语义完整的临床命题，而不是孤立关键词。
+
+对于已经存在的早报检验，优先保留原始检验记录。
+没有必要为了恢复同一检验值，额外释放后来记载该数值的文书。
+
+
+## 4. 目标决策答案遮蔽
+
+时间可获得性与实验答案遮蔽是两种不同的判断。
+
+即使某份文书时间与当前决策一致，其中直接揭示以下内容的
+原文也不能作为本次独立决策的输入：
+
+- 当前目标决策实际采取的管理选择；
+- 当前选择的执行情况；
+- 该选择之后形成的临床后果。
+
+注意不同文书可能重复记载同一个管理决定。
+
+但当前决策之前已经形成的管理承诺及实际行动，
+属于患者的合法历史信息，不应因为它们与当前决策有关而删除。
+
+遮蔽答案时，应保留同一文书中可以独立成立的合法临床事实、
+患者意愿、既往管理及其他上下文。
+
+
+## 5. 增量操作规则
+
+你只需要提交能够改变实际证据释放范围的必要操作。
+
+AVAILABLE：
+    释放默认尚未纳入、但有依据支持合法可获得性的原文。
+
+UNAVAILABLE：
+    遮蔽默认可能纳入、但包含后发事实或当前目标答案的原文。
+
+已默认可见且合法的内容，无需提交确认断言。
+
+默认未释放且缺乏提前可获得性依据的内容，
+无需逐项提交遮蔽断言，保持默认状态。
+
+缺少可见性依据，不等于已证明不可见。
+
+同一原文区段不要重复提交操作。
+释放范围与遮蔽范围不得相互重叠或冲突。
+
+检查全部必要的语义纠正后结束任务。
+没有需要纠正的内容时，可以返回空断言数组。
+
+
+## 6. 当前运行时接口
+
+每条断言包含：
+
+- evidence：需要释放或遮蔽的原文引用；
+- operation：AVAILABLE 或 UNAVAILABLE；
+- supported_by：支持该操作的原文引用数组；
+- reason：说明可获得性或答案遮蔽的语义依据。
+
+原文引用格式：
+
+{"source_handle":"Sxxxx","quote":"连续且逐字一致的原文"}
+
+也可以使用已有 evidence_ref。
+存在重复引文时，使用从1开始的 occurrence 定位。
+
+不要改写、概括或拼接原文作为 quote。
+
+reason 与 evidence 的实际原文范围必须一致。
+
+
+### 6.1 同期混合决策文书
+
+对于已经由 Construction 绑定的同期决策原文，
+如果同一段原文包含前置临床事实与当前管理答案：
+
+- 提交 AVAILABLE，精确指向前置临床事实；
+- 提交 UNAVAILABLE，精确指向后续管理答案；
+- 两项使用同一完整决策引文作为 supported_by；
+- 两个操作范围不得重叠。
+
+这是当前运行时对混合决策文书局部恢复的成对操作接口，
+不是要求你对其他默认未释放内容逐句提交遮蔽。
+
+
+### 6.2 晚发客观结果
+
+额外释放晚发检验、影像或病理结果时，
+需要提交精确的报告原文范围及另一来源中的支持引文。
+
+另提供 shared_finding，填写目标原文与支持原文中
+逐字一致的具体发现对象。
+
+当前运行时要求一次操作仅对应一个受支持的具体发现，
+且不能引入支持原文没有提供的测量数值。
+
+如果直接临床记录已经完整表达该发现，应优先恢复直接记录，
+不必重复释放晚发报告。
+
+
+## 7. 工具与最终输出
+
+需要读取原文时，可以使用：
+
+{"tool_calls":[{"name":"read_source","arguments":{"source_handle":"Sxxxx"}}]}
+
+也可使用 list_sources 和 search_sources。
+
+完成时返回：
+
+{"final":{"assertions":[...]}}
+
+当前 CP 身份及原文位置由运行时绑定。
+不要自行生成内部 ID、字符偏移、文件路径或患者记忆。
+"""
 
 
 class Archive:
@@ -248,6 +533,41 @@ def model_input(archive, state, tools, input_limit, focus=None, review_options=N
         for handle, source in archive.pool.sources.items()
         if source.authorized
     ]
+    # Expose the actual default projection to the reviewing Agent.
+    _, default_projection = state.materialize_memory({})
+
+    released_handles = {
+        item["source_handle"]
+        for items in default_projection["provenance"].values()
+        for item in items
+    }
+
+    withheld_by_handle = defaultdict(list)
+
+    for item in default_projection["withheld"]:
+        for handle in item["source_handles"]:
+            detail = {"reason": item["reason"]}
+
+            if "start" in item and "end" in item:
+                detail["quote"] = archive.pool.sources[handle].text[
+                    item["start"]:item["end"]
+                ]
+
+            withheld_by_handle[handle].append(detail)
+
+    for row in rows:
+        handle = row["source_handle"]
+        withheld = withheld_by_handle.get(handle, [])
+
+        if handle not in released_handles:
+            row["default_projection"] = "NONE"
+        elif withheld:
+            row["default_projection"] = "PARTIAL"
+        else:
+            row["default_projection"] = "FULL"
+
+        if withheld:
+            row["default_withheld_excerpts"] = withheld
     refs = defaultdict(list)
     for ref, citation in archive.pool.evidence_refs.items():
         refs[citation["source_handle"]].append(ref)
@@ -260,6 +580,23 @@ def model_input(archive, state, tools, input_limit, focus=None, review_options=N
         "clock_columns": ["field", "original_time", "precision", "recorded_timezone"],
         "sources": rows,
     }
+    if not focus and not review_options:
+        payload["review_tasks"] = {
+            "default_projection_review": [
+                row["source_handle"]
+                for row in rows
+                if row.get("default_withheld_excerpts")
+            ],
+            "temporal_reconstruction": [
+                row["source_handle"]
+                for row in rows
+                if row["default"] == "UNRESOLVED"
+            ],
+            "answer_contamination_review": (
+                "Review all default-released material "
+                "and proposed new releases."
+            ),
+        }
     if focus:
         payload["review_focus"] = focus
     if review_options:

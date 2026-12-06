@@ -51,7 +51,7 @@ class HarnessConfig:
     # This bounds one whole agent task, not one tool batch. A case-level task
     # needs list -> read -> record -> finish; fourteen total steps stopped the
     # first real relation run before it could write its first edge.
-    max_steps_per_turn: int = 100
+    max_steps_per_turn: int | None = 100
     max_transport_recovery_attempts: int = 2
     model_temperature: int = 0
     max_output_tokens: int = 8_000

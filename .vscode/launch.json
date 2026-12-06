@@ -2,6 +2,29 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "PDAC Episode · Visibility Debug",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pancreatic_agent.episode_construction.visibility_live",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "envFile": "${workspaceFolder}/.env.local",
+      "env": {
+          "PYTHONPATH": "${workspaceFolder}"
+      },
+      "args": [
+          "--archive",
+          "${workspaceFolder}/private/episode-harness-manual/SCALE-05-orrgf84r",
+          "--checkpoint",
+          "CP03",
+          "--execute",
+          "--output",
+          "${workspaceFolder}/private/evidence-visibility-manual"
+      ]
+    },
+    {
       "name": "PDAC Episode · CP Construction（No Normalization）",
       "type": "debugpy",
       "request": "launch",

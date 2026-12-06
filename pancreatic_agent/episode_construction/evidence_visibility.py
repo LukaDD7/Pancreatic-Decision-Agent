@@ -349,6 +349,28 @@ def projection_safe(text, cp):
         date is not None and cp.clearly_before(date) for date in quoted_dates(text)
     )
 
+def subtract_ranges(start, end, excluded):
+    """Subtract half-open intervals from [start, end)."""
+    remaining = [(start, end)]
+
+    for lo, hi in sorted(excluded):
+        updated = []
+
+        for a, b in remaining:
+            if hi <= a or b <= lo:
+                updated.append((a, b))
+                continue
+
+            if a < lo:
+                updated.append((a, lo))
+
+            if hi < b:
+                updated.append((hi, b))
+
+        remaining = updated
+
+    return remaining
+
 
 class VisibilityPool:
     """The authorized source pool and exact reference resolution, shared read-only by CPs."""
@@ -694,12 +716,51 @@ class CheckpointVisibility:
                         raise ValueError("CP_BOUNDARY_UNKNOWN")
                     if default.future_acquisition_guard:
                         raise ValueError(default.reason)
-                    if target.anchor and not projection_safe(
-                        target.anchor.exact_quote, self.cp
+
+                    source = self.pool.sources[target.handle]
+                    group = self.pool.duplicate_groups[
+                        self.pool.duplicate_keys[target.handle]
+                    ]
+
+                    narrative_date_review = (
+                        target.anchor is not None
+                        and any(quoted_dates(target.anchor.exact_quote))
+                        and clinical_type(source) == NARRATIVE_TYPE
+                        and all(
+                            self.defaults[h].status == AVAILABLE
+                            for h in group
+                            if self.pool.sources[h].authorized
+                        )
+                        and any(
+                            start <= target.anchor.start
+                            and target.anchor.end <= end
+                            and not projection_safe(
+                                source.text[start:end], self.cp
+                            )
+                            for _, start, end in original_spans(source)
+                        )
+                        and any(
+                            entry.handle == target.handle
+                            and entry.anchor is not None
+                            and entry.anchor.start <= target.anchor.start
+                            and target.anchor.end <= entry.anchor.end
+                            for entry in support
+                        )
+                    )
+
+                    if (
+                        target.anchor
+                        and not projection_safe(
+                            target.anchor.exact_quote, self.cp
+                        )
+                        and not narrative_date_review
                     ):
                         raise ValueError("QUOTE_CONTAINS_UNRESOLVED_OR_LATER_DATE")
+
                     scoped_release = not self.default_covers(target)
-                    if scoped_release:
+                    if scoped_release and narrative_date_review:
+                        basis = "SEMANTIC_REVIEW_OF_NARRATIVE_DATE"
+                    elif scoped_release:
                         if target.anchor is None:
                             raise ValueError("AVAILABLE_OVERRIDE_REQUIRES_EXACT_SCOPE")
                         source = self.pool.sources[target.handle]
@@ -837,18 +898,7 @@ class CheckpointVisibility:
                     {"source_handles": group, "reason": "NO_ORIGINAL_EXCERPT"}
                 )
             for label, start, end in candidates if default_available else ():
-                if any(
-                    start < mask.end and mask.start < end for mask in masks
-                ) or not projection_safe(source.text[start:end], cp):
-                    withheld.append(
-                        {
-                            "source_handles": group,
-                            "start": start,
-                            "end": end,
-                            "reason": "RESTRICTED_OR_UNRESOLVED_ORIGINAL_EXCERPT",
-                        }
-                    )
-                else:
+                if projection_safe(source.text[start:end], cp):
                     parts.append((start, end, label))
             for anchor in positives:
                 if anchor is None or any(
@@ -871,6 +921,42 @@ class CheckpointVisibility:
                 )
                 if label != "原文" or clinical_type(source) == NARRATIVE_TYPE:
                     parts.append((anchor.start, anchor.end, label))
+
+            mask_ranges = [
+                (mask.start, mask.end)
+                for mask in masks
+                if mask is not None
+            ]
+
+            # Apply exact interval masks.
+            parts = [
+                (a, b, label)
+                for start, end, label in parts
+                for a, b in subtract_ranges(
+                    start, end, mask_ranges
+                )
+                if source.text[a:b].strip()
+            ]
+
+            # Derive withheld ranges from actual release.
+            released_ranges = [
+                (start, end)
+                for start, end, _ in parts
+            ]
+
+            for _, start, end in candidates if default_available else ():
+                for a, b in subtract_ranges(
+                    start, end, released_ranges
+                ):
+                    withheld.append({
+                        "source_handles": group,
+                        "start": a,
+                        "end": b,
+                        "reason": (
+                            "RESTRICTED_OR_UNRESOLVED_ORIGINAL_EXCERPT"
+                        ),
+                    })
+
             if not parts:
                 continue
 
