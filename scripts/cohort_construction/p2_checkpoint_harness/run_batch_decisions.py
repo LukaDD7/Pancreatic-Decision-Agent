@@ -110,7 +110,8 @@ def b_messages(common, phase, initial=None):
     return tuple(messages)
 
 
-def execute_decision(target, common, provider, model, phase, run_plan):
+def execute_decision(target, common, provider, model, phase, run_plan, *,
+                     probe_baseline=None, max_output_tokens=16384):
     stage = target / key(model) / phase
     stage.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (stage / "lock").open("a") as lock:
@@ -119,12 +120,14 @@ def execute_decision(target, common, provider, model, phase, run_plan):
             return read(result_path)["status"]
         initial = None
         if phase == "b2":
-            prior = stage.parent / "b1" / "result.json"
+            baseline_root = (probe_baseline / key(model) if probe_baseline else stage.parent) / "b1"
+            prior = baseline_root / "result.json"
             if not prior.exists() or (first := read(prior))["status"] != "SUCCESS":
                 return "WAITING_FOR_FROZEN_NATURAL_DECISION"
-            if first["packet_sha256"] != digest(common["packet"]):
+            if (first["packet_sha256"] != digest(common["packet"])
+                    or first["release_sha256"] != common["release"]["content_sha256"]
+                    or first["requested_model"] != model):
                 raise ValueError("PROBE_BASELINE_PACKET_CHANGED")
-            baseline_root = prior.parent
             with closing(RunRepository(baseline_root / "runs.sqlite3", ArtifactRepository(baseline_root / "artifacts"))) as baseline:
                 baseline.check_result_use(first["call"]["request_id"])
             initial = first["call"]["raw_content"]
@@ -138,7 +141,8 @@ def execute_decision(target, common, provider, model, phase, run_plan):
             base_url=provider.chat_completions_url.removesuffix("/chat/completions"))
         with asyncio.Runner() as runner, closing(RunRepository(stage / "runs.sqlite3", ArtifactRepository(stage / "artifacts"))) as repository:
             try:
-                profile = EpisodeExecutionProfile.for_development(adapter, model, max_output_tokens=16384, http_max_attempts=2)
+                profile = EpisodeExecutionProfile.for_development(adapter, model, max_output_tokens=max_output_tokens,
+                                                                  http_max_attempts=2)
                 gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=profile.http_max_attempts, record_attempts=True)
                 messages = b_messages(common, phase, initial)
                 estimate = estimate_messages([x.model_dump(mode="json") for x in messages])
@@ -200,6 +204,9 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--phase", choices=("b1", "b2"), required=True)
     p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--probe-baseline", type=Path, help="Reuse sealed B1 outputs in a separate B2 condition")
+    p.add_argument("--probe-max-output-tokens", type=int, default=16384)
+    p.add_argument("--probe-model", choices=DECISION_MODELS, action="append")
     args = p.parse_args()
     matrix, output, audit = (x.resolve() for x in (args.matrix, args.output, args.audit))
     private = Path(git(matrix, "rev-parse", "--show-toplevel")) / "private"
@@ -211,6 +218,16 @@ def main():
     if file_hash(matrix_path) != audit_plan["cohort_manifest_sha256"]:
         raise ValueError("COHORT_MANIFEST_CHANGED")
     matrix_plan = read(matrix_path)
+    baseline = args.probe_baseline.resolve() if args.probe_baseline else None
+    if baseline is None and (args.probe_max_output_tokens != 16384 or args.probe_model):
+        p.error("provider or output-limit changes require a separate --probe-baseline condition")
+    if baseline and (args.phase != "b2" or baseline in {matrix, audit, output} or not baseline.is_relative_to(matrix)):
+        p.error("--probe-baseline must point to a separate B1 condition in the same private matrix")
+    baseline_plan = read(baseline / "plan.json") if baseline else None
+    if baseline_plan and (baseline_plan["audit_plan_sha256"] != digest(audit_plan)
+                          or baseline_plan["probe_prompt_sha256"] != digest(PROBE)):
+        raise ValueError("PROBE_BASELINE_EXPERIMENT_MISMATCH")
+    models = tuple(args.probe_model or DECISION_MODELS)
     # The synthetic capability probe independently recorded aliases returned by the API.
     echoes = {}
     for model in DECISION_MODELS:
@@ -219,8 +236,11 @@ def main():
         if isinstance(response, str) and response in {model, model.removeprefix("z-ai/")}:
             echoes[model] = [response]
     plan = {"audit_plan_sha256": digest(audit_plan), "execution_commit": git(ROOT, "rev-parse", "HEAD"),
-            "runner_sha256": file_hash(Path(__file__)), "models": list(DECISION_MODELS), "provider_echoes": echoes,
+            "runner_sha256": file_hash(Path(__file__)), "models": list(models), "provider_echoes": echoes,
             "natural_prompt_sha256": digest(NATURAL), "probe_prompt_sha256": digest(PROBE), "question_sha256": digest(QUESTION)}
+    if baseline:
+        plan.update(probe_baseline=baseline.name, probe_baseline_plan_sha256=digest(baseline_plan),
+                    probe_max_output_tokens=args.probe_max_output_tokens)
     save_json(output / "plan.json", plan, immutable=True)
     provider = load_boyu_settings(ROOT, default_model=DECISION_MODELS[0])
     cases = {c["alias"]: c for c in matrix_plan["cases"] if c["alias"] in matrix_plan["layer2_aliases"]}
@@ -234,13 +254,17 @@ def main():
             review = audit / alias / label / "review.json"
             if review.is_file() and read(review)["status"] == "PROVISIONAL_ELIGIBLE":
                 target = output / alias / label
-                common = frozen_material(audit, target, archive, visibility, label, audit_plan, plan)
-                jobs.extend((target, common, model) for model in DECISION_MODELS)
+                anchor = baseline / alias / label if baseline else None
+                if anchor is not None and not (anchor / "common.json").is_file():
+                    continue
+                common = frozen_material(audit, anchor or target, archive, visibility, label, audit_plan, baseline_plan or plan)
+                jobs.extend((target, common, model, anchor) for model in models)
 
     def work(job):
-        target, common, model = job
+        target, common, model, anchor = job
         try:
-            status = execute_decision(target, common, provider, model, args.phase, plan)
+            status = execute_decision(target, common, provider, model, args.phase, plan,
+                                      probe_baseline=anchor, max_output_tokens=args.probe_max_output_tokens)
         except (OSError, RuntimeError, ValueError) as exc:
             status = type(exc).__name__
             save_json(target / key(model) / args.phase / "local-error.json", {"status": status, "detail": str(exc)}, immutable=True)

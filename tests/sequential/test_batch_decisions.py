@@ -46,7 +46,14 @@ def test_batch_b_001_restores_disk_release_before_natural_and_probe_dispatch(tmp
     assert batch.execute_decision(tmp_path, reloaded, provider, model, "b1", plan) == "SUCCESS"
     assert len(calls) == 2
 
+    rerun = tmp_path / "probe-capacity-condition"
+    assert batch.execute_decision(rerun, reloaded, provider, model, "b2", plan,
+                                  probe_baseline=tmp_path, max_output_tokens=65536) == "SUCCESS"
+    assert calls[2]["max_tokens"] == 65536
+    assert calls[2]["messages"] == calls[1]["messages"]
+    assert not (rerun / model / "b1").exists()
+
     changed = {**reloaded, "packet": {"管理问题": "修改后的输入。"}}
     with pytest.raises(ValueError, match="COMMON_DECISION_PACKET_CHANGED"):
         batch.execute_decision(tmp_path / "changed", changed, provider, model, "b1", plan)
-    assert len(calls) == 2
+    assert len(calls) == 3
