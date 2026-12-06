@@ -7,12 +7,58 @@
     {
       "id": "EP12-DEV-001",
       "problem": "Ordinary experiments inherited historical Pilot authorization, cumulative caps, and patient-wide quarantine after an unknown call.",
-      "implementation": "Use the prepared deidentified delivery, a fresh experiment and ledger, and optional per-experiment caps. Preserve unresolved usage in the ledger that observed it.",
+      "implementation": "Use the prepared deidentified delivery and a fresh experiment and ledger. EP12-PROFILE-001 supersedes optional development cumulative caps.",
       "positive_control": "A new experiment for the same alias completes Discovery and the old ledger keeps its original bytes.",
-      "negative_control": "An unknown send remains unknown and receives no automatic retry. An explicit request cap includes all HTTP attempts.",
+      "negative_control": "An unknown send remains separately logged. An explicit development usage threshold includes all HTTP attempts and does not prevent bounded recovery.",
       "required_tests": [
         "tests/episode_construction/test_development_live.py::test_independent_development_ignores_historical_unknown",
-        "tests/episode_construction/test_development_live.py::test_development_request_limit_bounds_gateway_retries"
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_001_cumulative_warning_does_not_limit_gateway_retries"
+      ]
+    },
+    {
+      "id": "EP12-PROFILE-001",
+      "problem": "Legacy Development overrides restored cumulative blocking in GatewayTransport and SQLite. Debug configurations separately restricted steps.",
+      "implementation": "Resolve one Development profile, convert cumulative settings into alerts, and use a development-scoped unlimited request ledger.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_001_cumulative_warning_does_not_limit_gateway_retries",
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_001_exceeds_all_four_old_caps_and_completes"
+      ]
+    },
+    {
+      "id": "EP12-PROFILE-002",
+      "problem": "The legacy fixed window and full output reservation rejected inputs that fit the verified provider route.",
+      "implementation": "Pin capacity to endpoint, alias and thinking mode. Size output against the assembled request. Fail explicitly on a truncated final.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_002_provider_bounds_and_output_reservation",
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_002_truncated_final_is_never_accepted"
+      ]
+    },
+    {
+      "id": "EP12-PROFILE-003",
+      "problem": "The historical timeout was short and a provider Retry-After beyond the local wait bound was ignored.",
+      "implementation": "Use the negotiated attempt deadline and retain one bounded recovery after an unknown send. Record and respect retry timing and provider-reported charges.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop",
+        "tests/episode_construction/test_development_live.py::test_ep12_gateway_001_http_status_controls_retries",
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_003_real_attempt_deadline_and_retry_limit",
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_003_retry_after_above_wait_budget_defers_instead_of_retrying"
+      ]
+    },
+    {
+      "id": "EP12-PROFILE-004",
+      "problem": "A shared runtime must continue to enforce each Production cap and retain the authorized historical configuration on continuations.",
+      "required_tests": [
+        "tests/episode_construction/test_finalization_budget.py::test_ep12_profile_004_production_caps_still_gate_dispatch",
+        "tests/episode_construction/test_pi_overlay_continuation.py::test_normalization_only_reuses_grant_and_exact_task_input"
+      ]
+    },
+    {
+      "id": "EP12-PROFILE-005",
+      "problem": "Visibility inherited capacity and timeout from an archived run and could accept a final answer after removing unread bodies.",
+      "implementation": "Resolve the current route profile. Inline complete authorized bodies when they fit and verify required page coverage before accepting a final.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_005_archive_limits_do_not_override_live_visibility",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete"
       ]
     },
     {

@@ -5,13 +5,18 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
 import openai
 import pytest
 
+from pancreatic_agent.contracts.pdac_v21.common import Usage
 from pancreatic_agent.episode_construction import live
+from pancreatic_agent.episode_construction.budget import DEFAULT_DEVELOPMENT_MODEL, EpisodeExecutionProfile
 from pancreatic_agent.episode_construction.runtime import digest
 from pancreatic_agent.sequential.model_gateway import (
     ProviderObservation, StaticProviderAdapter, UnifiedModelGateway,
@@ -86,7 +91,7 @@ def development_cli(tmp_path, monkeypatch, retry_delays):
     }]}))
     settings = SimpleNamespace(
         api_key="SYNTHETIC", chat_completions_url="https://example.invalid/v1/chat/completions",
-        thinking=None, model="synthetic-model",
+        thinking=None, model=DEFAULT_DEVELOPMENT_MODEL,
     )
     monkeypatch.setattr(cli, "load_boyu_settings", lambda **kwargs: settings)
     output = tmp_path / "experiments"
@@ -143,6 +148,11 @@ def test_independent_development_ignores_historical_unknown(development_cli, tmp
 def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli, monkeypatch, retry_delays):
     """The previous path stopped on either SDK exception and used a new loop per turn."""
     _, delivery, output = development_cli
+    settings = SimpleNamespace(
+        api_key="SYNTHETIC", chat_completions_url="https://apicz.boyuerichdata.com/v1/chat/completions",
+        thinking="disabled", model=DEFAULT_DEVELOPMENT_MODEL,
+    )
+    monkeypatch.setattr(cli, "load_boyu_settings", lambda **kwargs: settings)
     real_sdk = openai.AsyncOpenAI
     clients, loops, close_loops, bodies = [], [], [], []
     answers = [
@@ -169,7 +179,8 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
             "model": "synthetic-model",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": answer.raw_content},
                          "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 40, "completion_tokens": 5, "total_tokens": 45},
+            "usage": {"prompt_tokens": 40, "completion_tokens": 5, "total_tokens": 45,
+                      "cost": "0.00017", "currency": "USD"},
         })
 
     def sdk(**kwargs):
@@ -186,6 +197,12 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
     assert bodies[0] == bodies[1] == bodies[2] == bodies[3]
     assert len(bodies) == 8 and not answers
     experiment, = output.iterdir()
+    config = json.loads((experiment / "run_config.json").read_text())
+    assert config["execution_profile"] == "development"
+    assert config["budget"]["effective_request_tokens"] == 1_048_576
+    assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == 393_216
+    assert config["timeout_seconds"] == 1_800
+    assert config["http_max_attempts"] == 4
     result = json.loads((experiment / "result.json").read_text())
     calls = [json.loads(line) for line in (experiment / "calls.jsonl").read_text().splitlines()]
     assert result["completed_through"] == "episode-lifecycle"
@@ -200,6 +217,11 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
     assert first["unknown_outcome_attempts"] == [3]
     assert first["possible_duplicate_execution_or_billing"]
     assert first["usage"]["total_tokens"] == 45
+    assert first["provider_cost"]["amounts_by_currency"] == {"USD": "0.00017"}
+    assert first["provider_cost"]["status"] == "PARTIAL"
+    assert json.loads((experiment / "usage.json").read_text())["provider_cost"]["amounts_by_currency"] == {
+        "USD": "0.00085",
+    }
     assert all(not r["possible_duplicate_execution_or_billing"] for r in later)
     assert 2 <= retry_delays[0] <= 3 and 4 <= retry_delays[1] <= 5
     assert 8 <= retry_delays[2] <= 9
@@ -410,12 +432,117 @@ def test_development_reuse_separates_code_provenance_from_task_compatibility():
     assert not live._development_reuse_config_compatible(previous, current)
 
 
-def test_development_request_limit_bounds_gateway_retries(development_cli):
+def test_ep12_profile_001_cumulative_warning_does_not_limit_gateway_retries(development_cli):
     run, _, _ = development_cli
     retryable = ProviderObservation(status="PROVIDER_ERROR", error_code="SYNTHETIC_RATE_LIMIT", retryable=True)
-    for configured_limit in (1, 2):
-        out, adapter = run([retryable, observation([DISCOVERY])], "--stop-after", "discovery",
-                           "--max-requests", str(configured_limit),
-                           expected_status=2 if configured_limit == 1 else 0)
-        call = json.loads((out / "calls.jsonl").read_text())
-        assert len(adapter.calls) == len(call["attempts"]) == configured_limit
+    out, adapter = run([retryable, observation([DISCOVERY])], "--stop-after", "discovery",
+                       "--max-requests", "1")
+    call = json.loads((out / "calls.jsonl").read_text())
+    assert len(adapter.calls) == len(call["attempts"]) == 2
+    assert call["usage_warnings"] == [{"scope": "case", "metric": "supplier_requests",
+                                       "threshold": 1, "observed": 2}]
+
+
+def test_ep12_profile_001_exceeds_all_four_old_caps_and_completes(development_cli):
+    run, _, _ = development_cli
+    tool = ProviderObservation(status="SUCCESS", raw_content=json.dumps({
+        "tool_calls": [{"name": "read_source", "arguments": {"source_handle": "S0001"}}],
+    }))
+    usage = Usage(
+        status="REPORTED", prompt_tokens=12_000, completion_tokens=1_000, total_tokens=13_000)
+    replies = [replace(tool, usage=usage)] * 121 + [replace(observation([DISCOVERY]), usage=usage)]
+    out, adapter = run(replies, "--stop-after", "discovery")
+    config = json.loads((out / "run_config.json").read_text())
+    result = json.loads((out / "result.json").read_text())
+    actual = json.loads((out / "usage.json").read_text())
+    assert config["max_steps_per_turn"] is None
+    assert all(config["budget"][field] is None for field in live.CUMULATIVE_BUDGET_FIELDS)
+    with closing(sqlite3.connect(out / "runs.sqlite3")) as ledger:
+        assert ledger.execute("SELECT max_model_requests FROM runs").fetchone() == (0,)
+    assert len(adapter.calls) == actual["supplier_requests"] == 122
+    assert actual["reported_tokens"] == 1_586_000
+    assert result["completed_through"] == "discovery"
+    assert {warning["threshold"] for warning in actual["usage_warnings"]} == {40, 120, 500_000, 1_500_000}
+
+
+def test_ep12_profile_002_provider_bounds_and_output_reservation(development_cli, monkeypatch, tmp_path):
+    run, _, _ = development_cli
+    adapter = SimpleNamespace(base_url="https://apicz.boyuerichdata.com/v1", thinking="disabled")
+    with pytest.raises(ValueError, match="EFFECTIVE_WINDOW_EXCEEDS_PROVIDER_CAPACITY"):
+        EpisodeExecutionProfile.for_development(adapter, DEFAULT_DEVELOPMENT_MODEL, effective_request_tokens=1_048_577)
+    with pytest.raises(ValueError, match="MAX_OUTPUT_EXCEEDS_PROVIDER_CAPACITY"):
+        EpisodeExecutionProfile.for_development(adapter, DEFAULT_DEVELOPMENT_MODEL, max_output_tokens=393_217)
+    with pytest.raises(ValueError, match="EPISODE_PROVIDER_ROUTE_NOT_VERIFIED"):
+        EpisodeExecutionProfile.for_development(adapter, "unverified-alias")
+    with pytest.raises(ValueError, match="EPISODE_PROVIDER_ROUTE_NOT_VERIFIED"):
+        EpisodeExecutionProfile.for_development(
+            SimpleNamespace(base_url="https://other.invalid/v1", thinking="disabled"), DEFAULT_DEVELOPMENT_MODEL)
+
+    # Simulate a full prompt, including the skill and the tool descriptions.
+    overrides = tmp_path / "budget.json"
+    overrides.write_text(json.dumps({
+        "effective_request_tokens": 70_000, "max_output_tokens": 45_000,
+        "timeout_seconds": 500, "http_max_attempts": 2, "global_token_cap": 100,
+    }))
+    monkeypatch.setattr(live.TokenMeter, "measure", lambda self, messages: 90_000)
+    out, dispatched = run([observation([DISCOVERY])], "--budget-config", str(overrides), "--context-window", "100000",
+                          "--max-output-tokens", "50000", "--timeout-seconds", "700",
+                          "--stop-after", "discovery")
+    config = json.loads((out / "run_config.json").read_text())
+    request, = dispatched.calls
+    assert config["budget"]["max_output_tokens"] == 50_000
+    assert config["budget"]["global_token_cap"] is None
+    assert config["usage_warning_thresholds"]["global_token_cap"] == 100
+    assert config["http_max_attempts"] == 2
+    assert request.max_output_tokens == 8_000
+    assert config["task_input_token_limit"] == config["request_input_token_limit"] == 97_999
+    assert request.timeout_seconds == config["timeout_seconds"] == 700
+    artifact = json.loads(next((out / "requests").glob("*.request.json")).read_text())
+    assert artifact["request"]["max_output_tokens"] + artifact["estimated_input_tokens"] == 98_000
+
+    monkeypatch.setattr(live.TokenMeter, "measure", lambda self, messages: 98_000)
+    out, dispatched = run([], "--context-window", "100000", "--stop-after", "discovery", expected_status=2)
+    assert not dispatched.calls
+    failure = json.loads((out / "failure.json").read_text())
+    assert failure["error"] == "FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH"
+
+
+def test_ep12_profile_002_truncated_final_is_never_accepted(development_cli):
+    run, _, _ = development_cli
+    truncated = replace(observation([DISCOVERY]), finish_reason="length")
+    out, adapter = run([truncated], "--stop-after", "discovery", expected_status=2)
+    assert len(adapter.calls) == 1
+    assert not (out / "result.json").exists()
+    assert json.loads((out / "calls.jsonl").read_text())["error"] == "OUTPUT_TRUNCATED"
+
+
+def test_ep12_profile_003_real_attempt_deadline_and_retry_limit(development_cli, monkeypatch):
+    run, _, _ = development_cli
+
+    async def slow_once(adapter, request):
+        adapter.calls.append(request)
+        if len(adapter.calls) == 1:
+            await asyncio.sleep(1)
+        return observation([DISCOVERY])
+
+    monkeypatch.setattr(FixtureAdapter, "send_once", slow_once)
+    out, adapter = run([], "--timeout-seconds", "0.02", "--http-max-attempts", "2",
+                       "--stop-after", "discovery")
+    assert len(adapter.calls) == 2
+    assert json.loads((out / "run_config.json").read_text())["http_max_attempts"] == 2
+    call = json.loads((out / "calls.jsonl").read_text())
+    assert call["unknown_outcome_attempts"] == [1]
+    assert call["possible_duplicate_execution_or_billing"]
+    assert call["attempts"][0]["reason_code"] == "PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN"
+
+
+def test_ep12_profile_003_retry_after_above_wait_budget_defers_instead_of_retrying(development_cli, retry_delays):
+    run, _, _ = development_cli
+    request = httpx.Request("POST", "https://synthetic.invalid/v1/chat/completions")
+    limited = openai.APIStatusError("synthetic rate limit", response=httpx.Response(
+        429, request=request, headers={"retry-after": "120"}), body=None)
+    out, adapter = run([limited], "--stop-after", "discovery", expected_status=2)
+    assert len(adapter.calls) == 1 and not retry_delays
+    recorded = json.loads(next((out / "artifacts").glob("*-attempt-1/*/*.json")).read_text())
+    assert recorded["provider_retry_after_seconds"] == 120
+    assert recorded["retry_delay_seconds"] is None

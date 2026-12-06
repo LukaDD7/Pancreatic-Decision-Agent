@@ -51,7 +51,8 @@ def read_env_file(path: Path) -> dict[str, str]:
 
 
 def load_boyu_settings(repo: Path | None = None, *, environ=None,
-                       credential_file: Path | None = None) -> ModelAPISettings:
+                       credential_file: Path | None = None,
+                       default_model: str | None = None) -> ModelAPISettings:
     """Shared explicit Boyu profile for P2 and subsequent automation.
 
     Generic LLM_* callers retain their original explicit environment contract.
@@ -74,4 +75,4 @@ def load_boyu_settings(repo: Path | None = None, *, environ=None,
     parsed = urlsplit(base)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("Boyu endpoint must be HTTPS without credentials, query or fragment")
-    return ModelAPISettings(key, base, values.get("BOYU_MODEL", profile["model"]), profile.get("thinking"))
+    return ModelAPISettings(key, base, values.get("BOYU_MODEL", default_model or profile["model"]), profile.get("thinking"))

@@ -1,0 +1,34 @@
+[
+  {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "thinking": "disabled",
+    "model": "deepseek-v4.1-flash",
+    "context_tokens": 1048576,
+    "output_tokens": 393216,
+    "evidence": "DeepSeek /models specification and Boyu synthetic context and max_tokens probes, 2026-12-06"
+  },
+  {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "thinking": "disabled",
+    "model": "deepseek-v4-pro",
+    "context_tokens": 1048576,
+    "output_tokens": 393216,
+    "evidence": "DeepSeek /models specification and Boyu synthetic max_tokens probe, 2026-12-06"
+  },
+  {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "thinking": "disabled",
+    "model": "z-ai/glm-5.3",
+    "context_tokens": 1048576,
+    "output_tokens": 131072,
+    "evidence": "Z.ai model specification and Boyu synthetic max_tokens probe, 2026-12-06"
+  },
+  {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "thinking": "disabled",
+    "model": "kimi-k3",
+    "context_tokens": 1048576,
+    "output_tokens": 131072,
+    "evidence": "Moonshot combined-window specification and recommended output default, checked by Boyu synthetic max_tokens probe, 2026-12-06"
+  }
+]

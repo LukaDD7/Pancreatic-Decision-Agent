@@ -393,7 +393,7 @@ def test_normalization_only_reuses_grant_and_exact_task_input(tmp_path, monkeypa
     )])
     history = tmp_path / "history"
     base = LiveCase(alias=ALIAS, sources=[source], ingress=ingress, root=REPO_ROOT, out=history,
-                    repository=repository, gateway=UnifiedModelGateway(adapter, repository=repository),
+                    repository=repository, gateway=UnifiedModelGateway(adapter, repository=repository, max_attempts=1),
                     model="fixture", protocol="1.2", budget=budget, pilot_authorization=authorization)
     grant_id, scope = repository.current_run_authorization(base.run_id)
     binding = base.source_tools.binding

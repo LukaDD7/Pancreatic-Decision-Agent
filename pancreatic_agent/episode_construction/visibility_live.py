@@ -9,7 +9,6 @@ import json
 import traceback
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing
-from dataclasses import asdict
 from pathlib import Path
 from tempfile import mkdtemp
 from uuid import uuid4
@@ -28,11 +27,13 @@ from pancreatic_agent.sequential.persistence import (
 from scripts.cohort_construction.model_api import load_boyu_settings
 from scripts.cohort_construction.p2_checkpoint_harness.agent import Agent, Budget
 from scripts.cohort_construction.p2_checkpoint_harness.session import Session
-from scripts.cohort_construction.p2_checkpoint_harness.tokens import TokenMeter
 from scripts.cohort_construction.p2_checkpoint_harness.tools import ToolRegistry
 
 from .binding import BindingError, SourceBinding, assert_model_surface
-from .budget import EpisodeBudget
+from .budget import (
+    DEFAULT_DEVELOPMENT_MODEL, EpisodeExecutionProfile, add_development_options,
+    development_overrides,
+)
 from .episode_materialization import ObservationScope, materialize_episode
 from .evidence_visibility import (
     BODY,
@@ -41,10 +42,8 @@ from .evidence_visibility import (
     Checkpoint,
     CheckpointVisibility,
     VisibilityPool,
-    clinical_type,
     clock_window,
     clocks_with,
-    objective_spans,
 )
 from .live import (
     DEVELOPMENT_SCOPE,
@@ -347,6 +346,11 @@ reason 与 evidence 的实际原文范围必须一致。
 
 也可使用 list_sources 和 search_sources。
 
+标有 body_delivery=PAGED_FOR_CONTEXT 的来源必须用 read_source 读取完整正文。
+从 start=0 开始，按回执中的 next_start 继续读取，直到 next_start 为 null。
+在已指定逐字复核范围的任务中，标有 PAGED_ON_DEMAND 的来源可按取证需要读取。
+来源目录、搜索摘录或默认可见状态不能代替需要读取的正文。
+
 完成时返回：
 
 {"final":{"assertions":[...]}}
@@ -522,7 +526,7 @@ class VisibilitySourceTools(SourceTools):
         }
 
 
-def model_input(archive, state, tools, input_limit, focus=None, review_options=None):
+def model_input(archive, state, tools, fits, focus=None, review_options=None):
     cp = state.cp
     rows = [
         {
@@ -557,6 +561,8 @@ def model_input(archive, state, tools, input_limit, focus=None, review_options=N
 
     for row in rows:
         handle = row["source_handle"]
+        row["total_characters"] = len(archive.pool.sources[handle].text)
+        row["body_delivery"] = "INLINE" if "text" in row else "PAGED_ON_DEMAND"
         withheld = withheld_by_handle.get(handle, [])
 
         if handle not in released_handles:
@@ -613,56 +619,63 @@ def model_input(archive, state, tools, input_limit, focus=None, review_options=N
     for row in rows:
         if row["source_handle"] in refs:
             row["existing_evidence_refs"] = refs[row["source_handle"]]
-    coverage = "COMPLETE_DIRECTORY_NARRATIVE_AND_REPORT_BODIES_LAB_RESULT_EXCERPTS"
     anchor_handles = {row["source_handle"] for row in archive.anchor_context[cp.label]}
     if review_options:
         anchor_handles.update(row["source_handle"] for row in review_options.values())
-        for row in rows:
-            if row["source_handle"] not in anchor_handles:
-                row.pop("text")
-        coverage = "SCOPED_BODIES_AND_COMPLETE_DIRECTORY"
-    else:
-        for row in rows:
-            source = archive.pool.sources[row["source_handle"]]
-            if clinical_type(source) == "检验":
-                # Include the complete clinical result and all its original
-                # clocks inline. Registry fields remain available via read_source.
-                row.pop("text")
-                row["lab_result_excerpts"] = [
-                    [name, source.text[start:end]]
-                    for name, start, end in objective_spans(source)
-                ]
-    meter = TokenMeter()
-    if meter.measure_text(canonical(payload)) > input_limit:
-        # Complete directory remains visible. The existing read tools supply
-        # bodies on demand; no document is dropped to meet request capacity.
-        coverage = "COMPLETE_DIRECTORY_WITH_PAGED_BODIES"
+        payload["source_coverage"] = "SCOPED_BODIES_AND_COMPLETE_DIRECTORY"
         for row in rows:
             if row["source_handle"] not in anchor_handles:
                 row.pop("text", None)
-    payload["source_coverage"] = coverage
+                row["body_delivery"] = "PAGED_ON_DEMAND"
+    else:
+        payload["source_coverage"] = (
+            "COMPLETE_DIRECTORY_AND_BODIES" if all("text" in row for row in rows)
+            else "SCOPED_BODIES_AND_COMPLETE_DIRECTORY"
+        )
+    if not fits(payload):
+        payload["source_coverage"] = "COMPLETE_DIRECTORY_WITH_REQUIRED_PAGES"
+        for row in rows:
+            if row["source_handle"] not in anchor_handles and "text" in row:
+                del row["text"]
+                row["body_delivery"] = "PAGED_FOR_CONTEXT"
+        if not fits(payload):
+            for row in rows:
+                if "text" in row:
+                    del row["text"]
+                    row["body_delivery"] = "PAGED_FOR_CONTEXT"
+            if not fits(payload):
+                raise ValueError("VISIBILITY_DIRECTORY_EXCEEDS_PROVIDER_CONTEXT")
     assert_model_surface(payload)
     return payload
+
+
+def unread_required_sources(payload, coverage):
+    intervals = defaultdict(list)
+    for read in coverage:
+        if read["channel"] == "TOOL_READ":
+            intervals[read["source_handle"]].append((read["start"], read["end"]))
+    missing = []
+    for row in payload["sources"]:
+        if row["body_delivery"] != "PAGED_FOR_CONTEXT":
+            continue
+        end = 0
+        for start, stop in sorted(intervals[row["source_handle"]]):
+            if start > end:
+                break
+            end = max(end, stop)
+        if end < row["total_characters"]:
+            missing.append(row["source_handle"])
+    return missing
 
 
 def run_agent(
     archive, visibility, transport, out, limits, focus=None, review_options=None
 ):
     label = visibility.cp.label
-    registry = ToolRegistry()
+    profile = transport.execution
+    registry = ToolRegistry(max_batch=profile.max_tool_calls_per_step)
     tools = VisibilitySourceTools(archive.pool, limits)
     tools.install(registry)
-    prompt_tokens = TokenMeter().measure_text(
-        SYSTEM_PROMPT + canonical(registry.schemas())
-    )
-    payload = model_input(
-        archive,
-        visibility,
-        tools,
-        limits.request_input_tokens - prompt_tokens - 12,
-        focus,
-        review_options,
-    )
     transport.unit = label
     with Session(
         out / "sessions" / f"{label}.jsonl",
@@ -678,11 +691,22 @@ def run_agent(
             transport=transport,
             meter=transport.meter,
             budget=Budget(
-                max_requests=None, max_total_tokens=None, max_steps_per_turn=None
+                max_requests=limits.case_request_cap, max_total_tokens=limits.case_token_cap,
+                max_steps_per_turn=profile.max_steps_per_turn,
+                max_turns=profile.max_turns_per_agent,
             ),
             system_prompt=SYSTEM_PROMPT,
             compaction=None,
         )
+        base_messages = session.derive_messages()
+        schemas = registry.schemas()
+
+        def fits(payload):
+            wire = transport.wire_messages(
+                [*base_messages, {"role": "user", "content": canonical(payload)}], schemas)
+            return transport.meter.measure(wire) <= profile.request_input_tokens
+
+        payload = model_input(archive, visibility, tools, fits, focus, review_options)
         result = agent.act(canonical(payload))
         if result.ok and (
             set(result.final) != {"assertions"}
@@ -697,6 +721,9 @@ def run_agent(
         or not isinstance(result.final["assertions"], list)
     ):
         raise ValueError("VISIBILITY_AGENT_INCOMPLETE_FINAL:" + result.stop)
+    missing = unread_required_sources(payload, tools.coverage)
+    if missing:
+        raise ValueError("VISIBILITY_REQUIRED_SOURCE_PAGES_UNREAD:" + ",".join(missing))
     return result.final["assertions"], {
         "source_coverage": payload["source_coverage"],
         "explicit_reads": tools.coverage,
@@ -798,6 +825,7 @@ def run_case(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_development_options(parser)
     parser.add_argument(
         "--archive",
         required=True,
@@ -916,7 +944,8 @@ def main(argv=None):
         transport = limits = None
         repository = None
         if args.execute:
-            settings = load_boyu_settings(ROOT)
+            settings = load_boyu_settings(ROOT, default_model=DEFAULT_DEVELOPMENT_MODEL)
+            model = args.model or settings.model
             repository = stack.enter_context(
                 closing(
                     RunRepository(
@@ -933,40 +962,21 @@ def main(argv=None):
                 ),
             )
             stack.callback(lambda: runner.run(adapter.aclose()))
-            gateway = UnifiedModelGateway(
-                adapter, repository=repository, max_attempts=4
-            )
-            same_route = (
-                archive.config["model"] == settings.model
-                and archive.config["provider_profile"] == gateway.provider_profile
-            )
-            archived_budget = archive.config["budget"] if same_route else {}
-            limits = EpisodeBudget.for_development(
-                **{
-                    key: archived_budget[key]
-                    for key in (
-                        "effective_request_tokens",
-                        "max_output_tokens",
-                        "headroom_tokens",
-                    )
-                    if key in archived_budget
-                }
-            )
-            timeout = archive.config.get("timeout_seconds", 240.0)
+            profile = EpisodeExecutionProfile.for_development(adapter, model, **development_overrides(args))
+            limits = profile.budget
+            gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=profile.http_max_attempts)
             run_id = f"{EPISODE_DEVELOPMENT_BUDGET_ID}-visibility-{archive.alias}-{uuid4().hex}"
-            manifest.update(
-                {
-                    "provider": "boyu",
-                    "model": settings.model,
-                    "provider_profile": gateway.provider_profile,
-                    "run_id": run_id,
-                    "request_capacity": asdict(limits),
-                    "timeout_seconds": timeout,
-                    "prompt_sha256": digest(SYSTEM_PROMPT),
-                    "retry_attempts": gateway.max_attempts,
-                }
-            )
-            config_hash = digest(manifest)
+            config = {
+                **profile.run_config(),
+                "model": model,
+                "provider_profile": gateway.provider_profile,
+                "prompt_sha256": digest(SYSTEM_PROMPT),
+                "visibility_input_sha256": digest(manifest),
+                "run_id": run_id,
+            }
+            config_hash = digest(config)
+            save_json(out / "run_config.json", config, immutable=True)
+            manifest.update(provider="boyu", model=model, run_id=run_id, config_sha256=config_hash)
             repository.ensure_run(run_id, archive.alias, "D_evo", max_model_requests=0)
             ctx = InvocationContext(
                 patient_id=archive.alias,
@@ -994,7 +1004,7 @@ def main(argv=None):
             gateway.start_source_construction(
                 ctx,
                 scope,
-                settings.model,
+                model,
                 [CONTRACT],
                 config_hash,
                 authorized_by=DEVELOPMENT_SCOPE,
@@ -1005,13 +1015,11 @@ def main(argv=None):
                 ctx,
                 scope,
                 config_hash,
-                settings.model,
+                model,
                 out / "requests",
                 contract_prefix="EPISODE12",
                 request_prefix="EV02",
-                limits=limits,
-                development=True,
-                timeout_seconds=timeout,
+                execution=profile,
                 runner=runner,
             )
             transport.stage = STAGE
@@ -1030,7 +1038,8 @@ def main(argv=None):
             out / "run-summary.json",
             {
                 "checkpoints": summary,
-                "usage": usage_totals(repository) if repository else None,
+                "usage": usage_totals(repository, include_cost=True) if repository else None,
+                "usage_warnings": list(transport.usage_warnings.values()) if transport else [],
             },
             immutable=True,
         )

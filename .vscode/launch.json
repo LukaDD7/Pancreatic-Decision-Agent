@@ -43,8 +43,6 @@
         "--reuse-from", "${workspaceFolder}/private/episode-harness-dev/SCALE-01-eksmq80p",
         "--rerun-from", "domain-projection",
         "--stop-after", "cp-adjudication",
-        "--max-output-tokens", "40000",
-        "--timeout-seconds", "300",
         "--output", "${workspaceFolder}/private/episode-harness-dev"
       ]
     },
@@ -64,7 +62,6 @@
         "--reuse-from", "${workspaceFolder}/private/episode-harness-dev/SCALE-01-mfv7011z",
         "--rerun-from", "cp-adjudication",
         "--stop-after", "episode-lifecycle",
-        "--timeout-seconds", "300",
         "--output", "${workspaceFolder}/private/episode-harness-dev"
       ]
     },
@@ -83,9 +80,6 @@
         "--patient", "SCALE-01",
         "--model", "z-ai/glm-5.3",
         "--stop-after", "cp-adjudication",
-        "--max-output-tokens", "40000",
-        "--timeout-seconds", "300",
-        "--max-steps-per-turn", "24",
         "--output", "${workspaceFolder}/private/episode-harness-dev"
       ]
     }

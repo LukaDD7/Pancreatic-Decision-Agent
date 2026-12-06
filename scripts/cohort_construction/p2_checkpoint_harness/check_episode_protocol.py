@@ -112,7 +112,10 @@ def main(argv=None):
             ).rglob("SKILL.md")
         ),
         *sorted((root / "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.2").rglob("SKILL.md")),
+        *sorted((root / "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.2.1").rglob("*.md")),
         *sorted(p for p in (root / "configs/pdac_cp_normalization/v0.1").iterdir() if p.is_file()),
+        root / "config/episode_provider_capabilities.json",
+        root / ".vscode/launch.json",
         root / "tests/test_pdac_cp_normalization_contract_assets.py",
         root / "scripts/cohort_construction/p2_checkpoint_harness/run_episode_protocol.py",
         root / "scripts/cohort_construction/p2_checkpoint_harness/generate_episode_v12_contracts.py",
@@ -124,7 +127,11 @@ def main(argv=None):
         Path(__file__).resolve(),
         *sorted((root / "tests/episode_construction").glob("*.py")),
         *[root/p for p in ("pancreatic_agent/sequential/model_gateway.py","pancreatic_agent/sequential/persistence.py",
-            "scripts/cohort_construction/p2_checkpoint_harness/agent.py","scripts/cohort_construction/p2_checkpoint_harness/session.py")],
+            "scripts/cohort_construction/model_api.py", "scripts/cohort_construction/p2_checkpoint_harness/agent.py",
+            "scripts/cohort_construction/p2_checkpoint_harness/harness.py",
+            "scripts/cohort_construction/p2_checkpoint_harness/run_episode_continuation.py",
+            "scripts/cohort_construction/p2_checkpoint_harness/session.py",
+            "scripts/cohort_construction/p2_checkpoint_harness/regression_issue_map.json")],
     ]
     receipt = {
         "classification": "ENGINEERING",

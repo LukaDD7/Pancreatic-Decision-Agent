@@ -6,14 +6,16 @@ from contextlib import ExitStack, closing
 import fcntl
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
 from tempfile import mkdtemp
 import traceback
 
-from pancreatic_agent.episode_construction.budget import DEFAULT_EPISODE_BUDGET, EpisodeBudget
+from pancreatic_agent.episode_construction.budget import (
+    DEFAULT_DEVELOPMENT_MODEL, DEFAULT_EPISODE_BUDGET, EpisodeBudget, EpisodeExecutionProfile,
+    add_development_options, development_overrides,
+)
 from pancreatic_agent.episode_construction.live import (
     DEVELOPMENT_SCOPE, DEVELOPMENT_STAGES, PILOT_STOP_STAGES,
     EpisodePilotAuthorization, LiveCase, SourceTools, budget_envelope,
@@ -77,56 +79,45 @@ def finalization_plan(path, ledger_root):
 
 
 def run_development(args):
-    budget_options = json.loads(args.budget_config.read_text()) if args.budget_config else {}
-    for field, value in (
-        ("case_request_cap", args.max_requests),
-        ("case_token_cap", args.max_total_tokens),
-        ("effective_request_tokens", args.context_window),
-        ("max_output_tokens", args.max_output_tokens),
-    ):
-        if value is not None:
-            budget_options[field] = value
-    budget = EpisodeBudget.for_development(**budget_options)
-    settings = load_boyu_settings(repo=REPO_ROOT)
+    options = development_overrides(args)
+    settings = load_boyu_settings(repo=REPO_ROOT, default_model=DEFAULT_DEVELOPMENT_MODEL)
     model = args.model or settings.model
-    output_root = args.output.expanduser().resolve()
-    output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    output = Path(mkdtemp(prefix=args.patient + "-", dir=output_root))
-    print("Experiment", output, flush=True)
-
-    delivery = args.package.expanduser().resolve() / "annex" / args.patient / "aliased_sources.json"
-    alias, sources, ingress = prepare_sources(
-        delivery, output, authorization_basis=DEVELOPMENT_SCOPE, expected_alias=args.patient,
-    )
     with ExitStack() as stack:
         runner = stack.enter_context(asyncio.Runner())
-        repository = stack.enter_context(closing(
-            RunRepository(output / "runs.sqlite3", ArtifactRepository(output / "artifacts"))
-        ))
         adapter = OpenAISDKAdapter(
             api_key=settings.api_key,
             base_url=settings.chat_completions_url.removesuffix("/chat/completions"),
             thinking=settings.thinking,
         )
         stack.callback(lambda: runner.run(adapter.aclose()))
-        gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=4)
+        profile = EpisodeExecutionProfile.for_development(adapter, model, **options)
+        output_root = args.output.expanduser().resolve()
+        output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output = Path(mkdtemp(prefix=args.patient + "-", dir=output_root))
+        print("Experiment", output, flush=True)
+        delivery = args.package.expanduser().resolve() / "annex" / args.patient / "aliased_sources.json"
+        alias, sources, ingress = prepare_sources(
+            delivery, output, authorization_basis=DEVELOPMENT_SCOPE, expected_alias=args.patient,
+        )
+        repository = stack.enter_context(closing(
+            RunRepository(output / "runs.sqlite3", ArtifactRepository(output / "artifacts"))
+        ))
+        gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=profile.http_max_attempts)
         case = None
         try:
             enable_transition = args.enable_transition or "transition" in (args.stop_after, args.rerun_from)
             case = LiveCase(
                 alias=alias, sources=sources, ingress=ingress, root=REPO_ROOT, out=output,
                 repository=repository, gateway=gateway, model=model, protocol="1.2",
-                development=True, budget=budget, enable_transition_analysis=enable_transition,
-                reuse_from=args.reuse_from, rerun_from=args.rerun_from,
-                timeout_seconds=args.timeout_seconds or 240.0,
-                max_steps_per_turn=args.max_steps_per_turn, runner=runner,
+                execution=profile, enable_transition_analysis=enable_transition,
+                reuse_from=args.reuse_from, rerun_from=args.rerun_from, runner=runner,
             )
             stack.callback(case.harness.close)
             result = case.run(stop_after=args.stop_after)
             print(alias, "COMPLETED", result["completed_through"], flush=True)
             return 0
         except (Exception, KeyboardInterrupt) as exc:
-            usage = case.usage() if case else usage_totals(repository)
+            usage = case.usage(include_cost=True) if case else usage_totals(repository, include_cost=True)
             save_json(output / "failure.json", {
                 "run_id": case.run_id if case else None, "error_type": type(exc).__name__,
                 "error": str(exc), "traceback": traceback.format_exc(), "usage": usage,
@@ -147,14 +138,9 @@ def main(argv=None):
                         help="Aliased delivery root (or PDAC_EPISODE_PACKAGE in the environment or .env.local)")
     parser.add_argument("--output", type=Path, required=True,
                         help="In development, a fresh experiment directory is created here")
-    parser.add_argument("--model", help="Use this model on the configured Boyu route")
-    parser.add_argument("--context-window", type=int, help="Context window of the selected model in tokens")
-    parser.add_argument("--max-output-tokens", type=int, help="Maximum generated tokens per request")
-    parser.add_argument("--timeout-seconds", type=float, help="HTTP timeout per attempt (default: 240)")
-    parser.add_argument("--max-steps-per-turn", type=int,
-                        help="Optional development tool-step cap per Agent turn (default: 12)")
-    parser.add_argument("--max-total-tokens", type=int, help="Optional cumulative token cap for this experiment")
-    parser.add_argument("--max-requests", type=int, help="Optional HTTP attempt cap for this experiment")
+    parser.add_argument("--profile", choices=("development", "production"),
+                        help="Development by default. Production runs the historical Pilot.")
+    add_development_options(parser)
     parser.add_argument("--enable-transition", action="store_true", help="Include Transition analysis")
     parser.add_argument("--reuse-from", type=Path, help="Read compatible completed stages from this development experiment")
     stages = (*DEVELOPMENT_STAGES, "normalization")
@@ -167,14 +153,18 @@ def main(argv=None):
     parser.add_argument('--protocol',choices=['1.1','1.2'],help='Historical Pilot protocol (default: 1.1)')
     parser.add_argument('--pilot-authorization-file',type=Path,
         help='Private v1.2 run authorization for selected delivery hashes and the existing pilot ledger')
-    parser.add_argument('--budget-config',type=Path,
-        help='Optional JSON EpisodeBudget overrides, including Discovery and candidate batch sizes')
     args = parser.parse_args(argv)
     if args.stop_after == "normalization":
         args.stop_after = "domain-projection"
     if args.rerun_from == "normalization":
         args.rerun_from = "domain-projection"
-    if args.patient:
+    pilot_options = args.resume or args.pilot_authorization_file or args.selection_file or args.protocol == "1.1"
+    # Retain explicitly selected historical commands used before --profile.
+    profile = args.profile or ("production" if not args.patient and (pilot_options or args.execute or args.protocol)
+                               else "development")
+    if profile == "development":
+        if not args.patient:
+            parser.error("--patient is required for Development")
         if args.resume or args.pilot_authorization_file or args.selection_file or args.protocol == "1.1":
             parser.error("Historical Pilot options cannot be combined with --patient")
         if args.package is None:
@@ -184,20 +174,17 @@ def main(argv=None):
             if not package:
                 parser.error("--package or PDAC_EPISODE_PACKAGE is required")
             args.package = Path(package)
-        if args.timeout_seconds is not None and (
-            not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0
-        ):
-            parser.error("--timeout-seconds must be positive and finite")
-        if args.max_steps_per_turn is not None and args.max_steps_per_turn < 1:
-            parser.error("--max-steps-per-turn must be positive")
         return run_development(args)
+    if args.patient:
+        parser.error("Production uses the historical Pilot scope")
     if args.package is None:
         parser.error("--package is required for the historical Pilot")
     if args.stop_after is not None and args.stop_after not in PILOT_STOP_STAGES:
         parser.error("Unsupported historical Pilot stop stage")
     if args.enable_transition or any(value is not None for value in (
         args.model, args.context_window, args.max_output_tokens, args.timeout_seconds,
-        args.max_steps_per_turn, args.max_total_tokens, args.max_requests, args.reuse_from, args.rerun_from,
+        args.max_steps_per_turn, args.http_max_attempts, args.case_token_cap, args.case_request_cap,
+        args.reuse_from, args.rerun_from,
     )):
         parser.error("Development options require --patient")
     return run_pilot(args)
@@ -288,7 +275,7 @@ def run_pilot(args):
                     save_json(output/'pilot_progress.json',{'cases':outcomes,'global_usage':usage_totals(repository),
                         'budget_envelope':budget_envelope(repository)})
         finally:
-            save_json(output/'pilot_usage.json',usage_totals(repository));repository.close()
+            save_json(output/'pilot_usage.json',usage_totals(repository, include_cost=True));repository.close()
         return 0 if len(outcomes)==len(aliases) and all(r['status']==completion_status for r in outcomes) else 2
 
 

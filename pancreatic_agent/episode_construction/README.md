@@ -19,11 +19,11 @@
 {"observation_id":"development-window","start":"2020-01-01","end":"2020-02-01"}
 ```
 
-省略 `--execute` 可离线物化默认状态。省略 `--observation-scope` 时只计算 CP 可见性。用 `--checkpoint` 可选取一个或多个 CP。`--focus` 对一个 CP 指定临床复核问题。`--focus-quotes` 还可提供由 `source_handle`、`quote` 和可选 `occurrence` 组成的数组；程序先逐字绑定，范围之外的返回项单独退回。运行记录区分 `AUTONOMOUS`、`FOCUS`、`FOCUS_QUOTES` 和 `DEFAULT_ONLY`。真实调用沿用 Boyu 设置、授权台账及单请求的供应商上下文、响应和超时配置。开发执行使用无累计 Steps、请求数或 Token 限额的 Agent，关闭通用 Compaction。
+省略 `--execute` 可离线物化默认状态。省略 `--observation-scope` 时只计算 CP 可见性。用 `--checkpoint` 可选取一个或多个 CP。`--focus` 为一个 CP 指定临床复核问题。`--focus-quotes` 接受由 `source_handle`、`quote` 和可选 `occurrence` 组成的数组。程序先逐字绑定，并单独退回范围之外的返回项。运行记录区分 `AUTONOMOUS`、`FOCUS`、`FOCUS_QUOTES` 和 `DEFAULT_ONLY`。模型执行采用当前 Development Profile。容量允许时，程序把许可正文直接放进请求。若容量要求改为分页，程序核对必读页实际交付范围，未覆盖时记录 `FAILED_DEFAULTS_RETAINED`。
 
 | 产物 | 用途 |
 | --- | --- |
-| `run-manifest.json`、`run-summary.json` | 归档文件、实现和提示哈希，调用方式、进度与用量 |
+| `run-manifest.json`、`run_config.json`、`run-summary.json` | 归档和实现绑定、生效配置、调用进度及用量。启用模型时写入 `run_config.json` |
 | `research/source-inventory.json` | 来源版本、全部原始时钟、完全相同的正文与时钟分组 |
 | `research/CPxx/default-state.json`、`default-memory.json` | 同一 CP 的默认时间代理和后台初始投影 |
 | `research/CPxx/evidence-state.json` | 默认与有效状态、逐项回执、实测支持时差、未解决范围与原文溯源 |
@@ -53,7 +53,7 @@ VSCode 在项目根目录启动模块 `pancreatic_agent.episode_construction.vis
 
 以下命令供旧版 Normalization、Lifecycle 和 Transition 实验复查。历史 Pilot 及既有归档保持原状。需要重新建立 V6 归档时，使用包含 V6 Construction 的本地开发环境，设置 `PDAC_CP_CONSTRUCTION_EXPERIMENT=1` 后运行 Discovery 与 CP Construction。验证协议适用于以 V6 归档接续的 V0.2 路径。
 
-在开发工作树根目录执行以下命令。本地 `.venv` 指向已验证的 Python 3.11 环境，`.env.local` 中的 `PDAC_EPISODE_PACKAGE` 指向已交付的脱敏病例包。可用 `--package` 指定另一份获准的交付包。模型默认从现有 Boyu 设置读取，可通过 `--model` 指定同一服务中的模型。
+在开发工作树根目录执行以下命令。本地 `.venv` 指向已验证的 Python 3.11 环境，`.env.local` 中的 `PDAC_EPISODE_PACKAGE` 指向已交付的脱敏病例包。可用 `--package` 指定另一份获准的交付包。Development Profile 默认使用 Boyu 的 `deepseek-v4.1-flash`，可用 `BOYU_MODEL`、`--model` 依次覆盖。模型、端点和 thinking 模式以能力表绑定。[能力表](../../config/episode_provider_capabilities.json)
 
 ```bash
 PYTHONPATH="$PWD" .venv/bin/python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_live \
@@ -75,7 +75,7 @@ PYTHONPATH="$PWD" .venv/bin/python -m scripts.cohort_construction.p2_checkpoint_
 
 修改 Skill、Prompt、Schema 或 Runtime 后，重跑第一条命令即可启动独立实验。提供 `--reuse-from` 时，程序检查开发实验的任务输入、Skill、Prompt、Schema、来源和配置，并记录复用任务及原始请求和响应的位置。不兼容的阶段会重新执行。用 `--stop-after source-preparation` 可只检查来源准备。Source Inventory、时间资格模型评估和材料提议可作为额外停止阶段。指定 `--enable-transition` 或 `--stop-after transition` 可运行 Transition。
 
-累计上限默认留空。可用 `--max-requests`、`--max-total-tokens` 为本次实验设置限制。单次请求保留上下文窗口、输出和超时限制，可用 `--context-window`、`--max-output-tokens`、`--timeout-seconds` 调整；开发实验可用 `--max-steps-per-turn` 显式放宽单轮工具步数。网关对可重试的供应商错误最多再试一次。外部调用结果未知时，本次运行保留日志和已完成产物，未知用量记为 `null`。
+Development 对病例和当前 SQLite 台账的累计请求数、tokens 记录用量并发出告警。原有 `--max-requests` 和 `--max-total-tokens` 现为 `--warn-case-requests` 和 `--warn-case-tokens` 的别名。默认单轮模型步骤不限，单次 HTTP 尝试限时 1,800 秒，每个逻辑请求最多 4 次尝试。根据实际组装后的消息估算输入，输出额度取已验证上限与上下文剩余空间中的较小值。供应商响应中没有明确金额和币种时，费用状态为 `UNKNOWN`。配置覆盖及回执说明见 [执行预算审计](../../docs/episode-v1.2/episode-execution-profiles-20261206.md)。
 
 在 VSCode 打开开发工作树，选择 **PDAC Episode · SCALE-01 到 Lifecycle** 或 **PDAC Episode · SCALE-01 到 CP（Boyu GLM-5.3）**。先在 `GatewayTransport.complete` 调用 `gateway.invoke` 的一行打断点，按 F5 后可展开 `wire_messages`。仅检查 Discovery 首个批次时，使用条件 `self.stage == "discovery" and self.unit == "001"`。[launch.json](../../.vscode/launch.json)
 
@@ -120,11 +120,13 @@ PYTHONPATH="$PWD" .venv/bin/python -m scripts.cohort_construction.p2_checkpoint_
 
 ```bash
 python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_live \
+  --profile production \
   --package /absolute/path/authorized_deidentified_package \
   --output /absolute/path/new_private_pilot \
   --selection-file /absolute/path/private_selection.json
 
 python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_live \
+  --profile production \
   --package /absolute/path/authorized_deidentified_package \
   --output /absolute/path/new_private_pilot --execute
 ```

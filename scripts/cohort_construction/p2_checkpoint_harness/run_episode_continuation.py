@@ -18,6 +18,7 @@ from pancreatic_agent.episode_construction.live import (
     translate,
     usage_totals,
 )
+from pancreatic_agent.episode_construction.budget import EpisodeExecutionProfile
 from pancreatic_agent.episode_construction.normalization import (
     CPNormalizationV12,
     FinalizationRegistry,
@@ -313,6 +314,7 @@ def run_normalization(state, overlay, runtime, approval_path, adapter, model, re
         "run_id": RUN_ID, "original_experiment_binding": overlay.document["baseline"],
         "pi_approval_receipt_file_sha256": approval_sha, "runtime_revision": runtime.revision,
         "historical_tasks": state.receipt["tasks"], "transition_status": "DISABLED_OPTIONAL",
+        "execution_profile": EpisodeExecutionProfile.for_production(state.budget).run_config(),
     }
     manifest_path = out / "continuation_manifest.json"
     write_once(manifest_path, json_bytes(manifest))
@@ -322,7 +324,7 @@ def run_normalization(state, overlay, runtime, approval_path, adapter, model, re
         case = NormalizationOnlyCase(
             alias=ALIAS, sources=state.sources, ingress=state.ingress, root=repo, out=out,
             repository=repository, gateway=gateway, model=model, resume=True, protocol="1.2",
-            budget=state.budget, pilot_authorization=state.authorization,
+            budget=state.budget, pilot_authorization=state.authorization, retained_run_config=state.config,
         )
         try:
             require(case.run_id == RUN_ID and case.config_hash == state.receipt["config_sha256"],

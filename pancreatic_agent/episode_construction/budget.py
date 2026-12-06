@@ -1,10 +1,17 @@
-"""Budget settings for Episode Construction's existing Harness and Gateway."""
-from dataclasses import InitVar, dataclass, fields
+"""Resolve the Episode runtime's provider capacity and execution policy once."""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import InitVar, asdict, dataclass, field, fields
+from pathlib import Path
 
 
 BASELINE_REQUEST_TOKENS = 131_072
 LEGACY_STAGE_INPUT_TOKENS = 100_000
 ORIGINAL_CASE_TOKEN_CAP = 500_000
+DEFAULT_DEVELOPMENT_MODEL = "deepseek-v4.1-flash"
+PROVIDER_CAPABILITIES_PATH = Path(__file__).resolve().parents[2] / "config/episode_provider_capabilities.json"
 CUMULATIVE_BUDGET_FIELDS = (
     "case_request_cap", "case_token_cap", "global_request_cap", "global_token_cap",
 )
@@ -44,7 +51,9 @@ class EpisodeBudget:
                 continue
             if type(value) is not int or value < 1:
                 raise ValueError(f"EPISODE_BUDGET_REQUIRES_POSITIVE_INTEGER:{field.name}")
-        if self.request_input_tokens <= 0:
+        input_tokens = (self.effective_request_tokens - self.headroom_tokens - 1
+                        if development else self.request_input_tokens)
+        if input_tokens <= 0:
             raise ValueError("EPISODE_BUDGET_REQUIRES_POSITIVE_INPUT_WINDOW")
         if not development and self.case_token_cap > ORIGINAL_CASE_TOKEN_CAP:
             # Prior unknown usage is reserved at this ceiling across revisions.
@@ -66,32 +75,185 @@ class EpisodeBudget:
     def request_input_tokens(self):
         return self.effective_request_tokens - self.max_output_tokens - self.headroom_tokens
 
-    @property
-    def single_run_request_cap(self):
-        return min((cap for cap in (self.case_request_cap, self.global_request_cap)
-                    if cap is not None), default=None)
-
-    @property
-    def single_run_token_cap(self):
-        return min((cap for cap in (self.case_token_cap, self.global_token_cap)
-                    if cap is not None), default=None)
-
     def validate_provider(self, provider_profile: str, model: str):
         if self.provider_max_context_tokens is not None and (
             self.provider_profile != provider_profile or self.provider_model != model
         ):
             raise ValueError("PROVIDER_CONTEXT_CAPACITY_PROFILE_MISMATCH")
 
-    @classmethod
-    def for_development(cls, **overrides):
-        values = dict.fromkeys(CUMULATIVE_BUDGET_FIELDS)
-
-        values.update({
-            "max_output_tokens": 80_000,
-        })
-
-        values.update(overrides)
-        return cls(**values, development=True)
-
-
 DEFAULT_EPISODE_BUDGET = EpisodeBudget()
+
+
+def _route(adapter):
+    adapter = getattr(adapter, "adapter", adapter)
+    if getattr(adapter, "offline_fixture", False) is True:
+        return "offline-fixture", None
+    return str(getattr(adapter, "base_url", "")).rstrip("/"), getattr(adapter, "thinking", None)
+
+
+@dataclass(frozen=True)
+class ProviderCapacity:
+    endpoint: str
+    thinking: str | None
+    model: str
+    context_tokens: int
+    output_tokens: int
+    evidence: str
+
+    def __post_init__(self):
+        if (type(self.context_tokens) is not int or type(self.output_tokens) is not int
+                or not 0 < self.output_tokens <= self.context_tokens or not self.evidence):
+            raise ValueError("INVALID_PROVIDER_CAPACITY")
+
+    @classmethod
+    def for_route(cls, adapter, model):
+        endpoint, thinking = _route(adapter)
+        if endpoint == "offline-fixture":
+            return cls(endpoint, thinking, model, 1_048_576, 393_216, "SYNTHETIC_CONTROL_ONLY")
+        rows = json.loads(PROVIDER_CAPABILITIES_PATH.read_text(encoding="utf-8"))
+        for row in rows:
+            if (row["endpoint"], row["thinking"], row["model"]) == (endpoint, thinking, model):
+                return cls(**row)
+        raise ValueError(f"EPISODE_PROVIDER_ROUTE_NOT_VERIFIED:{model}")
+
+
+@dataclass(frozen=True)
+class EpisodeExecutionProfile:
+    name: str
+    budget: EpisodeBudget
+    timeout_seconds: float
+    http_max_attempts: int
+    max_steps_per_turn: int | None
+    provider_capacity: ProviderCapacity | None = None
+    usage_warning_thresholds: dict[str, int | None] = field(default_factory=dict)
+    max_turns_per_agent = 12
+    max_tool_calls_per_step = 16
+
+    def __post_init__(self):
+        if self.name not in {"development", "production"}:
+            raise ValueError("UNKNOWN_EPISODE_EXECUTION_PROFILE")
+        if (type(self.timeout_seconds) not in {int, float}
+                or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0):
+            raise ValueError("INVALID_MODEL_REQUEST_TIMEOUT")
+        if type(self.http_max_attempts) is not int or self.http_max_attempts < 1:
+            raise ValueError("INVALID_HTTP_ATTEMPT_CAP")
+        if self.max_steps_per_turn is not None and (
+            type(self.max_steps_per_turn) is not int or self.max_steps_per_turn < 1
+        ):
+            raise ValueError("INVALID_AGENT_STEP_CAP")
+        if self.development:
+            if any(getattr(self.budget, key) is not None for key in CUMULATIVE_BUDGET_FIELDS):
+                raise ValueError("DEVELOPMENT_CUMULATIVE_CAPS_MUST_BE_UNSET")
+            if self.provider_capacity is None:
+                raise ValueError("PROVIDER_CONTEXT_CAPACITY_REQUIRED")
+            if self.budget.effective_request_tokens > self.provider_capacity.context_tokens:
+                raise ValueError("EFFECTIVE_WINDOW_EXCEEDS_PROVIDER_CAPACITY")
+            if self.budget.max_output_tokens > self.provider_capacity.output_tokens:
+                raise ValueError("MAX_OUTPUT_EXCEEDS_PROVIDER_CAPACITY")
+        elif any(getattr(self.budget, key) is None for key in CUMULATIVE_BUDGET_FIELDS):
+            raise ValueError("PRODUCTION_CUMULATIVE_CAPS_REQUIRED")
+
+    @property
+    def development(self):
+        return self.name == "development"
+
+    @classmethod
+    def for_development(cls, adapter, model, **overrides):
+        capacity = ProviderCapacity.for_route(adapter, model)
+        # Old cumulative settings now supply alerts. They are never passed to a
+        # gate, including when read from an existing --budget-config.
+        warnings = {
+            key: overrides.pop(key, getattr(DEFAULT_EPISODE_BUDGET, key))
+            for key in CUMULATIVE_BUDGET_FIELDS
+        }
+        for key, value in warnings.items():
+            if value is not None and (type(value) is not int or value < 1):
+                raise ValueError(f"INVALID_USAGE_WARNING_THRESHOLD:{key}")
+        timeout = overrides.pop("timeout_seconds", 1_800.0)
+        attempts = overrides.pop("http_max_attempts", 4)
+        steps = overrides.pop("max_steps_per_turn", None)
+        effective = overrides.pop("effective_request_tokens", capacity.context_tokens)
+        output = overrides.pop("max_output_tokens", capacity.output_tokens)
+        budget = EpisodeBudget(
+            **dict.fromkeys(CUMULATIVE_BUDGET_FIELDS),
+            effective_request_tokens=effective, max_output_tokens=output,
+            development=True, **overrides,
+        )
+        return cls("development", budget, timeout, attempts, steps, capacity, warnings)
+
+    @classmethod
+    def for_production(cls, budget=DEFAULT_EPISODE_BUDGET, *, http_max_attempts=1):
+        return cls("production", budget, 240.0, http_max_attempts, 12)
+
+    @property
+    def request_input_tokens(self):
+        if self.development:
+            # The exact assembled request determines the output reservation.
+            # Keep one token for the smallest legal completion.
+            return self.budget.effective_request_tokens - self.budget.headroom_tokens - 1
+        return self.budget.request_input_tokens
+
+    def output_tokens_for(self, estimated_input_tokens):
+        if self.development:
+            return min(self.budget.max_output_tokens, self.request_input_tokens + 1 - estimated_input_tokens)
+        return self.budget.max_output_tokens
+
+    def validate_gateway(self, gateway, model):
+        self.budget.validate_provider(gateway.provider_profile, model)
+        if self.http_max_attempts != gateway.max_attempts:
+            raise ValueError("EPISODE_GATEWAY_RETRY_CONFIG_MISMATCH")
+        if self.provider_capacity is not None:
+            expected = (self.provider_capacity.endpoint, self.provider_capacity.thinking, self.provider_capacity.model)
+            if (*_route(gateway.adapter), model) != expected:
+                raise ValueError("PROVIDER_CONTEXT_CAPACITY_PROFILE_MISMATCH")
+
+    def run_config(self, *, task_input_token_limit=None):
+        return {
+            "execution_profile": self.name,
+            "budget": asdict(self.budget),
+            "task_input_token_limit": (self.request_input_tokens if task_input_token_limit is None
+                                       else task_input_token_limit),
+            "request_input_token_limit": self.request_input_tokens,
+            "request_output_policy": ("REMAINING_CONTEXT_UP_TO_CONFIGURED_MAX" if self.development
+                                      else "FIXED_OUTPUT_RESERVATION"),
+            "provider_capacity": asdict(self.provider_capacity) if self.provider_capacity else None,
+            "timeout_seconds": self.timeout_seconds,
+            "timeout_policy": "SDK_AND_ATTEMPT_WALL_TIME" if self.development else "SDK",
+            "http_max_attempts": self.http_max_attempts,
+            "max_steps_per_turn": self.max_steps_per_turn,
+            "max_turns_per_agent": self.max_turns_per_agent,
+            "max_tool_calls_per_step": self.max_tool_calls_per_step,
+            "agent_compaction": False,
+            "inline_tool_spill": False,
+            "usage_warning_thresholds": dict(self.usage_warning_thresholds),
+        }
+
+
+def add_development_options(parser):
+    parser.add_argument("--model", help="Verified model alias on the configured Boyu endpoint")
+    parser.add_argument("--context-window", type=int, help="Override the verified context window for this experiment")
+    parser.add_argument("--max-output-tokens", type=int, help="Override the verified output limit for this experiment")
+    parser.add_argument("--timeout-seconds", type=float, help="HTTP attempt deadline in seconds (default: 1800)")
+    parser.add_argument("--http-max-attempts", type=int, help="Maximum HTTP attempts per request (default: 4)")
+    parser.add_argument("--max-steps-per-turn", type=int, help="Optional Agent step cap for this experiment")
+    parser.add_argument("--warn-case-requests", "--max-requests", dest="case_request_cap", type=int,
+                        help="Report when this case reaches this many HTTP attempts")
+    parser.add_argument("--warn-case-tokens", "--max-total-tokens", dest="case_token_cap", type=int,
+                        help="Report when this case reaches this many provider-reported tokens")
+    parser.add_argument("--budget-config", type=Path, help="JSON overrides for the selected execution profile")
+
+
+def development_overrides(args):
+    values = json.loads(args.budget_config.read_text(encoding="utf-8")) if args.budget_config else {}
+    values.update({
+        field: value for field, value in (
+            ("effective_request_tokens", args.context_window),
+            ("max_output_tokens", args.max_output_tokens),
+            ("timeout_seconds", args.timeout_seconds),
+            ("http_max_attempts", args.http_max_attempts),
+            ("max_steps_per_turn", args.max_steps_per_turn),
+            ("case_request_cap", args.case_request_cap),
+            ("case_token_cap", args.case_token_cap),
+        ) if value is not None
+    })
+    return values

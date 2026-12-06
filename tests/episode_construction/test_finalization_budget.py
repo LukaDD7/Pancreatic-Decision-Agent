@@ -127,3 +127,30 @@ def test_configured_source_sizes_use_characters_and_preserve_exact_pages():
     assert tools.read("S0001")["text"] == source.text[:3]
     with pytest.raises(ToolError, match="INVALID_SOURCE_PAGE"):
         tools.read("S0001", length=4)
+
+
+@pytest.mark.parametrize("field,limit,reason", [
+    ("case_request_cap", 1, "SUPPLIER_REQUEST_CAP"),
+    ("global_request_cap", 1, "SUPPLIER_REQUEST_CAP"),
+    ("case_token_cap", 10_050, "TOKEN_RESERVATION_CAP"),
+    ("global_token_cap", 10_050, "TOKEN_RESERVATION_CAP"),
+])
+def test_ep12_profile_004_production_caps_still_gate_dispatch(tmp_path, field, limit, reason):
+    repository, gateway, _, context, scope, adapter = stack(tmp_path, [observation(), observation()])
+    try:
+        budget = replace(live.DEFAULT_EPISODE_BUDGET, **{field: limit})
+        transport = live.GatewayTransport(
+            gateway, context, scope, "cfg", "test", tmp_path / "production", limits=budget,
+        )
+        transport.stage, transport.unit = "discovery", "1"
+        transport.complete([{"role": "user", "content": "same width 1"}])
+        with pytest.raises(live.PilotBudgetStop, match=reason):
+            transport.complete([{"role": "user", "content": "same width 2"}])
+        assert len(adapter.calls) == 1
+        profile = transport.execution.run_config()
+        assert profile["execution_profile"] == "production"
+        assert profile["budget"][field] == limit
+        assert profile["timeout_seconds"] == adapter.calls[0].timeout_seconds == 240
+        assert profile["max_steps_per_turn"] == 12
+    finally:
+        repository.close()

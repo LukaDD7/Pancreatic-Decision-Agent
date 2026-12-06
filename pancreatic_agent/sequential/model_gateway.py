@@ -9,6 +9,7 @@ import time
 from contextvars import ContextVar
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
@@ -46,6 +47,7 @@ class ProviderObservation:
     http_request_id: str | None = None
     response_model: str | None = None
     retry_after_seconds: float | None = None
+    provider_cost: dict[str, str] | None = None
 
 
 class ProviderAdapter(Protocol):
@@ -116,7 +118,25 @@ def _retry_after(response: httpx.Response) -> float | None:
             seconds = parsedate_to_datetime(value).timestamp() - time.time()
         except (ValueError, OverflowError):
             return None
-    return seconds if math.isfinite(seconds) and 0 < seconds <= 60 else None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def _reported_cost(response, usage):
+    """Keep monetary amounts returned by the provider with an explicit currency."""
+    for record, source in ((usage, "usage.cost"), (response, "response.cost")):
+        amount = getattr(record, "cost", None)
+        currency = getattr(record, "currency", None) or getattr(response, "currency", None)
+        if (type(amount) not in {int, float, str} or len(str(amount)) > 32
+                or not isinstance(currency, str) or len(currency) != 3
+                or not currency.isascii() or not currency.isalpha()):
+            continue
+        try:
+            value = Decimal(str(amount))
+        except InvalidOperation:
+            continue
+        if value.is_finite() and 0 <= value <= 1_000_000_000 and value.as_tuple().exponent >= -18:
+            return {"amount": str(value), "currency": currency.upper(), "source": source}
+    return None
 
 
 class UnifiedModelGateway:
@@ -209,8 +229,8 @@ class UnifiedModelGateway:
         if (context.model_dump(mode="json") not in (scope["context"], scope.get("comparison")) or scope["provider_profile"] != self.provider_profile
                 or scope["model"] != request.model or request.output_contract not in scope["contracts"]):
             raise BindingMismatch("RUN_AUTHORIZATION_SCOPE_MISMATCH")
-        development = (scope["purpose"] == "SOURCE_CONSTRUCTION_RETROSPECTIVE"
-                       and context.budget_id == EPISODE_DEVELOPMENT_BUDGET_ID)
+        source_construction = scope["purpose"] == "SOURCE_CONSTRUCTION_RETROSPECTIVE"
+        development = source_construction and context.budget_id == EPISODE_DEVELOPMENT_BUDGET_ID
         namespace = context.cache_namespace + "-" + grant
         request_json = canonical_json(_request_payload(request))
         request_hash = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
@@ -255,11 +275,19 @@ class UnifiedModelGateway:
                     raise RuntimeError("HTTP_ATTEMPT_LEDGER_SEQUENCE_MISMATCH")
             started = time.monotonic()
             chain = []
+            deadline = None
             try:
                 active_adapter = getattr(self.adapter, "adapter", self.adapter)
                 ticket = _dispatch.set((active_adapter, request_hash, validate))
                 try:
-                    observation = await self.adapter.send_once(request)
+                    if development:
+                        # The SDK timeout bounds individual network operations.
+                        # Also bound the wall time of this physical attempt.
+                        deadline = asyncio.timeout(request.timeout_seconds)
+                        async with deadline:
+                            observation = await self.adapter.send_once(request)
+                    else:
+                        observation = await self.adapter.send_once(request)
                 finally:
                     _dispatch.reset(ticket)
             except BindingMismatch:
@@ -275,8 +303,8 @@ class UnifiedModelGateway:
                 final = self._result(
                     request.request_id, invocation_id, request_hash,
                     "EXTERNAL_OUTCOME_UNKNOWN", observation, attempts)
-                if development:
-                    self._record_development_attempt(invocation_id, request_hash, attempts[-1],
+                if source_construction:
+                    self._record_source_attempt(invocation_id, request_hash, attempts[-1],
                         observation, started, (), None, unresolved is not None)
                 if self.repository is not None:
                     self.repository.finish_model_invocation(
@@ -294,12 +322,21 @@ class UnifiedModelGateway:
                         "attempt":attempt_number,"exception_type_chain":_exception_types(chain),
                         "diagnostic_scope":"TYPE_CHAIN_ONLY_NO_MESSAGES_OR_REQUEST_VALUES",
                     },artifact_id=invocation_id+"-exception-"+str(attempt_number),revision_id="1")
-                observation = (self._classify_development_exception(exc, chain) if development
-                               else self._classify_exception(exc))
+                if deadline is not None and deadline.expired() and isinstance(exc, TimeoutError):
+                    observation = ProviderObservation(
+                        status="EXTERNAL_OUTCOME_UNKNOWN", error_code="PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN",
+                        retryable=True, outcome_unknown=True)
+                else:
+                    observation = (self._classify_development_exception(exc, chain) if development
+                                   else self._classify_exception(exc))
             retry_after_unknown = unresolved is not None
             if observation.outcome_unknown:
                 attempt_status = "OUTCOME_UNKNOWN"
                 unresolved = unresolved or observation
+            elif source_construction and observation.finish_reason == "length":
+                observation = ProviderObservation(**{**observation.__dict__, "status": "FAILED",
+                    "error_code": "OUTPUT_TRUNCATED", "parsed_json": None, "retryable": False})
+                attempt_status = "FAILED"
             elif observation.status in {"SUCCESS", "TOOL_CALLS"} and (observation.tool_calls or observation.finish_reason == "tool_calls"):
                 permitted = bool(observation.tool_calls and request.tools and request.tool_choice != "none")
                 observation = ProviderObservation(**{**observation.__dict__, "parsed_json": None,
@@ -329,13 +366,14 @@ class UnifiedModelGateway:
                                      observation.status, observation, attempts)
             delay = None
             if attempt_number < max_attempts and attempt_status != "SUCCESS":
-                if development and observation.retryable and not retry_after_unknown:
+                if (development and observation.retryable and not retry_after_unknown
+                        and (observation.retry_after_seconds or 0) <= 60):
                     delay = max(2 ** min(attempt_number, 3) + random.uniform(0, 1),
                                 observation.retry_after_seconds or 0)
                 elif not development and attempt_status == "FAILED" and observation.retryable:
                     delay = min(0.1 * (2 ** (attempt_number - 1)), 2.0)
-            if development:
-                self._record_development_attempt(invocation_id, request_hash, attempt, observation,
+            if source_construction:
+                self._record_source_attempt(invocation_id, request_hash, attempt, observation,
                                                  started, chain, delay, retry_after_unknown)
             if delay is None:
                 break
@@ -363,8 +401,8 @@ class UnifiedModelGateway:
             self._memory_cache[cache_key] = final
         return final
 
-    def _record_development_attempt(self, invocation_id, request_hash, attempt, observation,
-                                    started, chain, delay, retry_after_unknown):
+    def _record_source_attempt(self, invocation_id, request_hash, attempt, observation,
+                               started, chain, delay, retry_after_unknown):
         self.repository.artifacts.put_immutable({
             "invocation_id": invocation_id, "request_sha256": request_hash,
             **attempt.model_dump(mode="json"),
@@ -374,7 +412,9 @@ class UnifiedModelGateway:
             "completion_id": observation.provider_request_id,
             "response_model": observation.response_model,
             "usage": observation.usage.model_dump(mode="json"),
+            "provider_cost": observation.provider_cost,
             "retry_delay_seconds": delay,
+            "provider_retry_after_seconds": observation.retry_after_seconds,
             "possible_duplicate_execution_or_billing": retry_after_unknown,
         }, artifact_id=f"{invocation_id}-attempt-{attempt.attempt}", revision_id="1")
 
@@ -410,15 +450,35 @@ class UnifiedModelGateway:
     def _classify_development_exception(cls, exc, chain) -> ProviderObservation:
         if isinstance(exc, openai.APIStatusError):
             status = exc.status_code
+            body = exc.body if isinstance(exc.body, dict) else {}
+            error = body.get("error", body)
+            error = error if isinstance(error, dict) else {}
+            code = error.get("code")
+            message = error.get("message")
+            message = message.lower() if isinstance(message, str) else ""
+            if status in (400, 413, 422) and (
+                code == "context_length_exceeded" or "context length" in message
+                or "range of input length" in message
+            ):
+                reason = "PROVIDER_CONTEXT_LIMIT"
+            elif status in (400, 422) and (
+                code in ("max_tokens_exceeded", "max_output_tokens_exceeded") or "max_tokens" in message
+            ):
+                reason = "PROVIDER_OUTPUT_LIMIT"
+            elif status == 429:
+                reason = "PROVIDER_QUOTA_EXHAUSTED" if code == "insufficient_quota" else "RATE_LIMIT"
+            else:
+                reason = "PROVIDER_HTTP_ERROR"
             return ProviderObservation(status="PROVIDER_ERROR",
-                error_code="RATE_LIMIT" if status == 429 else "PROVIDER_HTTP_ERROR",
-                retryable=status in {408, 429} or 500 <= status < 600,
+                error_code=reason,
+                retryable=reason != "PROVIDER_QUOTA_EXHAUSTED" and (status in {408, 429} or 500 <= status < 600),
                 http_status=status, http_request_id=exc.request_id,
                 retry_after_seconds=_retry_after(exc.response))
         if isinstance(exc, openai.APIResponseValidationError):
             return ProviderObservation(status="FAILED", error_code="PROVIDER_RESPONSE_INVALID",
                                        http_status=exc.status_code, http_request_id=exc.response.headers.get("x-request-id"))
-        if isinstance(exc, (openai.APIConnectionError, TimeoutError)):
+        if isinstance(exc, (openai.APIConnectionError, TimeoutError, httpx.TimeoutException,
+                            httpx.ConnectError, httpx.RemoteProtocolError)):
             for kind, code in (
                 (httpx.PoolTimeout, "PROVIDER_POOL_TIMEOUT_BEFORE_SEND"),
                 (httpx.ConnectTimeout, "PROVIDER_CONNECT_TIMEOUT_BEFORE_SEND"),
@@ -500,8 +560,9 @@ class OpenAISDKAdapter:
             "http_request_id": getattr(response, "_request_id", None),
             "response_model": getattr(response, "model", None),
             "usage": measured,
+            "provider_cost": _reported_cost(response, usage),
         }
-        if refusal:
+        if refusal or finish == "content_filter":
             return ProviderObservation(status="REFUSED", refusal=refusal, finish_reason=finish,
                                        **metadata)
         if finish == "length":

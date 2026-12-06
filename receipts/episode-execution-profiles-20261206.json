@@ -1,0 +1,108 @@
+{
+  "format": "episode-execution-profile-verification-1.0",
+  "date": "2026-12-06",
+  "classification": "ENGINEERING",
+  "audited_base_commit": "86a32b9c450b499b9d641aa2744a596b8253a43f",
+  "tested_git_tree": "0e8b1a52d7b6e8389385a7097a7ea6fa5d266a81",
+  "test_snapshot": "Isolated checkout of the staged implementation. The audit wording and this verification receipt were finalized after the checks.",
+  "issues": ["EP12-PROFILE-001", "EP12-PROFILE-002", "EP12-PROFILE-003", "EP12-PROFILE-004", "EP12-PROFILE-005"],
+  "offline": {
+    "runner": "python -m scripts.cohort_construction.p2_checkpoint_harness.check_episode_protocol --scope <scope> --report <new-file>",
+    "python": "3.11.15",
+    "pytest": "9.2.0",
+    "network_attempts": 0,
+    "provider_requests": 0,
+    "suites": [
+      {
+        "scope": "new",
+        "passed": 203,
+        "subtests_passed": 0,
+        "exit_code": 0,
+        "detailed_report_sha256": "5f45473ad031ac7ba79f2c58f38f1d35df1e18e982079333be262a3ea3156654"
+      },
+      {
+        "scope": "all",
+        "passed": 1234,
+        "subtests_passed": 98,
+        "exit_code": 0,
+        "detailed_report_sha256": "f9225eb460a80e4a16624a9b79590209cb8c9ca234dc70293fbe676f00ffcac7"
+      },
+      {
+        "scope": "layer1",
+        "passed": 214,
+        "subtests_passed": 41,
+        "exit_code": 0,
+        "detailed_report_sha256": "80ad344f9761a7fb0deaab58a73e579f956ada5d24ad22f63496b1518cd4d4bb"
+      }
+    ],
+    "full_suite_public_dependency": {
+      "url": "https://hl7.org/fhir/R4/fhir.schema.json.zip",
+      "member": "fhir.schema.json",
+      "sha256": "2230406893b4cf002a4ee1e5e2bbeca22ac5d2d4931b3e9ef7b9594bbc376a01",
+      "installed_only_in_isolated_checkout": true
+    },
+    "uv_lock_check_offline": "PASS",
+    "git_diff_cached_check": "PASS",
+    "development_cumulative_control": {
+      "final_stage": "discovery",
+      "tool_rounds": 121,
+      "simulated_http_attempts": 122,
+      "simulated_reported_tokens": 1586000,
+      "sqlite_max_model_requests": 0,
+      "warned_thresholds": {
+        "case_request_cap": 40,
+        "case_token_cap": 500000,
+        "global_request_cap": 120,
+        "global_token_cap": 1500000
+      }
+    }
+  },
+  "boyu_live": {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "document_origin": "SYNTHETIC_ONLY",
+    "thinking": "disabled",
+    "openai_sdk": "2.54.0",
+    "httpx": "0.29.0",
+    "flash_context_observations": {
+      "model": "deepseek-v4.1-flash",
+      "near_window": {
+        "http_status": 200,
+        "prompt_tokens": 1044034,
+        "completion_tokens": 6,
+        "latency_seconds": 47.863,
+        "provider_request_id": "6faac66d-e89d-9ae2-91e4-bdb46d819a21"
+      },
+      "overflow": {
+        "http_status": 400,
+        "provider_error": "invalid_parameter_error",
+        "provider_reported_input_limit": 1048576,
+        "latency_seconds": 29.083
+      }
+    },
+    "short_completion_parameter_observations": [
+      {"model": "deepseek-v4.1-flash", "max_tokens": 393216, "http_status": 200, "reported_tokens": 28},
+      {"model": "deepseek-v4.1-flash", "max_tokens": 393217, "http_status": 200},
+      {"model": "deepseek-v4-pro", "max_tokens": 393216, "http_status": 200, "reported_tokens": 38},
+      {"model": "z-ai/glm-5.3", "max_tokens": 131072, "http_status": 200, "reported_tokens": 207},
+      {"model": "kimi-k3", "max_tokens": 131072, "http_status": 200, "reported_tokens": 99},
+      {"model": "deepseek-v4.1-pro", "http_status": 403}
+    ],
+    "output_validation_scope": "Provider documentation establishes published generation limits. A short completion confirms parameter acceptance and does not measure maximum generation length.",
+    "synthetic_discovery_through_gateway": {
+      "model": "deepseek-v4.1-flash",
+      "profile": "development",
+      "completed_through": "discovery",
+      "status": "SUCCESS",
+      "http_attempts": 1,
+      "timeout_seconds": 1800,
+      "latency_seconds": 1.9854425,
+      "prompt_tokens": 3044,
+      "completion_tokens": 59,
+      "total_tokens": 3103,
+      "provider_cost_status": "UNKNOWN",
+      "run_config_sha256": "c236e8f00da3d5f10bd6d689e53770e2bc2daed49cb0f1041ab5ddb48f19786f",
+      "request_sha256": "b18682242289cad68fc5cc9fa3d6f2e0efe30c7e5a0c010d024c4e4481534ce0",
+      "raw_response_sha256": "95d7fac8e61b3e7a16f17fe78c64260b34d7494c9980913fdd113e81e3282c0f"
+    }
+  }
+}

@@ -13,6 +13,7 @@ import math
 import os
 import time
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
@@ -32,7 +33,7 @@ from scripts.cohort_construction.p2_auto_checkpoint.fhir_io import _deidentify_i
 
 from .binding import SourceBinding, BindingError, assert_model_surface
 from .budget import (CUMULATIVE_BUDGET_FIELDS, DEFAULT_EPISODE_BUDGET, LEGACY_STAGE_INPUT_TOKENS,
-                     ORIGINAL_CASE_TOKEN_CAP, EpisodeBudget)
+                     ORIGINAL_CASE_TOKEN_CAP, EpisodeBudget, EpisodeExecutionProfile)
 from .registry import RuleRegistry, StageSkills, STAGES
 from .runtime import ConstructionInput, RecordedResponse, SourceRecord, canonical, digest
 from .semantic import (SourceInventoryAssessment, DiscoveryStatement, DiscoveryStatementV12, DomainProjection,
@@ -195,7 +196,21 @@ def _development_reuse_config_compatible(previous, current, *, legacy_provider_p
         return False
     previous_cap = previous.get("budget", {}).get("max_output_tokens")
     current_cap = current.get("budget", {}).get("max_output_tokens")
-    if previous_cap != current_cap:
+    budget_fields = set()
+    execution_fields = set()
+    if current.get("execution_profile") == "development":
+        if (previous.get("execution_mode") != current.get("execution_mode")
+                or not isinstance(previous_cap, int) or current_cap < previous_cap
+                or current["task_input_token_limit"] < previous.get("task_input_token_limit", 0)):
+            return False
+        budget_fields = set(CUMULATIVE_BUDGET_FIELDS) | {
+            "max_output_tokens", "effective_request_tokens", "headroom_tokens",
+        }
+        execution_fields = {"execution_profile", "request_input_token_limit", "request_output_policy",
+                            "task_input_token_limit", "provider_capacity", "usage_warning_thresholds",
+                            "timeout_policy", "max_turns_per_agent", "max_tool_calls_per_step",
+                            "agent_compaction", "inline_tool_spill"}
+    elif previous_cap != current_cap:
         if not isinstance(previous_cap, int) or not isinstance(current_cap, int) or current_cap < previous_cap:
             return False
         if current.get("task_input_token_limit") != previous.get("task_input_token_limit") - (current_cap - previous_cap):
@@ -204,6 +219,11 @@ def _development_reuse_config_compatible(previous, current, *, legacy_provider_p
         current = {**current, "budget": {k: v for k, v in current["budget"].items() if k != "max_output_tokens"}}
         previous = {k: v for k, v in previous.items() if k != "task_input_token_limit"}
         current = {k: v for k, v in current.items() if k != "task_input_token_limit"}
+    if budget_fields:
+        previous, current = (
+            {**config, "budget": {k: v for k, v in config["budget"].items() if k not in budget_fields}}
+            for config in (previous, current)
+        )
     task_checked = {"skills", "effective_prompts", "stage_schemas", "enable_transition_analysis"}
     provenance = {"request_contract_sources"}
     transport = {"provider_profile", "http_max_attempts", "unknown_outcome_policy", "timeout_seconds"}
@@ -220,6 +240,7 @@ def _development_reuse_config_compatible(previous, current, *, legacy_provider_p
         task_checked
         | provenance
         | transport
+        | execution_fields
         | {"max_steps_per_turn"}
     )
     return {k: v for k, v in previous.items() if k not in ignored} == {
@@ -227,18 +248,47 @@ def _development_reuse_config_compatible(previous, current, *, legacy_provider_p
     }
 
 
-def usage_totals(repository, run_id=None, *, patient_id=None):
+def _provider_cost_totals(repository, invocations):
+    amounts = Counter()
+    reported = missing = 0
+    for invocation_id, attempts in invocations:
+        for number in range(1, attempts + 1):
+            directory = repository.artifacts.root / f"{invocation_id}-attempt-{number}" / "1"
+            files = list(directory.glob("*.json"))
+            cost = None
+            if len(files) == 1:
+                data = files[0].read_bytes()
+                if hashlib.sha256(data).hexdigest() == files[0].stem:
+                    cost = json.loads(data).get("provider_cost")
+            if cost is None:
+                missing += 1
+                continue
+            amounts[cost["currency"]] += Decimal(cost["amount"])
+            reported += 1
+    return {
+        "status": "PARTIAL" if reported and missing else "REPORTED" if reported else "UNKNOWN",
+        "amounts_by_currency": {currency: str(amount) for currency, amount in amounts.items()},
+        "attempts_with_reported_cost": reported,
+        "attempts_without_reported_cost": missing,
+    }
+
+
+def usage_totals(repository, run_id=None, *, patient_id=None, include_cost=False):
     if run_id and patient_id: raise ValueError("CHOOSE_RUN_OR_PATIENT_SCOPE")
-    query="SELECT m.* FROM model_invocations m JOIN runs r ON r.run_id=m.run_id"
+    query=("SELECT m.invocation_id,m.http_attempt_count,m.usage_json,m.status "
+           "FROM model_invocations m JOIN runs r ON r.run_id=m.run_id")
     clause,params=(" WHERE m.run_id=?",(run_id,)) if run_id else ((" WHERE r.patient_id=?",(patient_id,)) if patient_id else ("",()))
     rows=repository.connection.execute(query+clause,params).fetchall()
     usages=[json.loads(r["usage_json"]) for r in rows if r["usage_json"]]
     unknown=sum(u.get("total_tokens") is None for u in usages)
     unknown += sum(r["status"] in {"IN_FLIGHT","EXTERNAL_OUTCOME_UNKNOWN"} and not r["usage_json"] for r in rows)
-    return {"supplier_requests":sum(r["http_attempt_count"] for r in rows),
+    totals = {"supplier_requests":sum(r["http_attempt_count"] for r in rows),
         "reported_tokens":sum(u["total_tokens"] for u in usages if u.get("total_tokens") is not None),
-        "unknown_usage_invocations":unknown,"status_counts":dict(Counter(r["status"] for r in rows)),
-        "provider_cost":"UNKNOWN"}
+        "unknown_usage_invocations":unknown,"status_counts":dict(Counter(r["status"] for r in rows))}
+    if include_cost:
+        totals["provider_cost"] = _provider_cost_totals(
+            repository, ((r["invocation_id"], r["http_attempt_count"]) for r in rows))
+    return totals
 
 
 def budget_envelope(repository):
@@ -258,30 +308,41 @@ def budget_envelope(repository):
 class GatewayTransport:
     """Synchronous Agent adapter; all network calls remain in UnifiedModelGateway."""
     def __init__(self, gateway, context, scope, config_hash, model, out, *, contract_prefix="EPISODE11", request_prefix="EP11",
-                 limits: EpisodeBudget = DEFAULT_EPISODE_BUDGET, development=False, timeout_seconds=240.0,
+                 limits: EpisodeBudget = DEFAULT_EPISODE_BUDGET, execution: EpisodeExecutionProfile | None = None,
                  runner: asyncio.Runner | None = None):
-        limits.validate_provider(gateway.provider_profile, model)
-        self.limits = limits
-        self.development, self.timeout_seconds = development, timeout_seconds
+        self.execution = execution or EpisodeExecutionProfile.for_production(limits, http_max_attempts=gateway.max_attempts)
+        self.execution.validate_gateway(gateway, model)
+        self.limits = self.execution.budget
+        self.development = self.execution.development
+        if self.development != (context.budget_id == EPISODE_DEVELOPMENT_BUDGET_ID):
+            raise ValueError("EPISODE_EXECUTION_PROFILE_AUTHORIZATION_MISMATCH")
         self.contract_prefix, self.request_prefix = contract_prefix, request_prefix
         self.gateway,self.repository,self.context = gateway,gateway.repository,context
         self.scope,self.config_hash,self.model = scope,config_hash,model
         self.out=Path(out); self.out.mkdir(parents=True,exist_ok=True)
         self.receipts=[]; self.stage=None; self.unit=None; self.budget=None
         self.meter=TokenMeter()
+        self.usage_warnings = {}
         self._run = runner.run if runner is not None else asyncio.run
+
+    @staticmethod
+    def wire_messages(messages, tools):
+        messages = [dict(message) for message in messages]
+        if tools:
+            messages[0]["content"] += "\nAvailable read tools (JSON tool_calls protocol):\n" + canonical(tools)
+        return messages
 
     def complete(self, messages, tools=(), task="agent_step", purpose=None):
         # The existing Agent executes JSON tool calls. Advertise their exact
         # schemas as context rather than introducing a parallel tool loop.
-        wire_messages=[dict(m) for m in messages]
-        if tools:
-            wire_messages[0] = {**wire_messages[0], "content":wire_messages[0]["content"]+
-                "\nAvailable read tools (JSON tool_calls protocol):\n"+canonical(tools)}
+        wire_messages = self.wire_messages(messages, tools)
+        estimated = self.meter.measure(wire_messages)
+        if self.development and estimated > self.execution.request_input_tokens:
+            raise PilotBudgetStop("FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
         rid=digest([self.context.run_id,self.stage,self.unit,task,wire_messages])
         request=ModelRequest.model_validate_json(canonical(dict(request_id=self.request_prefix+"-"+rid,
             messages=wire_messages, model=self.model, temperature=0,
-            max_output_tokens=self.limits.max_output_tokens,timeout_seconds=self.timeout_seconds,
+            max_output_tokens=self.execution.output_tokens_for(estimated),timeout_seconds=self.execution.timeout_seconds,
             output_contract=self.contract_prefix+"_"+self.stage.replace("-","_").upper(),response_mode="JSON_OBJECT")),strict=True)
         self.gateway.bind_source_request(request,self.context,self.scope,self.config_hash)
         req_hash=digest(request.model_dump(mode="json"))
@@ -294,6 +355,8 @@ class GatewayTransport:
         artifact={"request":request.model_dump(mode="json"),"request_sha256":req_hash,
             "prompt_sha256":digest(wire_messages),"stage":self.stage,"unit":self.unit,
             "provider_profile":self.gateway.provider_profile, "config_hash":self.config_hash}
+        if self.development:
+            artifact["estimated_input_tokens"] = estimated
         save_json(self.out/(rid+".request.json"),artifact,immutable=True)
         before=time.monotonic()
         if previous:
@@ -306,8 +369,8 @@ class GatewayTransport:
                 result=result.model_copy(update={"cache_hit":True,"provider_invocation_occurred":False})
             else: raise PilotBudgetStop("TERMINAL_INVOCATION_WITHOUT_RESULT")
         else:
-            attempt_limit = self.check_budget(wire_messages)
-            options = {"attempt_limit": attempt_limit} if self.development else {}
+            attempt_limit = self.check_budget(wire_messages, estimated=estimated)
+            options = {"attempt_limit": attempt_limit} if attempt_limit < self.gateway.max_attempts else {}
             result = self._run(self.gateway.invoke(request, self.context, **options))
         receipt={"run_id":self.context.run_id,"stage":self.stage,"unit":self.unit,
             "model":self.model,"provider":"boyu","request_id":request.request_id,
@@ -317,12 +380,15 @@ class GatewayTransport:
             "latency_seconds":time.monotonic()-before,"latency_scope":"LOCAL_REPLAY" if result.cache_hit else "GATEWAY_DISPATCH",
             "provider_invocation_occurred":result.provider_invocation_occurred,
             "cache_hit":result.cache_hit,"attempts":[a.model_dump(mode="json") for a in result.attempts],
-            "error":result.error_code,"provider_cost":"UNKNOWN"}
+            "error":result.error_code,"provider_cost":_provider_cost_totals(
+                self.repository, [(result.invocation_id, len(result.attempts))]),
+            "finish_reason": result.finish_reason}
         if self.development:
             unknown_attempts = [a.attempt for a in result.attempts if a.status == "OUTCOME_UNKNOWN"]
             receipt.update(
                 unknown_outcome_attempts=unknown_attempts,
                 possible_duplicate_execution_or_billing=any(n < len(result.attempts) for n in unknown_attempts),
+                usage_warnings=self.observe_usage() if result.provider_invocation_occurred else [],
             )
         if not result.cache_hit:
             save_json(self.out/(rid+".result.json"),result.model_dump(mode="json"),immutable=True)
@@ -337,41 +403,46 @@ class GatewayTransport:
             raise RuntimeError("GATEWAY_TERMINAL_"+result.status+":"+str(result.error_code))
         return result.raw_content,agent_receipt
 
-    def check_budget(self,messages):
-        estimated_context=self.meter.measure(messages)
-        if estimated_context>self.limits.request_input_tokens:
+    def check_budget(self,messages,*,estimated=None):
+        estimated_context = self.meter.measure(messages) if estimated is None else estimated
+        if estimated_context>self.execution.request_input_tokens:
             raise PilotBudgetStop("FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
         if self.development:
-            request_cap = self.limits.single_run_request_cap
-            token_cap = self.limits.single_run_token_cap
-            if request_cap is None and token_cap is None:
-                return self.gateway.max_attempts
-            totals = usage_totals(self.repository, self.context.run_id)
-            attempts = self.gateway.max_attempts
-            if request_cap is not None:
-                remaining = request_cap - totals["supplier_requests"]
-                if remaining < 1:
-                    raise PilotBudgetStop("SUPPLIER_REQUEST_CAP")
-                attempts = min(attempts, remaining)
-            if token_cap is not None:
-                estimated_attempt = estimated_context + self.limits.max_output_tokens
-                remaining = (token_cap - totals["reported_tokens"]) // estimated_attempt
-                if remaining < 1:
-                    raise PilotBudgetStop("TOKEN_RESERVATION_CAP")
-                attempts = min(attempts, remaining)
-            return attempts
+            return self.execution.http_max_attempts
         # Historical pilots account for uncertain usage across the old ledger.
         reservation=max(estimated_context*2, len(canonical(messages)))+self.limits.max_output_tokens
         limits_by_scope = (
             (self.context.patient_id, self.limits.case_request_cap, self.limits.case_token_cap),
             (None, self.limits.global_request_cap, self.limits.global_token_cap),
         )
+        attempts = self.execution.http_max_attempts
         for patient,rcap,tcap in limits_by_scope:
             totals=usage_totals(self.repository,patient_id=patient)
             if totals["unknown_usage_invocations"] and patient: raise PilotBudgetStop("UNKNOWN_USAGE_REQUIRES_RECONCILIATION")
             if totals["supplier_requests"]>=rcap: raise PilotBudgetStop("SUPPLIER_REQUEST_CAP")
             accounted=totals["reported_tokens"] if patient else budget_envelope(self.repository)["accounted_token_envelope"]
             if accounted+reservation>tcap: raise PilotBudgetStop("TOKEN_RESERVATION_CAP")
+            attempts = min(attempts, rcap - totals["supplier_requests"], (tcap - accounted) // reservation)
+        return attempts
+
+    def observe_usage(self):
+        """Record each first crossing against the case and entire current ledger."""
+        crossings = []
+        for scope, patient in (("case", self.context.patient_id), ("global", None)):
+            totals = None
+            for field, metric in (("request", "supplier_requests"), ("token", "reported_tokens")):
+                key = f"{scope}_{field}_cap"
+                threshold = self.execution.usage_warning_thresholds[key]
+                if threshold is None or key in self.usage_warnings:
+                    continue
+                if totals is None:
+                    totals = usage_totals(self.repository, patient_id=patient)
+                if totals[metric] >= threshold:
+                    warning = {"scope": scope, "metric": metric, "threshold": threshold, "observed": totals[metric]}
+                    self.usage_warnings[key] = warning
+                    crossings.append(warning)
+                    print(self.context.patient_id, "USAGE_WARNING", scope, metric, totals[metric], flush=True)
+        return crossings
 
 
 class SourceTools:
@@ -501,16 +572,20 @@ class LiveCase:
         protocol="1.1", data_origin="HISTORICAL_REAL_CLINICAL", enable_transition_analysis=False,
         budget: EpisodeBudget | None = None,
         pilot_authorization: EpisodePilotAuthorization | None = None,
-        development=False, reuse_from=None, rerun_from=None, timeout_seconds=240.0,
-        max_steps_per_turn=None, runner: asyncio.Runner | None = None):
+        execution: EpisodeExecutionProfile | None = None, reuse_from=None, rerun_from=None,
+        runner: asyncio.Runner | None = None, retained_run_config=None):
         if protocol not in {"1.1", "1.2"}:
             raise ValueError("UNKNOWN_EPISODE_PROTOCOL")
-        self.development = development
+        if execution is not None and budget is not None:
+            raise ValueError("CHOOSE_ONE_EPISODE_EXECUTION_PROFILE")
+        self.execution = execution or EpisodeExecutionProfile.for_production(
+            budget or DEFAULT_EPISODE_BUDGET, http_max_attempts=gateway.max_attempts)
+        self.development = development = self.execution.development
         self.normalization = protocol == "1.2"
-        if budget is None:
-            budget = EpisodeBudget.for_development() if development else DEFAULT_EPISODE_BUDGET
+        budget = self.execution.budget
         if gateway.repository is not repository:
             raise ValueError("EPISODE_GATEWAY_LEDGER_MISMATCH")
+        self.execution.validate_gateway(gateway, model)
         if development:
             offline_fixture = data_origin == "SYNTHETIC" and getattr(
                 gateway.adapter, "offline_fixture", False
@@ -519,10 +594,6 @@ class LiveCase:
                 alias, sources, ingress, DEVELOPMENT_SCOPE
             ):
                 raise ValueError("DEVELOPMENT_SOURCE_DELIVERY_MISMATCH")
-            if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-                raise ValueError("INVALID_MODEL_REQUEST_TIMEOUT")
-            if max_steps_per_turn is not None and (type(max_steps_per_turn) is not int or max_steps_per_turn < 1):
-                raise ValueError("INVALID_AGENT_STEP_CAP")
         if not development and self.normalization and usage_totals(repository, patient_id=alias)["unknown_usage_invocations"]:
             raise ModelInvocationUnresolved("QUARANTINED_PATIENT_NO_REPLACEMENT_RUN")
         real_pilot = not development and self.normalization and data_origin != "SYNTHETIC"
@@ -534,10 +605,10 @@ class LiveCase:
         self.schemas = dict(SCHEMAS)
         if self.normalization:
             self.schemas.update({"discovery":DiscoveryStatementV12,"domain-projection":CPNormalizationV12,"cp-adjudication":CPAdjudicationV12})
-        budget.validate_provider(gateway.provider_profile, model)
         self.limits=budget
-        self.task_input_token_limit=budget.request_input_tokens
-        if not self.normalization and budget.effective_request_tokens == DEFAULT_EPISODE_BUDGET.effective_request_tokens:
+        self.task_input_token_limit=self.execution.request_input_tokens
+        if (not development and not self.normalization
+                and budget.effective_request_tokens == DEFAULT_EPISODE_BUDGET.effective_request_tokens):
             self.task_input_token_limit=min(self.task_input_token_limit, LEGACY_STAGE_INPUT_TOKENS)
         self.alias,self.sources,self.ingress=alias,sources,ingress
         self.root,self.out=Path(root),Path(out); self.out.mkdir(parents=True,exist_ok=True)
@@ -556,8 +627,8 @@ class LiveCase:
         self.configured_skills={st:self.skills.load(st)[1] for st in STAGES}
         config={"protocol":self.protocol_version,"schema":self.schema_version,"registry":self.registry.sha256,
             "skills":{st:item["skill_sha256"] for st,item in self.configured_skills.items()},
-            "model":model,"budget":dataclasses.asdict(budget),
-            "task_input_token_limit":self.task_input_token_limit,
+            "model":model,
+            **self.execution.run_config(task_input_token_limit=self.task_input_token_limit),
             "adapter_revision":"LIVE_BINDING_3",
             "system_prompt_sha256":digest(LIVE_SYSTEM_PROMPT),
             "source_scope_sha256":self.source_scope_hash,
@@ -584,16 +655,15 @@ class LiveCase:
                 execution_mode="INDEPENDENT_RETROSPECTIVE_DEVELOPMENT",
                 data_origin=data_origin,
                 unknown_outcome_policy="ONE_RETRY_WITH_POSSIBLE_DUPLICATE_EXECUTION_OR_BILLING",
-                timeout_seconds=timeout_seconds,
-                http_max_attempts=gateway.max_attempts,
                 source_delivery_sha256=ingress.get("delivery_file_sha256"),
             )
-            config["max_steps_per_turn"] = max_steps_per_turn
             dev_sources = [
                 *sorted((self.root / "pancreatic_agent/episode_construction").glob("*.py")),
                 *(self.root / path for path in (
                     "pancreatic_agent/sequential/model_gateway.py",
                     "pancreatic_agent/sequential/persistence.py",
+                    "config/episode_provider_capabilities.json",
+                    "scripts/cohort_construction/model_api.py",
                     "scripts/cohort_construction/p2_checkpoint_harness/harness.py",
                     "scripts/cohort_construction/p2_checkpoint_harness/run_episode_live.py",
                     "scripts/cohort_construction/p2_checkpoint_harness/tokens.py",
@@ -603,6 +673,16 @@ class LiveCase:
                 str(path.relative_to(self.root)): hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in dev_sources if path.is_file()
             })
+        if retained_run_config is not None:
+            # The independently checked historical continuation must consume
+            # the existing grant. Its current implementation is recorded in
+            # the continuation receipt rather than written into that grant.
+            if not real_pilot or not resume or any(
+                config.get(key) != value for key, value in retained_run_config.items()
+                if key != "request_contract_sources"
+            ):
+                raise ValueError("HISTORICAL_RUN_CONFIGURATION_MISMATCH")
+            config = retained_run_config
         self.config_hash=digest(config)
         original_path=self.out/"run_config.json"
         original=json.loads(original_path.read_text()) if original_path.exists() else None
@@ -631,8 +711,7 @@ class LiveCase:
                 old_completed_task_policy="REUSE_ONLY_IDENTICAL_TASK_INPUT_SCHEMA_PROMPT_SOURCES_AND_WIRE_CONFIGURATION",
             )
         save_json(self.out/"run_lineage"/(self.config_hash+".json"),lineage,immutable=True)
-        request_cap = budget.single_run_request_cap if development else budget.case_request_cap
-        repository.ensure_run(self.run_id, alias, "D_evo", max_model_requests=request_cap or 0)
+        repository.ensure_run(self.run_id, alias, "D_evo", max_model_requests=0 if development else budget.case_request_cap)
         ctx=InvocationContext(patient_id=alias,purpose="D_evo",condition="EPISODE_CONSTRUCTION_RETROSPECTIVE",
             repetition=0,run_id=self.run_id,budget_id=budget_id,cache_namespace="pending")
         self.context=ctx.model_copy(update={"cache_namespace":expected_cache_namespace(ctx)})
@@ -650,13 +729,12 @@ class LiveCase:
             [self.contract_prefix+"_"+s.replace("-","_").upper() for s in STAGES],self.config_hash,
             resume=resume and repository.has_run_authorization(self.run_id),authorized_by=authorized_by,expires_at=expires_at)
         self.transport=GatewayTransport(gateway,self.context,self.scope,self.config_hash,model,self.out/"requests",contract_prefix=self.contract_prefix,
-            request_prefix="EP12" if self.normalization else "EP11",limits=budget,
-            development=development,timeout_seconds=timeout_seconds,runner=runner)
-        harness_config=HarnessConfig(context_window=budget.effective_request_tokens,output_reservation=budget.max_output_tokens,
+            request_prefix="EP12" if self.normalization else "EP11",execution=self.execution,runner=runner)
+        harness_config=HarnessConfig(context_window=budget.effective_request_tokens,
+            output_reservation=1 if development else budget.max_output_tokens,
             headroom_tokens=budget.headroom_tokens,max_requests=budget.case_request_cap,max_total_tokens=budget.case_token_cap,
-            max_steps_per_turn=(
-                None if self.development else 12
-            ) if max_steps_per_turn is None else max_steps_per_turn,max_inline_tool_tokens=budget.max_inline_tool_tokens)
+            max_steps_per_turn=self.execution.max_steps_per_turn,max_inline_tool_tokens=budget.max_inline_tool_tokens,
+            max_turns=self.execution.max_turns_per_agent)
         self.harness=Harness(case_id=alias,run_dir=self.out/"harness",cache_dir=self.out/"unused-cache",
             transport=self.transport,config=harness_config,skills_dirs=[self.registry.skills_root])
         self.harness.case_budget=GatewayLedgerBudget(**dataclasses.asdict(self.harness.case_budget))
@@ -671,13 +749,15 @@ class LiveCase:
         if self.reuse_from:
             try:
                 previous = json.loads((self.reuse_from / "run_config.json").read_text())
-                if not _development_reuse_config_compatible(
-                    previous, config, legacy_provider_profile=gateway.legacy_development_provider_profile,
-                ):
-                    raise ValueError("Configuration changed")
-                responses_path = self.reuse_from / "responses.json"
-                values = json.loads(responses_path.read_text()) if responses_path.is_file() else []
-                self.reuse_responses = {row.stage: row for row in map(RecordedResponse.model_validate, values)}
+                if (previous.get("source_scope_sha256") != self.source_scope_hash
+                        or previous.get("model") != self.model
+                        or previous.get("provider_profile") not in {
+                            gateway.provider_profile, gateway.legacy_development_provider_profile,
+                        }):
+                    raise ValueError("Source, model or route changed")
+            except (OSError, ValueError, AttributeError, TypeError):
+                print("Reuse skipped (incompatible configuration or missing completed stages).", flush=True)
+            else:
                 unresolved = []
                 quarantine_path = self.reuse_from / "recovery_quarantine.json"
                 if quarantine_path.is_file():
@@ -705,14 +785,21 @@ class LiveCase:
                         "format": "EPISODE_RECOVERY_QUARANTINE_V1",
                         "source_experiment": str(self.reuse_from), "invocations": unresolved,
                     })
-                self.reuse_config = digest(previous)
-            except (OSError, ValueError, AttributeError, TypeError):
-                print("Reuse skipped (incompatible configuration or missing completed stages).", flush=True)
+                if _development_reuse_config_compatible(
+                    previous, config, legacy_provider_profile=gateway.legacy_development_provider_profile,
+                ):
+                    responses_path = self.reuse_from / "responses.json"
+                    values = json.loads(responses_path.read_text()) if responses_path.is_file() else []
+                    self.reuse_responses = {row.stage: row for row in map(RecordedResponse.model_validate, values)}
+                    self.reuse_config = digest(previous)
+                else:
+                    print("Reuse skipped (incompatible configuration).", flush=True)
 
-    def usage(self):
+    def usage(self, *, include_cost=False):
         if self.development:
-            return usage_totals(self.repository, self.run_id)
-        return usage_totals(self.repository, patient_id=self.alias)
+            usage = usage_totals(self.repository, self.run_id, include_cost=include_cost)
+            return {**usage, "usage_warnings": list(self.transport.usage_warnings.values())}
+        return usage_totals(self.repository, patient_id=self.alias, include_cost=include_cost)
 
     def rebuild(self):
         extra={"normalization_evidence":self.normalization_evidence,
@@ -934,7 +1021,7 @@ class LiveCase:
             reused = self._reuse_task(stage, unit, task_path, key, local, schema)
             if reused is not None:
                 return reused
-        if self.reuse_config is not None and (stage, unit) in self.reuse_unresolved:
+        if (stage, unit) in self.reuse_unresolved:
             raise ModelInvocationUnresolved("SOURCE_TASK_EXTERNAL_OUTCOME_UNKNOWN_NO_REDISPATCH")
         self.transport.stage,self.transport.unit=stage,unit
         actual=self.usage()
@@ -944,7 +1031,7 @@ class LiveCase:
         attempt=1
         while (self.out/"harness/sessions"/(name+"-replay-"+str(attempt)+".jsonl")).exists():attempt+=1
         session=self.harness.session_for(name+"-replay-"+str(attempt))
-        registry=self.harness.new_registry(session=session)
+        registry=self.harness.new_registry(session=session, max_batch=self.execution.max_tool_calls_per_step)
         # All live readers have small deterministic pages. Avoid randomized spill
         # handles when reconstructing a completed tool step after interruption.
         registry.spill=None
@@ -1183,7 +1270,7 @@ class LiveCase:
             "cp-construction-experiment"
         )
 
-        registry = self.harness.new_registry(session=session)
+        registry = self.harness.new_registry(session=session, max_batch=self.execution.max_tool_calls_per_step)
         registry.spill = None
         self.source_tools.install(registry)
 
@@ -1757,7 +1844,7 @@ class LiveCase:
 
     def _save_run_result(self, stop_after):
         result={k:v for k,v in self.result.items() if k!="model_inputs"}
-        usage = self.usage()
+        usage = self.usage(include_cost=True)
         result.update(live_run_id=self.run_id,real_model_requests=usage["supplier_requests"],
             live_stage_receipts=self.stage_receipts,local_repair_journal=self.invalid,
             time_exposure="RETROSPECTIVE_FULL_COURSE_NOT_AS_OF",source_coverage=self.coverage())
