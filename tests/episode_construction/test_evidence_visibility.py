@@ -3,9 +3,11 @@
 import json
 from dataclasses import replace
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
+from pancreatic_agent.episode_construction import visibility_live
 from pancreatic_agent.episode_construction.binding import BindingError, SourceBinding
 from pancreatic_agent.episode_construction.episode_materialization import (
     ObservationScope,
@@ -433,6 +435,33 @@ def test_ev005_mixed_note_projects_prior_management_and_a_paired_current_clause(
     )[1]
     assert mixed_text in json.dumps(later, ensure_ascii=False)
     assert later["evidence"][1]["evidence"] == memory["evidence"][1]["evidence"]
+
+
+def test_ev009_failed_narrative_review_keeps_default_evidence_out_of_episode(tmp_path, monkeypatch):
+    objective = record("image", "影像 · 测试", "[original_findings]\n已见病灶。",
+                       clock("EXAMINED", "2020-01-01 08:30:00"),
+                       clock("REPORTED", "2020-01-01 10:00:00"))
+    narrative = record("note", "临床文书 · 测试", "既往讨论需补做影像。",
+                       clock("CREATED", "2020-01-01 12:00:00"))
+    checkpoints = {"CP01": checkpoint("2020-01-02"), "CP02": checkpoint("2020-01-04", "CP02")}
+    archive = SimpleNamespace(pool=pool_of(objective, narrative), checkpoints=checkpoints,
+                              candidate_statuses=dict.fromkeys(checkpoints, "verified"))
+    scope = ObservationScope.parse({"observation_id": "test", "start": "2020-01-01", "end": "2020-01-08"})
+
+    def run_agent(archive, state, *args):
+        if state.cp.checkpoint_id == checkpoints["CP01"].checkpoint_id:
+            raise RuntimeError("synthetic incomplete review")
+        return [], {}
+
+    monkeypatch.setattr(visibility_live, "run_agent", run_agent)
+    monkeypatch.setattr(visibility_live, "narrative_selection_handles", lambda *_: ["S2"])
+    result = visibility_live.run_case(archive, checkpoints, tmp_path, transport=object(), observation_scope=scope)
+    episode = json.loads((tmp_path / "research/episode.json").read_text())
+    assert result["CP01"]["agent"] == "FAILED_REVIEW_CANDIDATES_HELD"
+    assert result["CP01"]["memory_evidence_records"] > 0
+    assert episode["checkpoints"]["CP01"]["reason"] == "VISIBILITY_REVIEW_INCOMPLETE"
+    assert "memory_path" not in episode["checkpoints"]["CP01"]
+    assert episode["provisional_order"] == ["CP02"]
 
 
 def test_ev006_episode_holds_unknown_overlapping_and_empty_candidates():

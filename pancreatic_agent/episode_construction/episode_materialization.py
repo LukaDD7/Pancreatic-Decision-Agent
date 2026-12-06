@@ -8,6 +8,11 @@ from .evidence_visibility import CLINICAL_STATUS, Checkpoint, ClockWindow, clock
 from .runtime import digest
 
 
+INCOMPLETE_VISIBILITY_REVIEWS = frozenset({
+    "FAILED_DEFAULTS_RETAINED", "FAILED_REVIEW_CANDIDATES_HELD",
+})
+
+
 @dataclass(frozen=True)
 class ObservationScope:
     observation_id: str
@@ -151,7 +156,7 @@ def materialize_episode(
             row["reason"] = "CP_NOT_MATERIALIZED_IN_RUN"
         elif memory["checkpoint_id"] != cp.checkpoint_id:
             raise ValueError("EPISODE_MEMORY_CHECKPOINT_MISMATCH")
-        elif review_statuses.get(label) == "FAILED_DEFAULTS_RETAINED":
+        elif review_statuses.get(label) in INCOMPLETE_VISIBILITY_REVIEWS:
             row["reason"] = "VISIBILITY_REVIEW_INCOMPLETE"
         elif not memory["evidence"]:
             row["reason"] = "NO_VISIBLE_EVIDENCE"

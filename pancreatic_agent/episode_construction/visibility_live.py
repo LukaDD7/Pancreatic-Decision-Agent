@@ -34,7 +34,9 @@ from .budget import (
     DEFAULT_DEVELOPMENT_MODEL, EpisodeExecutionProfile, add_development_options,
     development_overrides,
 )
-from .episode_materialization import ObservationScope, materialize_episode
+from .episode_materialization import (
+    INCOMPLETE_VISIBILITY_REVIEWS, ObservationScope, materialize_episode,
+)
 from .evidence_visibility import (
     BODY,
     CLINICAL_STATUS,
@@ -1334,9 +1336,7 @@ def main(argv=None):
             },
             immutable=True,
         )
-    return int(
-        any(row["agent"] == "FAILED_DEFAULTS_RETAINED" for row in summary.values())
-    )
+    return int(any(row["agent"] in INCOMPLETE_VISIBILITY_REVIEWS for row in summary.values()))
 
 
 if __name__ == "__main__":

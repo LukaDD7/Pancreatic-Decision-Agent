@@ -38,5 +38,21 @@
     "context_tokens": 1048576,
     "output_tokens": 131072,
     "evidence": "Moonshot combined-window specification and recommended output default, checked by Boyu synthetic max_tokens probe, 2026-12-06"
+  },
+  {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "thinking": "disabled",
+    "model": "kimi-k3.1-pro",
+    "context_tokens": 299126,
+    "output_tokens": 131072,
+    "evidence": "Boyu accepted a synthetic 168054-input-token request with max_tokens 131072 and returned a short completion on 2026-12-07. Operational planning envelope."
+  },
+  {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "thinking": "disabled",
+    "model": "qwen3.8-max",
+    "context_tokens": 308037,
+    "output_tokens": 131072,
+    "evidence": "Boyu returned short completions for 308037 synthetic input tokens with max_tokens 8192 and for 143037 input tokens with max_tokens 131072 on 2026-12-07. Operational planning envelope."
   }
 ]
