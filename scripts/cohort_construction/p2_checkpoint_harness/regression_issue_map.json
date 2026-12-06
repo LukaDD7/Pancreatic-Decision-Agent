@@ -5,6 +5,16 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "EP12-REPLY-001",
+      "problem": "A successful Discovery response contained an empty function name. Its rejected tool call and receipt became an invalid native tool call/result pair in the next outbound request.",
+      "root_cause_layer": "agent_reply_to_session_projection",
+      "real_counterexample": "Frozen batch GLM Discovery request after a nameless call",
+      "implementation": "Return focused format feedback when no named call survives. In a mixed response retain named sibling calls and identify the rejected indices in ordinary feedback.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request"
+      ]
+    },
+    {
       "id": "EP12-DEV-001",
       "problem": "Ordinary experiments inherited historical Pilot authorization, cumulative caps, and patient-wide quarantine after an unknown call.",
       "implementation": "Use the prepared deidentified delivery and a fresh experiment and ledger. EP12-PROFILE-001 supersedes optional development cumulative caps.",

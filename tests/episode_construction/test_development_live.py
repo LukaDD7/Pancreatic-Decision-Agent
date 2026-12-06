@@ -145,6 +145,24 @@ def test_independent_development_ignores_historical_unknown(development_cli, tmp
     assert len(adapter.calls) == 2
 
 
+@pytest.mark.parametrize("named_sibling", [False, True])
+def test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request(development_cli, named_sibling):
+    run, _, _ = development_cli
+    calls = [{"function": {"name": "", "arguments": "{}"}}]
+    if named_sibling:
+        calls.append({"name": "read_source", "arguments": {"source_handle": "S0001"}})
+    malformed = ProviderObservation(status="SUCCESS", raw_content=json.dumps({"tool_calls": calls}))
+    root, adapter = run([malformed, observation([DISCOVERY])], "--stop-after", "discovery")
+    assert len(adapter.calls) == 2
+    requests = [json.loads(p.read_text()) for p in (root / "requests").glob("*.request.json")]
+    second = max(requests, key=lambda row: len(row["request"]["messages"]))
+    messages = second["request"]["messages"]
+    assert any("缺少有效工具名" in (m["content"] or "") for m in messages)
+    assert sum(m["role"] == "tool" for m in messages) == int(named_sibling)
+    assert all(call["function"]["name"] for m in messages for call in m.get("tool_calls", []))
+    assert sum(row["status"] == "SUCCESS" for row in map(json.loads, (root / "calls.jsonl").read_text().splitlines())) == 2
+
+
 @pytest.mark.parametrize("model, temperature, context, output_limit", [
     ("deepseek-v4-pro-0813", 0.0, 1_000_000, 393_216),
     ("kimi-k3.1-pro", 0.6, 299_126, 131_072),
