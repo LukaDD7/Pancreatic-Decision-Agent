@@ -5,6 +5,7 @@ import pytest
 from pancreatic_agent.sequential.contracts import seal
 from pancreatic_agent.sequential.model_gateway import OpenAISDKAdapter
 from scripts.cohort_construction.p2_checkpoint_harness import run_batch_decisions as batch
+from scripts.cohort_construction.p2_checkpoint_harness import run_batch_sequential as sequential
 from tests.sequential.synthetic import checkpoint
 from tests.sequential.test_memory_decision import release_at
 
@@ -57,3 +58,35 @@ def test_batch_b_001_restores_disk_release_before_natural_and_probe_dispatch(tmp
     with pytest.raises(ValueError, match="COMMON_DECISION_PACKET_CHANGED"):
         batch.execute_decision(tmp_path / "changed", changed, provider, model, "b1", plan)
     assert len(calls) == 3
+
+
+def test_batch_c_002_combines_disjoint_c0_conditions_for_exactly_one_visibility_run(tmp_path, monkeypatch):
+    matrix = tmp_path
+    batch.save_json(matrix / "manifest.json", {"cohort": "same"})
+    matrix_sha = sequential.file_hash(matrix / "manifest.json")
+    source = {"path": "visibility-original", "manifest_sha256": "original"}
+    pairs = [(matrix / f"audit-{i}", matrix / f"decisions-{i}") for i in range(2)]
+    for i, (audit, decisions) in enumerate(pairs, 1):
+        audit_plan = {"cohort_manifest_sha256": matrix_sha, "visibility_runs": {"case": source}}
+        batch.save_json(audit / "plan.json", audit_plan)
+        batch.save_json(decisions / "plan.json", {"audit_plan_sha256": batch.digest(audit_plan)})
+        cp = f"CP0{i}"
+        batch.save_json(audit / "case" / cp / "review.json", {"status": "PROVISIONAL_ELIGIBLE"})
+        batch.save_json(decisions / "case" / cp / "common.json", {})
+        batch.save_json(decisions / "case" / cp / sequential.ANCHOR / "b1" / "result.json", {"status": "SUCCESS"})
+
+    by_alias = sequential.collect_sealed_conditions(matrix, pairs, matrix / "sequential")
+    monkeypatch.setattr(sequential, "frozen_material", lambda *args: {"label": args[4]})
+    monkeypatch.setattr(sequential, "verified_response", lambda *args: ("response", "hash"))
+    args = (SimpleNamespace(alias="case"), source["path"], ["CP01", "CP02"], by_alias["case"])
+    assert list(sequential.sealed_packets(*args)) == ["CP01", "CP02"]
+    with pytest.raises(ValueError, match="MULTIPLE_C0_BASELINES_FOR_SAME_CHECKPOINT"):
+        sequential.sealed_packets(*args[:-1], by_alias["case"] * 2)
+
+    audit, decisions = pairs[1]
+    audit_plan = {"cohort_manifest_sha256": matrix_sha,
+                  "visibility_runs": {"case": {**source, "manifest_sha256": "different"}}}
+    batch.save_json(audit / "plan.json", audit_plan)
+    batch.save_json(decisions / "plan.json", {"audit_plan_sha256": batch.digest(audit_plan)})
+    with pytest.raises(ValueError, match="SEQUENTIAL_CONDITIONS_USE_DIFFERENT_VISIBILITY_RUNS"):
+        sequential.collect_sealed_conditions(matrix, pairs, matrix / "sequential")

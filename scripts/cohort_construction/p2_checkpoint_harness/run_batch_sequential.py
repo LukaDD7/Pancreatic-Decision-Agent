@@ -37,6 +37,7 @@ from scripts.cohort_construction.model_api import load_boyu_settings
 from .export_research_contract import ContractExport, _times, _anchor_ref
 from .run_batch_decisions import frozen_material, json_ref, provider_attempts
 from .run_batch_environment_review import ROOT, REVIEW_MODEL, audit_call, with_archive
+from .run_batch_outcome_review import verified_response
 from .run_batch_validation import ANCHOR, file_hash, git
 from .run_batch_validation import read
 from .run_development_transition import _safe_error
@@ -296,12 +297,57 @@ def replay(root, archive, commons, group, plan, provider):
         return receipt["status"]
 
 
+def collect_sealed_conditions(matrix, pairs, output):
+    matrix_path = matrix / "manifest.json"
+    matrix_sha = file_hash(matrix_path)
+    by_alias, seen = {}, set()
+    for audit, decisions in pairs:
+        if ({audit, decisions} & {matrix, output} or audit == decisions
+                or not all(path.is_relative_to(matrix) for path in (audit, decisions))):
+            raise ValueError("SEQUENTIAL_CONDITIONS_MUST_BE_SEPARATE_PRIVATE_DIRECTORIES")
+        if (audit, decisions) in seen:
+            raise ValueError("DUPLICATE_SEQUENTIAL_CONDITION")
+        seen.add((audit, decisions))
+        audit_plan, b_plan = read(audit / "plan.json"), read(decisions / "plan.json")
+        if b_plan["audit_plan_sha256"] != digest(audit_plan) or audit_plan["cohort_manifest_sha256"] != matrix_sha:
+            raise ValueError("SEQUENTIAL_COHORT_OR_AUDIT_CONDITION_CHANGED")
+        for alias, source in audit_plan["visibility_runs"].items():
+            conditions = by_alias.setdefault(alias, [])
+            if conditions and conditions[0][2] != source:
+                raise ValueError("SEQUENTIAL_CONDITIONS_USE_DIFFERENT_VISIBILITY_RUNS")
+            conditions.append((audit, decisions, source, audit_plan, b_plan))
+    return by_alias
+
+
+def sealed_packets(archive, visibility, labels, conditions):
+    commons = {}
+    for audit, decisions, _, audit_plan, b_plan in conditions:
+        for label in labels:
+            review = audit / archive.alias / label / "review.json"
+            unit = decisions / archive.alias / label
+            first = unit / ANCHOR / "b1" / "result.json"
+            if (not review.is_file() or read(review)["status"] != "PROVISIONAL_ELIGIBLE"
+                    or not first.is_file() or read(first)["status"] != "SUCCESS"):
+                continue
+            if not (unit / "common.json").is_file():
+                raise ValueError("SEALED_C0_PACKET_MISSING")
+            common = frozen_material(audit, unit, archive, visibility, label, audit_plan, b_plan)
+            if verified_response(first, common, "b1", ANCHOR) is None:
+                raise ValueError("SEALED_C0_RESPONSE_MISSING")
+            if label in commons:
+                raise ValueError("MULTIPLE_C0_BASELINES_FOR_SAME_CHECKPOINT")
+            commons[label] = common
+    return commons
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", type=Path, required=True)
     parser.add_argument("--audit", type=Path, required=True)
     parser.add_argument("--decisions", type=Path, required=True)
+    parser.add_argument("--additional-condition", type=Path, nargs=2, action="append", default=[],
+                        metavar=("AUDIT", "DECISIONS"), help="Add disjoint sealed B1 checkpoints from the same Visibility run")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--review-only", action="store_true")
@@ -312,19 +358,23 @@ def main():
             or not all(path.is_relative_to(matrix) for path in (audit, decisions, output))):
         parser.error("all conditions must have separate directories in the private matrix")
     cohort = read(matrix / "manifest.json")
-    audit_plan, b_plan = read(audit / "plan.json"), read(decisions / "plan.json")
-    if b_plan["audit_plan_sha256"] != digest(audit_plan) or audit_plan["cohort_manifest_sha256"] != file_hash(matrix / "manifest.json"):
-        raise ValueError("SEQUENTIAL_COHORT_OR_AUDIT_CONDITION_CHANGED")
+    pairs = [(audit, decisions)] + [tuple(path.resolve() for path in pair) for pair in args.additional_condition]
+    conditions_by_alias = collect_sealed_conditions(matrix, pairs, output)
+    b_plan = read(decisions / "plan.json")
     plan = {"execution_commit": git(ROOT, "rev-parse", "HEAD"), "runner_sha256": file_hash(Path(__file__)),
             "matrix_sha256": file_hash(matrix / "manifest.json"), "b_plan_sha256": digest(b_plan),
             "link_review_prompt_sha256": digest(LINK_PROMPT), "review_model": REVIEW_MODEL, "memory_decision_model": ANCHOR,
             "c0_condition": str(decisions), "clinical_status": "DEVELOPMENT_PROVISIONAL"}
+    if args.additional_condition:
+        plan["c0_additional_conditions"] = [{"audit": str(a), "audit_plan_sha256": file_hash(a / "plan.json"),
+            "b1": str(b), "b_plan_sha256": digest(read(b / "plan.json"))} for a, b in pairs[1:]]
     save_json(output / "plan.json", plan, immutable=True)
     provider = load_boyu_settings(ROOT, default_model=ANCHOR)
     cases = {c["alias"]: c for c in cohort["cases"] if c["alias"] in cohort["layer2_aliases"]}
 
     def run(item):
-        alias, source = item
+        alias, conditions = item
+        source = conditions[0][2]
         target = output / alias
         target.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -332,19 +382,7 @@ def main():
             if file_hash(visibility / "run-manifest.json") != source["manifest_sha256"]:
                 raise ValueError("AUDITED_VISIBILITY_RUN_CHANGED")
             archive, manifest = with_archive(visibility, cases)
-            commons = {}
-            for label in manifest["checkpoints"]:
-                review = audit / alias / label / "review.json"
-                if not review.is_file() or read(review)["status"] != "PROVISIONAL_ELIGIBLE":
-                    continue
-                unit = decisions / alias / label
-                first = unit / ANCHOR / "b1" / "result.json"
-                if not first.is_file() or read(first)["status"] != "SUCCESS":
-                    continue
-                common = frozen_material(audit, unit, archive, visibility, label, audit_plan, b_plan)
-                if read(first)["packet_sha256"] != common["release"]["packet_ref"]["sha256"]:
-                    raise ValueError("C0_PROJECTION_CHANGED")
-                commons[label] = common
+            commons = sealed_packets(archive, visibility, manifest["checkpoints"], conditions)
             result = review_links(archive, commons, target, plan, provider)
             groups = reviewed_groups(result["pairs"])
             save_json(target / "eligibility.json", {"review_status": result["status"], "eligible_b_packets": sorted(commons),
@@ -367,7 +405,7 @@ def main():
             print(json.dumps({"alias": alias, "status": type(exc).__name__}), flush=True)
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        list(pool.map(run, audit_plan["visibility_runs"].items()))
+        list(pool.map(run, conditions_by_alias.items()))
 
 
 if __name__ == "__main__":
