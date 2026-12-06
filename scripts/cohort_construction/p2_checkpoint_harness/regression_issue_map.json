@@ -92,6 +92,17 @@
       ]
     },
     {
+      "id": "EV-008",
+      "problem": "Three archived Visibility assertions placed only reason inside the citation. Rejection removed the complete result for one CT report.",
+      "root_cause_layer": "visibility_binding_rejected_disjoint_partial_nesting",
+      "implementation": "Merge a disjoint, complete action from the two containers and keep the unchanged citation and Runtime policy.",
+      "positive_control": "Replay the original mixed structure and verify exact report sections against the canonical counterfactual.",
+      "negative_control": "Reject duplicate action fields and preserve the valid sibling projection.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_ev008_recovers_report_when_only_reason_is_nested"
+      ]
+    },
+    {
       "id": "EV-007",
       "problem": "A complete Visibility action was placed inside its evidence citation, causing INVALID_ASSERTION_FIELDS at Runtime and omission from Memory.",
       "implementation": "Binding moves only the three complete misplaced action fields with no outer counterpart, then applies existing quote and Runtime checks. Original and normalized assertions and the repair receipt stay in the audit.",

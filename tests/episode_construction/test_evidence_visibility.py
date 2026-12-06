@@ -834,3 +834,26 @@ def test_ev007_conflicting_and_incomplete_nesting_only_rejects_affected_assertio
         == altered["evidence"]["quote"]
     )
     assert memory == scope.materialize([valid])[1]
+
+
+def test_ev008_recovers_report_when_only_reason_is_nested():
+    raw = "[original_findings]\n合成部位邻近动脉。\n[original_impression]\n性质待定。"
+    witness = "较早记录记载已阅片，发现合成部位邻近动脉。"
+    pool = pool_of(
+        record("report", "影像 · 合成", raw, clock("EXAMINED", "2020-01-01 09:00:00"),
+               clock("REPORTED", "2020-01-04 10:00:00")),
+        record("witness", "临床文书 · 合成", witness, clock("CREATED", "2020-01-01 11:00:00")),
+    )
+    scope = CheckpointVisibility(checkpoint("2020-01-03"), pool)
+    regular = assertion(quote("S1", raw), AVAILABLE, quote("S2", witness))
+    mixed = {**regular, "evidence": {**regular["evidence"], "reason": regular["reason"]}}
+    del mixed["reason"]
+    conflict = {**mixed, "reason": "第二份解释"}
+    state, memory = scope.materialize([mixed, conflict])
+    moved, rejected = state["assertions"]
+    assert moved["assertion"] == mixed and moved["normalized_assertion"] == regular
+    assert moved["normalization"]["issue_id"] == "EV-008" and moved["application"] == "APPLIED"
+    assert rejected["reason"] == "AMBIGUOUS_NESTED_ASSERTION_FIELDS"
+    assert memory == scope.materialize([regular])[1]
+    report = next(item for item in memory["evidence"] if item["evidence"] == pool.evidence_ids["S1"])
+    assert [item["text"] for item in report["excerpts"]] == ["合成部位邻近动脉。", "性质待定。"]
