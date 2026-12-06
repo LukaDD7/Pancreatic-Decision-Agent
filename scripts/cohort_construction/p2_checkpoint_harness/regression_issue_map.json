@@ -62,6 +62,16 @@
       ]
     },
     {
+      "id": "EP12-PROVIDER-001",
+      "problem": "Boyu accepted the Kimi route on synthetic capability probes but rejected the actual JSON-mode Construction request at the shared temperature of zero.",
+      "implementation": "Use the verified required temperature for this route in ModelRequest before hashing, authorization and dispatch.",
+      "positive_control": "A Kimi request with temperature 0.6 returns successfully on the compatibility probe and through the regular SDK request path.",
+      "negative_control": "The matched synthetic Kimi request fails at temperature 0.0 and the DeepSeek path retains temperature 0.0.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop"
+      ]
+    },
+    {
       "id": "EV-007",
       "problem": "A complete Visibility action was placed inside its evidence citation, causing INVALID_ASSERTION_FIELDS at Runtime and omission from Memory.",
       "implementation": "Binding moves only the three complete misplaced action fields with no outer counterpart, then applies existing quote and Runtime checks. Original and normalized assertions and the repair receipt stay in the audit.",

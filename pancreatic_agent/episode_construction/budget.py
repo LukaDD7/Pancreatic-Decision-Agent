@@ -105,6 +105,11 @@ class ProviderCapacity:
                 or not 0 < self.output_tokens <= self.context_tokens or not self.evidence):
             raise ValueError("INVALID_PROVIDER_CAPACITY")
 
+    @property
+    def temperature(self):
+        # Boyu's verified Kimi route rejects the shared zero-temperature setting.
+        return 0.6 if self.model == "kimi-k3.1-pro" and self.thinking == "disabled" else 0.0
+
     @classmethod
     def for_route(cls, adapter, model):
         endpoint, thinking = _route(adapter)
@@ -198,6 +203,10 @@ class EpisodeExecutionProfile:
             return min(self.budget.max_output_tokens, self.request_input_tokens + 1 - estimated_input_tokens)
         return self.budget.max_output_tokens
 
+    @property
+    def temperature(self):
+        return self.provider_capacity.temperature if self.provider_capacity else 0.0
+
     def validate_gateway(self, gateway, model):
         self.budget.validate_provider(gateway.provider_profile, model)
         if self.http_max_attempts != gateway.max_attempts:
@@ -216,6 +225,7 @@ class EpisodeExecutionProfile:
             "request_input_token_limit": self.request_input_tokens,
             "request_output_policy": ("REMAINING_CONTEXT_UP_TO_CONFIGURED_MAX" if self.development
                                       else "FIXED_OUTPUT_RESERVATION"),
+            **({"temperature": self.temperature} if self.temperature else {}),
             "provider_capacity": asdict(self.provider_capacity) if self.provider_capacity else None,
             "timeout_seconds": self.timeout_seconds,
             "timeout_policy": "SDK_AND_ATTEMPT_WALL_TIME" if self.development else "SDK",

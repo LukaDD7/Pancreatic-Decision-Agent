@@ -145,7 +145,13 @@ def test_independent_development_ignores_historical_unknown(development_cli, tmp
     assert len(adapter.calls) == 2
 
 
-def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli, monkeypatch, retry_delays):
+@pytest.mark.parametrize("model, temperature, context, output_limit", [
+    ("deepseek-v4-pro-0813", 0.0, 1_000_000, 393_216),
+    ("kimi-k3.1-pro", 0.6, 299_126, 131_072),
+])
+def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
+    development_cli, monkeypatch, retry_delays, model, temperature, context, output_limit,
+):
     """The previous path stopped on either SDK exception and used a new loop per turn."""
     _, delivery, output = development_cli
     def settings(*, repo, default_model):
@@ -169,6 +175,8 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
     async def respond(request):
         loops.append(asyncio.get_running_loop())
         bodies.append(json.loads(request.content))
+        if model == "kimi-k3.1-pro" and bodies[-1]["temperature"] != 0.6:
+            return httpx.Response(400, json={"error": {"message": "only 0.6 is allowed"}})
         if len(bodies) == 1:
             raise httpx.ConnectError("synthetic TLS failure")
         if len(bodies) == 2:
@@ -193,7 +201,8 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
 
     monkeypatch.setattr(openai, "AsyncOpenAI", sdk)
     assert cli.main(["--patient", ALIAS, "--package", str(delivery.parents[2]),
-                     "--output", str(output), "--stop-after", "episode-lifecycle"]) == 0
+                     "--output", str(output), "--model", model,
+                     "--stop-after", "episode-lifecycle"]) == 0
     assert len(clients) == 1
     assert len(set(loops)) == 1 and close_loops == [loops[0]]
     assert bodies[0] == bodies[1] == bodies[2] == bodies[3]
@@ -201,11 +210,13 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
     experiment, = output.iterdir()
     config = json.loads((experiment / "run_config.json").read_text())
     assert config["execution_profile"] == "development"
-    assert config["model"] == config["provider_capacity"]["model"] == "deepseek-v4-pro-0813"
+    assert config["model"] == config["provider_capacity"]["model"] == model
     assert {body["model"] for body in bodies} == {config["model"]}
-    assert config["budget"]["effective_request_tokens"] == 1_000_000
-    assert config["request_input_token_limit"] == 997_999
-    assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == 393_216
+    assert {body["temperature"] for body in bodies} == {temperature}
+    assert config.get("temperature", 0) == temperature
+    assert config["budget"]["effective_request_tokens"] == context
+    assert config["request_input_token_limit"] == context - 2_001
+    assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == output_limit
     assert config["timeout_seconds"] == 1_800
     assert config["http_max_attempts"] == 4
     result = json.loads((experiment / "result.json").read_text())
