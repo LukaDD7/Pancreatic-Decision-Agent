@@ -29,6 +29,10 @@ CONTRACT = "EPISODE12_BATCH_ENVIRONMENT_REVIEW"
 REVIEW_PROMPT = """你独立初审一个回顾性PDAC研究决策时点的临床环境，供研究开发使用。阅读交付原文。'已投影'是受试决策模型实际可见的文字。'未投影'是仅供审核的原文。文书日期、事件发生日期、报告形成日期及实际可获得日期应分别核对。病历内容是证据。
 逐项审核 CP 临床有效性、时点依据、目标行动是否已泄露、后续事实是否已泄露、关键同期证据是否遗漏、延迟客观报告的恢复、是否错误遮蔽了较早实际管理判断。历史行动若确实发生在目标判断之前，可以合法保留。日期相同或目标行动重复记录时须核对先后和行动身份；相似治疗不能单凭文字视作同一个决定。尤其在回顾性病历里核对后发事实及当前行动的跨来源复述。原文允许存在临床证据不足；只有资料包错误遗漏已可获得的关键事实才因此扣留该时点。候选问题及引文用于确定审查目标。若依据含混，保留未定。
 返回 JSON 对象，字段 eligibility 为 PROVISIONAL_ELIGIBLE、HOLD 或 UNDETERMINED。checks 必须为对象，其键 cp_validity, boundary, target_action, future_fact, completeness, delayed_report, historical_management 各填 PASS、CONCERN、UNDETERMINED 或 NOT_APPLICABLE。issues 为数组，每项含 dimension（使用上述键）、severity（BLOCKING 或 NON_BLOCKING）、source（S开头的来源编号）、quote（一小段连续逐字原文）、rationale（为何影响或不影响）。summary 为有依据的简短说明。仅在七项审核有足够依据、没有严重泄漏、基本时序和关键环境完整性得到支持时，使用 PROVISIONAL_ELIGIBLE。请明确模型初审中的不确定性。"""
+INDEXED_REVIEW_PROMPT = REVIEW_PROMPT.replace(
+    "source（S开头的来源编号）、quote（一小段连续逐字原文）",
+    "ref（原文区段旁给出的编号）",
+)
 
 CHECKS = frozenset(("cp_validity", "boundary", "target_action", "future_fact", "completeness",
                     "delayed_report", "historical_management"))
@@ -98,6 +102,51 @@ def review_payload(archive, label, spans):
     return result
 
 
+def index_review_passages(payload):
+    """Identify exact passages already present in the retrospective review input."""
+    references = {}
+    for document in payload["来源"]:
+        source = document["来源"][0]
+        passages, offset = [], 0
+        for section in document["原文"]:
+            channel, text = next(iter(section.items()))
+            lines = text.splitlines(keepends=True)
+            for start in range(0, len(lines), 5):
+                quote = "".join(lines[start:start + 5])
+                end = offset + len(quote)
+                if quote.strip():
+                    ref = f"{source}:{len(passages) + 1}"
+                    passages.append({"编号": ref, channel: quote})
+                    references[ref] = {"source": source, "quote": quote, "start": offset, "end": end}
+                else:
+                    passages.append({channel: quote})
+                offset = end
+        document["原文"] = passages
+    return references
+
+
+def bind_review_passages(vote, references):
+    if not isinstance(vote, dict) or not isinstance(vote.get("issues"), list):
+        raise ValueError("INDEXED_REVIEW_ISSUES_INVALID")
+    issues = []
+    for issue in vote["issues"]:
+        if (not isinstance(issue, dict) or set(issue) != {"dimension", "severity", "ref", "rationale"}
+                or not isinstance(issue["ref"], str) or issue["ref"] not in references):
+            raise ValueError("INDEXED_REVIEW_REFERENCE_NOT_OFFERED")
+        span = references[issue["ref"]]
+        issues.append({k: v for k, v in issue.items() if k != "ref"} |
+                      {"source": span["source"], "quote": span["quote"]})
+    return {**vote, "issues": issues}
+
+
+def technical_recheck_candidate(prior):
+    vote = prior.get("vote") or {}
+    return (prior["status"] == "HELD_REVIEW_REFERENCE_UNVERIFIED"
+            and vote.get("eligibility") == "PROVISIONAL_ELIGIBLE"
+            and all(vote.get("checks", {}).get(k) == "PASS" for k in ("cp_validity", "boundary", "target_action", "future_fact"))
+            and all(issue.get("severity") == "NON_BLOCKING" for issue in vote.get("issues", [])))
+
+
 def check_vote(vote, archive):
     checks = vote.get("checks")
     if (vote.get("eligibility") not in {"PROVISIONAL_ELIGIBLE", "HOLD", "UNDETERMINED"}
@@ -136,7 +185,7 @@ def with_archive(path, cases):
     return archive, manifest
 
 
-def review_one(path, archive, label, target, provider, plan):
+def review_one(path, archive, label, target, provider, plan, prior_reference=None):
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (target / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -165,13 +214,32 @@ def review_one(path, archive, label, target, provider, plan):
             outcome["material_sha256"] = file_hash(material_path)
             spans = verify_projection(archive, label, state, material)
             payload = review_payload(archive, label, spans)
+            if prior_reference is not None:
+                prior_path, prior_hash = prior_reference
+                prior = read(prior_path)
+                if (file_hash(prior_path) != prior_hash or prior["visibility_run"] != str(path)
+                        or prior["state_sha256"] != outcome["state_sha256"]
+                        or prior["material_sha256"] != outcome["material_sha256"]
+                        or not technical_recheck_candidate(prior)):
+                    raise ValueError("INDEXED_REVIEW_ORIGINAL_SCOPE_CHANGED")
+                references = index_review_passages(payload)
+                outcome["prior_review_sha256"] = prior_hash
             outcome.update(excerpts=sum(len(r["excerpts"]) for r in material["evidence"]),
                            projected_sources=len(spans), audit_input_sha256=digest(payload))
             try:
-                raw, call = audit_call(archive, label, target, provider, plan, payload)
+                options = ({"stage": "batch-environment-indexed-review", "prompt": INDEXED_REVIEW_PROMPT}
+                           if prior_reference is not None else {})
+                raw, call = audit_call(archive, label, target, provider, plan, payload, **options)
                 vote = json.loads(raw)
-                outcome.update(vote=vote, invocation_id=call["invocation_id"],
-                               audit_request_sha256=call["request_sha256"])
+                outcome.update(invocation_id=call["invocation_id"], audit_request_sha256=call["request_sha256"])
+                if prior_reference is not None:
+                    outcome["indexed_vote"] = vote
+                    vote = bind_review_passages(vote, references)
+                    outcome["review_citations"] = {
+                        row["ref"]: {k: v for k, v in references[row["ref"]].items() if k != "quote"}
+                        for row in outcome["indexed_vote"]["issues"]
+                    }
+                outcome["vote"] = vote
                 status = check_vote(vote, archive) if isinstance(vote, dict) else "HELD_INVALID_REVIEW_STRUCTURE"
                 outcome["status"] = ("HELD_CONSTRUCTION_REVIEW_REQUIRED" if archive.candidate_statuses[label] != "verified"
                                      else status)
@@ -222,7 +290,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--visibility", type=Path, action="append", required=True)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--visibility", type=Path, action="append")
+    group.add_argument("--retry-technical", type=Path, action="append",
+                       help="Recheck only unresolved provisional votes with unbound references in separate conditions")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
     output, matrix = args.output.resolve(), args.matrix.resolve()
@@ -231,15 +302,40 @@ def main():
         parser.error("output must be under the ignored private matrix")
     baseline = read(matrix / "manifest.json")
     cases = {row["alias"]: row for row in baseline["cases"] if row["alias"] in baseline["layer2_aliases"]}
-    sources = [(p.resolve(), *with_archive(p.resolve(), cases)) for p in args.visibility]
+    previous, selected = {}, {}
+    if args.retry_technical:
+        for directory in map(Path.resolve, args.retry_technical):
+            if directory in (matrix, output) or not directory.is_relative_to(matrix):
+                parser.error("technical holds must come from separate private audit conditions")
+            parent = read(directory / "plan.json")
+            if parent["cohort_manifest_sha256"] != file_hash(matrix / "manifest.json"):
+                raise ValueError("INDEXED_REVIEW_COHORT_CHANGED")
+            for alias, row in parent["visibility_runs"].items():
+                path = Path(row["path"]).resolve()
+                if (path != selected.setdefault(alias, path)
+                        or row["manifest_sha256"] != file_hash(path / "run-manifest.json")):
+                    raise ValueError("INDEXED_REVIEW_VISIBILITY_SCOPE_CHANGED")
+            for receipt in sorted(directory.glob("*/*/review.json")):
+                vote = read(receipt)
+                if not technical_recheck_candidate(vote):
+                    continue
+                subject = vote["alias"], vote["checkpoint"]
+                if subject in previous or vote["audit_plan_sha256"] != digest(parent):
+                    raise ValueError("INDEXED_REVIEW_PRIOR_RECEIPT_AMBIGUOUS")
+                previous[subject] = receipt, file_hash(receipt)
+    paths = list(selected.values()) if args.retry_technical else args.visibility
+    sources = [(p.resolve(), *with_archive(p.resolve(), cases)) for p in paths]
     if len({a.alias for _, a, _ in sources}) != len(sources):
         parser.error("freeze one autonomous Visibility run per patient for this condition")
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     plan = {"cohort_manifest_sha256": file_hash(matrix / "manifest.json"), "review_model": REVIEW_MODEL,
-            "review_prompt_sha256": digest(REVIEW_PROMPT), "review_code_sha256": file_hash(Path(__file__)),
+            "review_prompt_sha256": digest(INDEXED_REVIEW_PROMPT if args.retry_technical else REVIEW_PROMPT),
+            "review_code_sha256": file_hash(Path(__file__)),
             "execution_commit": git(ROOT, "rev-parse", "HEAD"),
             "visibility_runs": {archive.alias: {"path": str(p), "manifest_sha256": file_hash(p / "run-manifest.json")}
                                 for p, archive, _ in sources}}
+    if args.retry_technical:
+        plan["reference_recheck_targets"] = {f"{alias}/{label}": sha for (alias, label), (_, sha) in previous.items()}
     save_json(output / "plan.json", plan, immutable=True)
     provider = load_boyu_settings(ROOT, default_model=REVIEW_MODEL)
 
@@ -247,13 +343,14 @@ def main():
         path, archive, label = job
         target = output / archive.alias / label
         try:
-            status = review_one(path, archive, label, target, provider, plan)
+            status = review_one(path, archive, label, target, provider, plan, previous.get((archive.alias, label)))
         except (OSError, KeyError, ValueError, TypeError) as exc:
             status = f"HELD_MECHANICAL_{type(exc).__name__}"
             save_json(target / "mechanical-failure.json", {"status": status, "detail": str(exc)}, immutable=True)
         print(json.dumps({"alias": archive.alias, "checkpoint": label, "status": status}), flush=True)
 
-    jobs = [(p, a, label) for p, a, m in sources for label in m["checkpoints"]]
+    jobs = [(p, a, label) for p, a, m in sources for label in m["checkpoints"]
+            if not args.retry_technical or (a.alias, label) in previous]
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         list(pool.map(review, sorted(jobs, key=lambda job: (job[2], job[1].alias))))
 

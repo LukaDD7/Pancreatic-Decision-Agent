@@ -5,6 +5,7 @@ import pytest
 from pancreatic_agent.sequential.contracts import seal
 from pancreatic_agent.sequential.model_gateway import OpenAISDKAdapter
 from scripts.cohort_construction.p2_checkpoint_harness import run_batch_decisions as batch
+from scripts.cohort_construction.p2_checkpoint_harness import run_batch_environment_review as environment
 from scripts.cohort_construction.p2_checkpoint_harness import run_batch_sequential as sequential
 from tests.sequential.synthetic import checkpoint
 from tests.sequential.test_memory_decision import release_at
@@ -90,3 +91,35 @@ def test_batch_c_002_combines_disjoint_c0_conditions_for_exactly_one_visibility_
     batch.save_json(decisions / "plan.json", {"audit_plan_sha256": batch.digest(audit_plan)})
     with pytest.raises(ValueError, match="SEQUENTIAL_CONDITIONS_USE_DIFFERENT_VISIBILITY_RUNS"):
         sequential.collect_sealed_conditions(matrix, pairs, matrix / "sequential")
+
+
+def test_batch_b_002_indexed_review_keeps_exact_source_and_holds_unlicensed_references():
+    text = "可见第一行\r\n\r\n回顾性事实\n"
+    split = text.index("回顾")
+    sections = environment.source_view(SimpleNamespace(text=text), [(0, split)])
+    payload = {"来源": [{"来源": ["S1"], "原文": sections}]}
+    references = environment.index_review_passages(payload)
+    assert references["S1:1"] == {"source": "S1", "quote": text[:split], "start": 0, "end": split}
+    assert references["S1:2"] == {"source": "S1", "quote": text[split:], "start": split, "end": len(text)}
+    assert payload["来源"][0]["原文"][0]["已投影"] == text[:split]
+    assert payload["来源"][0]["原文"][1]["未投影"] == text[split:]
+
+    vote = {
+        "eligibility": "PROVISIONAL_ELIGIBLE", "summary": "材料齐备。",
+        "checks": dict.fromkeys(environment.CHECKS, "PASS"),
+        "issues": [{"dimension": "historical_management", "severity": "NON_BLOCKING",
+                    "ref": "S1:1", "rationale": "需另核对此前计划。"}],
+    }
+    archive = SimpleNamespace(pool=SimpleNamespace(sources={"S1": SimpleNamespace(authorized=True, text=text)}))
+    bound = environment.bind_review_passages(vote, references)
+    assert environment.check_vote(bound, archive) == "PROVISIONAL_ELIGIBLE"
+    assert vote["issues"][0]["ref"] == "S1:1"
+    old = dict(bound, issues=[dict(bound["issues"][0], quote="模型转述")])
+    held = {"status": environment.check_vote(old, archive), "vote": old}
+    assert environment.technical_recheck_candidate(held)
+    held["vote"] = {**old, "eligibility": "HOLD"}
+    assert not environment.technical_recheck_candidate(held)
+
+    vote["issues"][0]["ref"] = "S2:1"
+    with pytest.raises(ValueError, match="INDEXED_REVIEW_REFERENCE_NOT_OFFERED"):
+        environment.bind_review_passages(vote, references)

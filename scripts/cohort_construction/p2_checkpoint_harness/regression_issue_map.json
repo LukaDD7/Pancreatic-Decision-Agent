@@ -5,6 +5,17 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "BATCH-B-002",
+      "problem": "Real retrospective reviewers returned unlocatable free-text references while reporting no blocking clinical concern. The first rounds of scoped rebinding frequently left the evidence unresolved.",
+      "root_cause_layer": "audit_evidence_reference_interface",
+      "implementation": "In a separate condition, reviewers select identifiers of exact projected or withheld passages. Binding restores verbatim citation bytes and offsets before the unchanged release checks. No semantic holds enter this recheck.",
+      "positive_control": "A selected passage reaches the existing review gate with the original source wording and projection status.",
+      "negative_control": "An unoffered passage or prior semantic HOLD cannot qualify through reference binding.",
+      "required_tests": [
+        "tests/sequential/test_batch_decisions.py::test_batch_b_002_indexed_review_keeps_exact_source_and_holds_unlicensed_references"
+      ]
+    },
+    {
       "id": "EV-009",
       "problem": "A valid narrative source selection can contain a rejected historical excerpt or a rejected excerpt with an explicit future date.",
       "first_observed_stage": "visibility_selection_resolution",
