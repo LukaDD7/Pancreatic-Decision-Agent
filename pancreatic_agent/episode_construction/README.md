@@ -53,7 +53,7 @@ VSCode 在项目根目录启动模块 `pancreatic_agent.episode_construction.vis
 
 以下命令供旧版 Normalization、Lifecycle 和 Transition 实验复查。历史 Pilot 及既有归档保持原状。需要重新建立 V6 归档时，使用包含 V6 Construction 的本地开发环境，设置 `PDAC_CP_CONSTRUCTION_EXPERIMENT=1` 后运行 Discovery 与 CP Construction。验证协议适用于以 V6 归档接续的 V0.2 路径。
 
-在开发工作树根目录执行以下命令。本地 `.venv` 指向已验证的 Python 3.11 环境，`.env.local` 中的 `PDAC_EPISODE_PACKAGE` 指向已交付的脱敏病例包。可用 `--package` 指定另一份获准的交付包。Development Profile 默认使用 Boyu 的 `deepseek-v4.1-flash`，可用 `BOYU_MODEL`、`--model` 依次覆盖。模型、端点和 thinking 模式以能力表绑定。[能力表](../../config/episode_provider_capabilities.json)
+在开发工作树根目录执行以下命令。本地 `.venv` 指向已验证的 Python 3.11 环境，`.env.local` 中的 `PDAC_EPISODE_PACKAGE` 指向已交付的脱敏病例包。可用 `--package` 指定另一份获准的交付包。主入口与证据可见性入口的 Development Profile 默认使用 Boyu 的 `deepseek-v4-pro-0813`，可用 `BOYU_MODEL`、`--model` 依次覆盖。模型、端点和 thinking 模式以能力表绑定。[能力表](../../config/episode_provider_capabilities.json)
 
 ```bash
 PYTHONPATH="$PWD" .venv/bin/python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_live \

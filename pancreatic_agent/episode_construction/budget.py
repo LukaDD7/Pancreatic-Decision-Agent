@@ -10,7 +10,7 @@ from pathlib import Path
 BASELINE_REQUEST_TOKENS = 131_072
 LEGACY_STAGE_INPUT_TOKENS = 100_000
 ORIGINAL_CASE_TOKEN_CAP = 500_000
-DEFAULT_DEVELOPMENT_MODEL = "deepseek-v4.1-flash"
+DEFAULT_DEVELOPMENT_MODEL = "deepseek-v4-pro-0813"
 PROVIDER_CAPABILITIES_PATH = Path(__file__).resolve().parents[2] / "config/episode_provider_capabilities.json"
 CUMULATIVE_BUDGET_FIELDS = (
     "case_request_cap", "case_token_cap", "global_request_cap", "global_token_cap",

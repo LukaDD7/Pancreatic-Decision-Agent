@@ -18,6 +18,14 @@
   {
     "endpoint": "https://apicz.boyuerichdata.com/v1",
     "thinking": "disabled",
+    "model": "deepseek-v4-pro-0813",
+    "context_tokens": 1000000,
+    "output_tokens": 393216,
+    "evidence": "Boyu synthetic context and max_tokens probes and Alibaba Cloud Model Studio snapshot limits for deepseek-v4-pro-0813, 2026-12-06"
+  },
+  {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "thinking": "disabled",
     "model": "z-ai/glm-5.3",
     "context_tokens": 1048576,
     "output_tokens": 131072,

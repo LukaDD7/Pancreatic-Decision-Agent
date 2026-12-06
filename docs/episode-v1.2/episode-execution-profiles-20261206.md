@@ -1,6 +1,6 @@
 # Episode Harness 模型调用与预算审计
 
-审计基线为 `86a32b9`。追踪范围包括单病例构建、V6 CP Construction、证据可见性、VS Code 启动入口、历史 Pilot 及其授权续跑。独立的旧版 P2 Harness 和 Layer 2 实验使用各自的入口及授权。
+审计基线为 `86a32b9`，正文记录 `f64df0e` 的预算整改。追踪范围包括单病例构建、V6 CP Construction、证据可见性、VS Code 启动入口、历史 Pilot 及其授权续跑。独立的旧版 P2 Harness 和 Layer 2 实验使用各自的入口及授权。[当前 Development 默认模型](../../pancreatic_agent/episode_construction/README.md#历史开发入口与-vscode)
 
 ## 配置到实际 API 请求
 
@@ -62,3 +62,17 @@
 ## 验证
 
 回归清单登记为 `EP12-PROFILE-001` 至 `005`。合成端到端对照完成一个有 121 次工具交互的 Discovery，并在第 122 次请求提交结果。台账记录 1,586,000 个合成 tokens，四条旧累计阈值均发出告警。另有 Production 四项阻断及历史续跑、完整消息容量、超时和重试、费用回执与证据分页对照。Boyu 实际调用只使用合成材料，无患者文书。 [回归清单](../../scripts/cohort_construction/p2_checkpoint_harness/regression_issue_map.json) · [测试和 Provider 回执](../../receipts/episode-execution-profiles-20261206.json)
+
+## 后续默认模型切换
+
+Development 主入口与证据可见性入口默认使用 `deepseek-v4-pro-0813`。能力表为这个 Boyu 别名登记 1,000,000 tokens 的有效窗口和 393,216 tokens 的最大输出。模型容量按部署路由绑定。Boyu 返回的输入上限与同名快照公开的窗口相符。输出额度仍由完整消息的估算余量决定。[同名快照规格](https://www.alibabacloud.com/help/en/model-studio/deepseek-v4-pro#deepseek-v4-pro-0813)
+
+| Boyu 合成对照 | 返回 | 请求 SHA-256 |
+| --- | --- | --- |
+| 短回复，`max_tokens=393216` | HTTP 200，供应商报告输入 23、输出 5 tokens | `ceb03eee16f4a9805489e5145bfb68285f2784edfbff773363593ef8460e8126` |
+| 接近输入上限，`max_tokens=50000` | HTTP 200，供应商报告输入 995,023、输出 5 tokens | `b73bd9bff1024383e48194c97f7d4072e2d855427f939448c44778ae18dd889c` |
+| 超出输入上限 | HTTP 400，`invalid_parameter_error`，供应商报告上限 1,000,000 | `91d0798f27fa3f3bd84e9752aef724ba0714e7957a318cffe8c0f75fc53a7c06` |
+
+省略 `--model` 的合成 Discovery 已完成。生效配置哈希为 `38c7b0083f9b3a54d1de7bc3085ce94c2aad967d1af50aaff2f023f5a907dbfb`，两次成功请求均使用 `deepseek-v4-pro-0813`，供应商合计报告 6,482 tokens，费用状态为 `UNKNOWN`。
+
+隔离检出的全量离线回归通过 1,234 项测试及 98 项子测试，报告 SHA-256 为 `33a83d9f68ad8ff8a521a12179f0d6a2744e4af77a4e4195cc8d391680436d5c`。

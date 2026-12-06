@@ -148,11 +148,13 @@ def test_independent_development_ignores_historical_unknown(development_cli, tmp
 def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli, monkeypatch, retry_delays):
     """The previous path stopped on either SDK exception and used a new loop per turn."""
     _, delivery, output = development_cli
-    settings = SimpleNamespace(
-        api_key="SYNTHETIC", chat_completions_url="https://apicz.boyuerichdata.com/v1/chat/completions",
-        thinking="disabled", model=DEFAULT_DEVELOPMENT_MODEL,
-    )
-    monkeypatch.setattr(cli, "load_boyu_settings", lambda **kwargs: settings)
+    def settings(*, repo, default_model):
+        return SimpleNamespace(
+            api_key="SYNTHETIC", chat_completions_url="https://apicz.boyuerichdata.com/v1/chat/completions",
+            thinking="disabled", model=default_model,
+        )
+
+    monkeypatch.setattr(cli, "load_boyu_settings", settings)
     real_sdk = openai.AsyncOpenAI
     clients, loops, close_loops, bodies = [], [], [], []
     answers = [
@@ -199,7 +201,10 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(development_cli
     experiment, = output.iterdir()
     config = json.loads((experiment / "run_config.json").read_text())
     assert config["execution_profile"] == "development"
-    assert config["budget"]["effective_request_tokens"] == 1_048_576
+    assert config["model"] == config["provider_capacity"]["model"] == "deepseek-v4-pro-0813"
+    assert {body["model"] for body in bodies} == {config["model"]}
+    assert config["budget"]["effective_request_tokens"] == 1_000_000
+    assert config["request_input_token_limit"] == 997_999
     assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == 393_216
     assert config["timeout_seconds"] == 1_800
     assert config["http_max_attempts"] == 4
@@ -469,7 +474,7 @@ def test_ep12_profile_002_provider_bounds_and_output_reservation(development_cli
     run, _, _ = development_cli
     adapter = SimpleNamespace(base_url="https://apicz.boyuerichdata.com/v1", thinking="disabled")
     with pytest.raises(ValueError, match="EFFECTIVE_WINDOW_EXCEEDS_PROVIDER_CAPACITY"):
-        EpisodeExecutionProfile.for_development(adapter, DEFAULT_DEVELOPMENT_MODEL, effective_request_tokens=1_048_577)
+        EpisodeExecutionProfile.for_development(adapter, DEFAULT_DEVELOPMENT_MODEL, effective_request_tokens=1_000_001)
     with pytest.raises(ValueError, match="MAX_OUTPUT_EXCEEDS_PROVIDER_CAPACITY"):
         EpisodeExecutionProfile.for_development(adapter, DEFAULT_DEVELOPMENT_MODEL, max_output_tokens=393_217)
     with pytest.raises(ValueError, match="EPISODE_PROVIDER_ROUTE_NOT_VERIFIED"):
