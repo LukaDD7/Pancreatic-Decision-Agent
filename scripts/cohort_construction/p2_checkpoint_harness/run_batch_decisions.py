@@ -202,7 +202,7 @@ def main():
     p.add_argument("--workers", type=int, default=6)
     args = p.parse_args()
     matrix, output, audit = (x.resolve() for x in (args.matrix, args.output, args.audit))
-    private = Path(git(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent / "private"
+    private = Path(git(matrix, "rev-parse", "--show-toplevel")) / "private"
     if (not output.is_relative_to(matrix) or not audit.is_relative_to(matrix) or output in {matrix, audit}
             or not matrix.is_relative_to(private)):
         p.error("output and audit must be separate conditions inside the private matrix")
