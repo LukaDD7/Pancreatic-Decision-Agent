@@ -5,6 +5,18 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "BATCH-A-001",
+      "problem": "Real Construction comparison votes grouped two candidates from one route under SAME_POINT, assigned candidates twice, or returned findings without offered citations.",
+      "first_observed_stage": "cross_model_construction_review_validation",
+      "root_cause_layer": "one_shot_semantic_review_grouping_and_reference_contract",
+      "implementation": "Send only malformed assignments and unbound findings to a separate reviewer condition. Merge the response within that scope and validate the full review again.",
+      "positive_control": "A corrected grouping and offered citation save a usable review with other assignments, findings, and the original receipt intact.",
+      "negative_control": "A finding citing a passage outside its offered scope remains held.",
+      "required_tests": [
+        "tests/sequential/test_batch_decisions.py::test_batch_a_001_repairs_only_failed_construction_review_items"
+      ]
+    },
+    {
       "id": "BATCH-B-003",
       "problem": "The actual operative choice was visible in a later discharge summary inside a packet sent to all three independent decision models. The independently reviewed byte-exact projection had been marked provisionally eligible.",
       "first_observed_stage": "postrelease_review_of_actual_decision_requests",

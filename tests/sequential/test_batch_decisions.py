@@ -1,9 +1,13 @@
 from types import SimpleNamespace
+import json
 
 import pytest
 
+from pancreatic_agent.episode_construction import budget
+from pancreatic_agent.episode_construction.runtime import digest
 from pancreatic_agent.sequential.contracts import seal
 from pancreatic_agent.sequential.model_gateway import OpenAISDKAdapter
+from scripts.cohort_construction.p2_checkpoint_harness import run_batch_construction_repair as construction_repair
 from scripts.cohort_construction.p2_checkpoint_harness import run_batch_decisions as batch
 from scripts.cohort_construction.p2_checkpoint_harness import run_batch_environment_review as environment
 from scripts.cohort_construction.p2_checkpoint_harness import run_batch_packet_review as packet_review
@@ -11,6 +15,17 @@ from scripts.cohort_construction.p2_checkpoint_harness import run_batch_sequenti
 from scripts.cohort_construction.p2_checkpoint_harness import summarize_batch_validation as summary
 from tests.sequential.synthetic import checkpoint
 from tests.sequential.test_memory_decision import release_at
+
+
+def _synthetic_provider(tmp_path, monkeypatch, model):
+    endpoint = "https://provider.example.test/v1"
+    capabilities = tmp_path / "synthetic-provider-capabilities.json"
+    capabilities.write_text(json.dumps([{
+        "endpoint": endpoint, "model": model, "thinking": "disabled",
+        "context_tokens": 1_000_000, "output_tokens": 393_216, "evidence": "SYNTHETIC_CONTROL_ONLY",
+    }]))
+    monkeypatch.setattr(budget, "PROVIDER_CAPABILITIES_PATH", capabilities)
+    return SimpleNamespace(api_key="fixture", thinking="disabled", chat_completions_url=endpoint + "/chat/completions")
 
 
 def test_batch_b_001_restores_disk_release_before_natural_and_probe_dispatch(tmp_path, monkeypatch):
@@ -28,7 +43,7 @@ def test_batch_b_001_restores_disk_release_before_natural_and_probe_dispatch(tmp
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=close)
     monkeypatch.setattr(batch, "OpenAISDKAdapter", lambda **kwargs: OpenAISDKAdapter(**kwargs, client=client))
-    provider = SimpleNamespace(api_key="fixture", thinking="disabled", chat_completions_url="https://apicz.boyuerichdata.com/v1/chat/completions")
+    provider = _synthetic_provider(tmp_path, monkeypatch, model)
     cp = checkpoint()
     release, _ = release_at(cp)
     packet = {"管理问题": batch.QUESTION, "资料": [{"病历原文": ["合成资料。"]}]}
@@ -85,6 +100,56 @@ def test_packet_review_binds_findings_to_an_offered_passage():
         packet_review.validate_vote({"findings": [finding]}, {"P2": {}})
 
 
+@pytest.mark.parametrize("offered_citation", [True, False])
+def test_batch_a_001_repairs_only_failed_construction_review_items(tmp_path, monkeypatch, offered_citation):
+    matrix = tmp_path / "private" / "matrix"
+    archive_path = matrix / "fixture-archive"
+    source = matrix / "construction-cross-review" / "fixture-patient" / "review.json"
+    target = matrix / "construction-cross-repair" / source.parent.name
+    nodes = {
+        "P1": {"流程": "R1", "原文锚点": {"P1E1": "合成甲"}},
+        "P2": {"流程": "R1", "原文锚点": {"P2E1": "合成乙"}},
+        "P3": {"流程": "R2", "原文锚点": {}},
+        "P4": {"流程": "R2", "原文锚点": {"P4E1": "合成丙"}},
+    }
+    bindings = {key: {"archive": str(archive_path)} for key in nodes}
+    preserved_finding = {"kind": "BOUNDARY", "members": ["P4"], "reason": "合成时点依据", "anchors": ["P4E1"]}
+    invalid_group = {"relation": "SAME_POINT", "members": ["P1", "P2", "P3"], "reason": "待复核"}
+    invalid_finding = {"kind": "DUPLICATION", "members": ["P1", "P2"], "reason": "待核实", "anchors": []}
+    vote = {"matches": [invalid_group], "unresolved": [], "unmatched": ["P4"],
+            "findings": [invalid_finding, preserved_finding]}
+    parent = {"bindings": bindings, "vote": vote, "input_sha256": digest({"候选": nodes}),
+              "status": "HELD_REVIEW_CITATIONS_OR_COVERAGE"}
+    batch.save_json(source, parent)
+    plan = {"parents": {source.parent.name: {"sha256": construction_repair.file_hash(source)}}}
+    archive = SimpleNamespace(checkpoints={"CP01": object()})
+    monkeypatch.setattr(construction_repair, "git", lambda *args: str(tmp_path))
+    monkeypatch.setattr(construction_repair, "Archive", lambda path: archive)
+    monkeypatch.setattr(construction_repair, "review_input", lambda archives: (nodes, bindings))
+
+    def review(*args, **kwargs):
+        payload = args[-1]
+        assert set(payload["待复核候选"]) == {"P1", "P2", "P3"}
+        assert set(payload["待绑定发现"]) == {"1"}
+        assert "P4" not in json.dumps(payload)
+        patch = {"grouping": {"matches": [{**invalid_group, "relation": "POSSIBLE_SPLIT_MERGE"}],
+                              "unresolved": [], "unmatched": []},
+                 "citations": {"1": ["P1E1"] if offered_citation else ["P4E1"]}}
+        return json.dumps(patch), {"invocation_id": "fixture", "request_sha256": "fixture"}
+
+    monkeypatch.setattr(construction_repair, "audit_call", review)
+    status = construction_repair.repair_review(matrix, target, source, plan, object())
+    result = batch.read(target / "review.json")
+    assert batch.read(source) == parent
+    assert status == ("MODEL_REVIEWED" if offered_citation else "HELD_REPAIR")
+    if offered_citation:
+        assert result["vote"]["unmatched"] == ["P4"]
+        assert result["vote"]["findings"][1] == preserved_finding
+        assert result["vote"]["findings"][0]["anchors"] == ["P1E1"]
+    else:
+        assert "vote" not in result
+
+
 def test_batch_b_003_snapshot_retains_dispatches_but_breaks_contaminated_c1_chain(tmp_path, monkeypatch):
     model = batch.DECISION_MODELS[0]
 
@@ -97,7 +162,7 @@ def test_batch_b_003_snapshot_retains_dispatches_but_breaks_contaminated_c1_chai
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=close)
     monkeypatch.setattr(batch, "OpenAISDKAdapter", lambda **kwargs: OpenAISDKAdapter(**kwargs, client=client))
-    provider = SimpleNamespace(api_key="fixture", thinking="disabled", chat_completions_url="https://apicz.boyuerichdata.com/v1/chat/completions")
+    provider = _synthetic_provider(tmp_path, monkeypatch, model)
     cp = checkpoint()
     release, _ = release_at(cp)
     case = release.patient_id

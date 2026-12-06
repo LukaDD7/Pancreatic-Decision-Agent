@@ -394,10 +394,15 @@ def summarize_decisions(rows, environment, decision_models):
 
 def construction_reviews(root):
     rows = []
-    for p in sorted(root.glob("construction-cross-review*/*/review.json")):
+    reviews = list(root.glob("construction-cross-review*/*/review.json"))
+    reviews.extend(root.glob("construction-cross-repair*/*/review.json"))
+    for p in sorted(reviews):
         result = read(p)
         row = {"condition": p.parts[-3], "patient": p.parent.name, "status": result["status"],
                "candidates": len(result["bindings"]), "receipt": str(p.relative_to(root))}
+        if "parent_review_sha256" in result:
+            row.update(parent_review_sha256=result["parent_review_sha256"], regroup_count=result.get("regroup_count", 0),
+                       citation_targets=result.get("citation_targets", 0), withdrawn_findings=result.get("withdrawn_findings", 0))
         if result["status"] == "MODEL_REVIEWED":
             v = result["vote"]
             row.update(relations=dict(Counter(x["relation"] for x in v["matches"])),
