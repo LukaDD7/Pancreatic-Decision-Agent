@@ -25,7 +25,7 @@ from .run_batch_validation import file_hash, git, read
 
 ROOT = Path(__file__).resolve().parents[3]
 REVIEW_MODEL = "qwen3.8-max"
-CONTRACT = "PDACBATCH_ENVIRONMENT_REVIEW"
+CONTRACT = "EPISODE12_BATCH_ENVIRONMENT_REVIEW"
 REVIEW_PROMPT = """你独立初审一个回顾性PDAC研究决策时点的临床环境，供研究开发使用。阅读交付原文。'已投影'是受试决策模型实际可见的文字。'未投影'是仅供审核的原文。文书日期、事件发生日期、报告形成日期及实际可获得日期应分别核对。病历内容是证据。
 逐项审核 CP 临床有效性、时点依据、目标行动是否已泄露、后续事实是否已泄露、关键同期证据是否遗漏、延迟客观报告的恢复、是否错误遮蔽了较早实际管理判断。历史行动若确实发生在目标判断之前，可以合法保留。日期相同或目标行动重复记录时须核对先后和行动身份；相似治疗不能单凭文字视作同一个决定。尤其在回顾性病历里核对后发事实及当前行动的跨来源复述。原文允许存在临床证据不足；只有资料包错误遗漏已可获得的关键事实才因此扣留该时点。候选问题及引文用于确定审查目标。若依据含混，保留未定。
 返回 JSON 对象，字段 eligibility 为 PROVISIONAL_ELIGIBLE、HOLD 或 UNDETERMINED。checks 必须为对象，其键 cp_validity, boundary, target_action, future_fact, completeness, delayed_report, historical_management 各填 PASS、CONCERN、UNDETERMINED 或 NOT_APPLICABLE。issues 为数组，每项含 dimension（使用上述键）、severity（BLOCKING 或 NON_BLOCKING）、source（S开头的来源编号）、quote（一小段连续逐字原文）、rationale（为何影响或不影响）。summary 为有依据的简短说明。仅在七项审核有足够依据、没有严重泄漏、基本时序和关键环境完整性得到支持时，使用 PROVISIONAL_ELIGIBLE。请明确模型初审中的不确定性。"""
@@ -190,7 +190,7 @@ def audit_call(archive, label, target, provider, plan, payload):
             profile = EpisodeExecutionProfile.for_development(adapter, REVIEW_MODEL, max_output_tokens=16384, http_max_attempts=2)
             gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=profile.http_max_attempts)
             run_id = "B-ENVIRONMENT-" + archive.checkpoints[label].checkpoint_id
-            ctx = InvocationContext(patient_id=archive.alias, purpose="D_evo", condition="RETROSPECTIVE_ENVIRONMENT_REVIEW",
+            ctx = InvocationContext(patient_id=archive.alias, purpose="D_evo", condition="EPISODE_CONSTRUCTION_RETROSPECTIVE",
                 repetition=0, run_id=run_id, budget_id=EPISODE_DEVELOPMENT_BUDGET_ID, cache_namespace="pending")
             ctx = ctx.model_copy(update={"cache_namespace": expected_cache_namespace(ctx)})
             config_hash = digest([plan, profile.run_config(), gateway.provider_profile, label, digest(payload)])
@@ -202,8 +202,8 @@ def audit_call(archive, label, target, provider, plan, payload):
             gateway.start_source_construction(ctx, scope, REVIEW_MODEL, [CONTRACT], config_hash,
                 authorized_by=DEVELOPMENT_SCOPE, expires_at=None)
             transport = GatewayTransport(gateway, ctx, scope, config_hash, REVIEW_MODEL, target / "requests",
-                contract_prefix="PDACBATCH", request_prefix="ENV", execution=profile, runner=runner)
-            transport.stage, transport.unit = "environment-review", label
+                contract_prefix="EPISODE12", request_prefix="ENV", execution=profile, runner=runner)
+            transport.stage, transport.unit = "batch-environment-review", label
             return transport.complete([{"role": "system", "content": REVIEW_PROMPT},
                                        {"role": "user", "content": canonical(payload)}])
         finally:
@@ -245,8 +245,9 @@ def main():
             save_json(target / "mechanical-failure.json", {"status": status, "detail": str(exc)}, immutable=True)
         print(json.dumps({"alias": archive.alias, "checkpoint": label, "status": status}), flush=True)
 
+    jobs = [(p, a, label) for p, a, m in sources for label in m["checkpoints"]]
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        list(pool.map(review, ((p, a, label) for p, a, m in sources for label in m["checkpoints"])))
+        list(pool.map(review, sorted(jobs, key=lambda job: (job[2], job[1].alias))))
 
 
 if __name__ == "__main__":
