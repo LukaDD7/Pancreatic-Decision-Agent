@@ -2,6 +2,30 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "PDAC Episode · CP Construction（No Normalization）",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.cohort_construction.p2_checkpoint_harness.run_episode_live",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env.local",
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}",
+        "PDAC_CP_CONSTRUCTION_EXPERIMENT": "1"
+      },
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "args": [
+        "--patient", "SCALE-01",
+        "--reuse-from", "${workspaceFolder}/private/episode-harness-dev/SCALE-01-eksmq80p",
+        "--rerun-from", "domain-projection",
+        "--stop-after", "cp-adjudication",
+        "--max-output-tokens", "40000",
+        "--timeout-seconds", "300",
+        "--output", "${workspaceFolder}/private/episode-harness-dev"
+      ]
+    },
+    {
       "name": "PDAC Episode · SCALE-01 从 CP 到 Lifecycle（Boyu DeepSeek）",
       "type": "debugpy",
       "request": "launch",

@@ -1118,6 +1118,252 @@ class LiveCase:
         self.rebuild()
         save_json(self.out/"responses.json",[r.model_dump(mode="json") for r in self.responses])
 
+    def run_cp_construction_experiment(self):
+        """Construct CPs directly from Discovery, without Normalization."""
+
+        # Reuse the existing source-bound Discovery input.
+        events = self.result["model_inputs"]["domain-projection"]["events"]
+
+        payload = translate(
+            {"clinical_events": events},
+            self.handles,
+        )
+        assert_model_surface(payload)
+
+        # Load the independent experiment prompt.
+        skill_path = (
+            self.registry.skill_overrides
+            / "cp-adjudication"
+            / "CONSTRUCTION_EXPERIMENT.md"
+        )
+        skill_body = skill_path.read_text(encoding="utf-8")
+
+        task_input = {
+            "stage": "cp-construction-experiment",
+            "input": payload,
+        }
+
+        save_json(
+            self.out / "cp-construction-input.json",
+            {
+                "input": task_input,
+                "skill": skill_body,
+                "skill_sha256": digest(skill_body),
+                "model": self.model,
+            },
+        )
+
+        if TokenMeter().measure_text(canonical(task_input)) > self.task_input_token_limit:
+            raise ValueError("CP_CONSTRUCTION_INPUT_EXCEEDS_CONTEXT")
+
+        # Reuse the existing authorized Gateway and Agent runtime.
+        self.transport.stage = "cp-adjudication"
+        self.transport.unit = "construction-experiment"
+
+        actual = self.usage()
+        self.harness.case_budget.spent_requests = actual["supplier_requests"]
+        self.harness.case_budget.spent_tokens = actual["reported_tokens"]
+
+        session = self.harness.session_for(
+            "cp-construction-experiment"
+        )
+
+        registry = self.harness.new_registry(session=session)
+        registry.spill = None
+        self.source_tools.install(registry)
+
+        agent = self.harness.agent(
+            registry=registry,
+            system_prompt=(
+                LIVE_SYSTEM_PROMPT
+                + "\n本次任务是独立的 CP Construction 实验。"
+                + "\n以本次已加载的 cp-construction-experiment Skill 为唯一任务契约。"
+                + "\n无需加载其他阶段的 Skill，不沿用旧 CP Adjudication 的输出字段。"
+            ),
+            session=session,
+        )
+        agent.compaction = None
+
+        session.append(
+            S.SKILL_LOAD,
+            {
+                "name": "cp-construction-experiment",
+                "text": "[skill: cp-construction-experiment]\n\n" + skill_body,
+            },
+        )
+
+        print(
+            self.alias,
+            "CP Construction experiment",
+            len(events),
+            "Discovery events",
+            flush=True,
+        )
+
+        # The Agent sees the entire event set in one Session.
+        turn = agent.act(canonical(task_input))
+
+        # Preserve the original experimental output.
+        output = {
+            "classification": "DEVELOPMENT_EXPERIMENT",
+            "clinical_status": "AGENT_PROVISIONAL",
+            "model": self.model,
+            "normalization_used": False,
+            "discovery_event_count": len(events),
+            "input_sha256": digest(task_input),
+            "skill_sha256": digest(skill_body),
+            "ok": turn.ok,
+            "stop": turn.stop,
+            "final": turn.final,
+            "usage": self.usage(),
+        }
+
+        save_json(
+            self.out / "cp-construction-experiment.json",
+            output,
+        )
+
+        if not turn.ok or not isinstance(turn.final, dict):
+            raise RuntimeError("CP_CONSTRUCTION_NOT_COMPLETE")
+
+        items = turn.final.get("items")
+        if not isinstance(items, list):
+            raise ValueError("CP_CONSTRUCTION_INVALID_ITEMS")
+
+        # Resolve existing evidence references programmatically.
+        # Only newly discovered quotations require source binding.
+        reverse = {v: k for k, v in self.handles.items()}
+
+        evidence_index = {
+            evidence["evidence_ref"]: {
+                "event_handle": event["candidate_handle"],
+                "citation": evidence,
+            }
+            for event in payload["clinical_events"]
+            for evidence in event["evidence"]
+        }
+
+        verified = []
+        review_required = []
+        rejected = []
+
+        for item in items:
+            if not isinstance(item, dict):
+                rejected.append({
+                    "item": item,
+                    "error": "INVALID_CP_OBJECT",
+                })
+                continue
+
+            refs = item.get("evidence_refs", [])
+            new_citations = item.get("new_citations", [])
+
+            resolved_citations = []
+            event_handles = []
+            reference_issues = []
+            contract_issues = []
+
+            # Existing evidence: resolve IDs, no repeated quote binding.
+            if not isinstance(refs, list):
+                reference_issues.append("INVALID_EVIDENCE_REFS")
+                refs = []
+
+            for ref in refs:
+                if not isinstance(ref, str) or ref not in evidence_index:
+                    reference_issues.append(
+                        f"UNKNOWN_EVIDENCE_REF:{ref}"
+                    )
+                    continue
+
+                entry = evidence_index[ref]
+
+                if entry["citation"] not in resolved_citations:
+                    resolved_citations.append(entry["citation"])
+
+                if entry["event_handle"] not in event_handles:
+                    event_handles.append(entry["event_handle"])
+
+            # Newly discovered evidence: verify against permitted sources.
+            if not isinstance(new_citations, list):
+                reference_issues.append("INVALID_NEW_CITATIONS")
+                new_citations = []
+
+            for citation in new_citations:
+                try:
+                    if not isinstance(citation, dict):
+                        raise ValueError("INVALID_CITATION")
+
+                    if not citation.get("source_handle") or not citation.get("quote"):
+                        raise ValueError("MISSING_SOURCE_OR_QUOTE")
+
+                    self.validate_item(
+                        "discovery",
+                        translate({"citations": [citation]}, reverse),
+                    )
+
+                    resolved_citations.append(citation)
+
+                except (ValueError, BindingError, TypeError, AttributeError) as exc:
+                    reference_issues.append({
+                        "citation": citation,
+                        "error": str(exc),
+                    })
+
+            # Check semantic field presence without making clinical judgments.
+            for field in (
+                "decision_question",
+                "clinical_phase",
+                "time_basis",
+                "trigger",
+                "distinctness_reason",
+                "observed_management",
+            ):
+                if not isinstance(item.get(field), str) or not item[field].strip():
+                    contract_issues.append(f"MISSING_OR_INVALID:{field}")
+
+            if item.get("boundary_status") not in {"DISTINCT", "UNRESOLVED"}:
+                contract_issues.append("INVALID_BOUNDARY_STATUS")
+
+            enriched_item = {
+                **item,
+                "event_handles": event_handles,
+                "resolved_citations": resolved_citations,
+                "reference_issues": reference_issues,
+                "contract_issues": contract_issues,
+            }
+
+            if not resolved_citations:
+                rejected.append({
+                    "item": enriched_item,
+                    "error": "NO_RESOLVABLE_EVIDENCE",
+                })
+            elif reference_issues or contract_issues:
+                review_required.append(enriched_item)
+            else:
+                verified.append(enriched_item)
+
+        save_json(
+            self.out / "cp-construction-validation.json",
+            {
+                "verified": verified,
+                "review_required": review_required,
+                "rejected": rejected,
+            },
+        )
+
+        print(
+            self.alias,
+            "CP Construction completed",
+            "proposed:", len(items),
+            "verified:", len(verified),
+            "review_required:", len(review_required),
+            "rejected:", len(rejected),
+            flush=True,
+        )
+
+        # Do not mix experimental CPs into the official Pipeline.
+        return self._save_run_result("discovery")
+
     def run(self, *, stop_after=None):
         if self.development:
             if stop_after is None:
@@ -1152,8 +1398,14 @@ class LiveCase:
         self.record("discovery",rows)
         if stop_after == "discovery":
             return self._save_run_result(stop_after)
+
+        # Independent CP Construction experiment.
+        if self.development and os.environ.get("PDAC_CP_CONSTRUCTION_EXPERIMENT") == "1":
+            return self.run_cp_construction_experiment()
+
         rows=[]
         events=self.result["model_inputs"]["domain-projection"]["events"]
+
         for i,chunk in enumerate(compact_chunks(events,self.limits.candidate_batch_characters),1):rows.extend(self.task("domain-projection",str(i).zfill(3),{"events":chunk}))
         if not events:self.stage_receipts.append({"stage":"domain-projection","real_requests":0,"skip_reason":"NO_SOURCE_BOUND_DISCOVERY_EVENTS","loaded":False,"injected":False})
         self.record("domain-projection",rows)

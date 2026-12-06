@@ -85,6 +85,11 @@ class EpisodeBudget:
     @classmethod
     def for_development(cls, **overrides):
         values = dict.fromkeys(CUMULATIVE_BUDGET_FIELDS)
+
+        values.update({
+            "max_output_tokens": 80_000,
+        })
+
         values.update(overrides)
         return cls(**values, development=True)
 
