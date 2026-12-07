@@ -5,6 +5,8 @@ HEWV 是本项目定义的研究数据契约名称，不是已有临床指南、
 
 入口：`python -m pancreatic_agent.episode_extract`。配套：[episode 定义](02_episode_definition.md)、[不变量](03_invariants.md)、[配置与运行](../../docs/hewv-extraction.md)、[v0.3 → v0.4 semantic diff](../../docs/semantic-diff-v0.3-v0.4.md)。
 
+连续证据回放见 [PDAC Episode 与证据开放补充方案](episode-construction/01_algorithm_contract.md)。
+
 ## 1. 研究对象与执行边界
 
 研究本院面对胰腺病变时，在不可逆干预前、不同现有证据条件下的建议。根治切除中止/未实施可用于识别研究痛点和结局分析，不自动等于先前临床决策错误。
