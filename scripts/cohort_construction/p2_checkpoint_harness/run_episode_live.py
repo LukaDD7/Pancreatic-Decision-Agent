@@ -88,6 +88,9 @@ def run_development(args):
             api_key=settings.api_key,
             base_url=settings.chat_completions_url.removesuffix("/chat/completions"),
             thinking=settings.thinking,
+            streaming=True,
+            stream_idle_timeout_seconds=None,
+            wait_for_provider_after_send=True,
         )
         stack.callback(lambda: runner.run(adapter.aclose()))
         profile = EpisodeExecutionProfile.for_development(adapter, model, **options)

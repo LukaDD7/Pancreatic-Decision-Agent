@@ -1253,6 +1253,9 @@ def main(argv=None):
                 base_url=settings.chat_completions_url.removesuffix(
                     "/chat/completions"
                 ),
+                streaming=True,
+                stream_idle_timeout_seconds=None,
+                wait_for_provider_after_send=True,
             )
             stack.callback(lambda: runner.run(adapter.aclose()))
             profile = EpisodeExecutionProfile.for_development(adapter, model, **development_overrides(args))
@@ -1260,7 +1263,8 @@ def main(argv=None):
             gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=profile.http_max_attempts)
             run_id = f"{EPISODE_DEVELOPMENT_BUDGET_ID}-visibility-{archive.alias}-{uuid4().hex}"
             config = {
-                **profile.run_config(),
+                **profile.run_config(
+                    wait_for_provider_after_send=getattr(adapter, "wait_for_provider_after_send", False)),
                 "model": model,
                 "provider_profile": gateway.provider_profile,
                 "prompt_sha256": digest(SYSTEM_PROMPT),

@@ -25,6 +25,7 @@ from pancreatic_agent.sequential.model_gateway import (
     expected_cache_namespace,
 )
 from pancreatic_agent.sequential.persistence import (
+    EPISODE_DEVELOPMENT_BUDGET_ID,
     ArtifactRepository,
     BindingMismatch,
     ModelInvocationUnresolved,
@@ -60,6 +61,20 @@ def authorize(gateway, ctx=None, req=None):
                       authorized_by="fixture-coordinator", expires_at=time.time() + 300)
     gateway.bind_request(req, ctx, "EP-1", [release])
     return release
+
+
+def authorize_development(gateway, req):
+    ctx = context(condition="EPISODE_CONSTRUCTION_RETROSPECTIVE").model_copy(
+        update={"budget_id": EPISODE_DEVELOPMENT_BUDGET_ID})
+    scope = [{"source_handle": "src", "patient_alias": ctx.patient_id,
+              "body_sha256": "a" * 64, "source_version": "v1",
+              "deidentification_receipt_sha256": "b" * 64,
+              "authorization_basis": "SYNTHETIC_TEST"}]
+    req = req.model_copy(update={"output_contract": "EPISODE11_DISCOVERY"})
+    gateway.start_source_construction(ctx, scope, req.model, {req.output_contract}, "test-config",
+                                      authorized_by="fixture-coordinator", expires_at=None)
+    gateway.bind_source_request(req, ctx, scope, "test-config")
+    return ctx, req
 
 
 def new_gateway(root, adapter):
@@ -230,6 +245,133 @@ def test_sdk_adapter_can_isolate_and_close_each_provider_connection(monkeypatch,
     gateway.repository.close()
     assert len(clients) == 2
     assert all(client.closed for client in clients)
+
+
+class ChunkStream:
+    def __init__(self, chunks, delays=()):
+        self.chunks = chunks
+        self.delays = delays
+        self.index = 0
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self.index == len(self.chunks):
+            raise StopAsyncIteration
+        if self.delays:
+            await asyncio.sleep(self.delays[self.index])
+        chunk = self.chunks[self.index]
+        self.index += 1
+        return chunk
+
+    async def close(self):
+        self.closed = True
+
+
+def stream_chunk(content=None, *, finish=None, usage=None):
+    choices = [] if usage is not None and finish is None else [SimpleNamespace(
+        delta=SimpleNamespace(content=content, refusal=None, tool_calls=None),
+        finish_reason=finish)]
+    return SimpleNamespace(id="provider-stream", model="synthetic-model", usage=usage, choices=choices)
+
+
+def streaming_gateway(root, chunks, delays=(), *, idle=0.02, wait_for_provider=False):
+    stream = ChunkStream(chunks, delays)
+
+    class Completions:
+        async def create(self, **kwargs):
+            self.kwargs = kwargs
+            return stream
+
+    completions = Completions()
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    adapter = OpenAISDKAdapter(api_key="not-used", client=client, streaming=True,
+                               stream_idle_timeout_seconds=idle,
+                               wait_for_provider_after_send=wait_for_provider)
+    return new_gateway(root, adapter), completions, stream
+
+
+def test_sdk_stream_preserves_json_usage_and_progress_beyond_idle_window(tmp_path):
+    chunks = [stream_chunk('{"ok":'), stream_chunk("true}"), stream_chunk(finish="stop"),
+              stream_chunk(usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5))]
+    gateway, completions, stream = streaming_gateway(tmp_path, chunks, delays=(0.015, 0.015, 0.015, 0.015))
+    authorize(gateway)
+    result = asyncio.run(gateway.invoke(request(), context()))
+    assert result.status == "SUCCESS" and result.parsed_json == {"ok": True}
+    assert result.usage.total_tokens == 5 and result.finish_reason == "stop"
+    assert completions.kwargs["stream"] is True
+    assert completions.kwargs["stream_options"] == {"include_usage": True}
+    assert stream.closed
+    gateway.repository.close()
+
+
+def test_sdk_stream_length_retains_partial_output_as_truncated(tmp_path):
+    chunks = [stream_chunk('{"ok":'), stream_chunk(finish="length"),
+              stream_chunk(usage=SimpleNamespace(prompt_tokens=3, completion_tokens=100, total_tokens=103))]
+    gateway, _, stream = streaming_gateway(tmp_path, chunks)
+    authorize(gateway)
+    result = asyncio.run(gateway.invoke(request(), context()))
+    assert result.status == "FAILED" and result.error_code == "OUTPUT_TRUNCATED"
+    assert result.raw_content == '{"ok":' and result.finish_reason == "length"
+    assert stream.closed
+    gateway.repository.close()
+
+
+def test_sdk_stream_idle_timeout_is_unknown_and_single_attempt(tmp_path):
+    gateway, _, stream = streaming_gateway(tmp_path, [stream_chunk('{"ok":true}')], delays=(0.05,), idle=0.005)
+    ctx, req = authorize_development(gateway, request().model_copy(update={"timeout_seconds": 1}))
+    result = asyncio.run(gateway.invoke(req, ctx))
+    assert result.status == "EXTERNAL_OUTCOME_UNKNOWN"
+    assert result.error_code == "PROVIDER_STREAM_IDLE_TIMEOUT_OUTCOME_UNKNOWN"
+    assert len(result.attempts) == 1 and result.attempts[0].status == "OUTCOME_UNKNOWN"
+    assert stream.closed
+    gateway.repository.close()
+
+
+def test_sdk_stream_overall_deadline_remains_distinct_from_idle_timeout(tmp_path):
+    gateway, _, stream = streaming_gateway(tmp_path, [stream_chunk('{"ok":true}')], delays=(0.05,), idle=1)
+    ctx, req = authorize_development(gateway, request().model_copy(update={"timeout_seconds": 0.005}))
+    result = asyncio.run(gateway.invoke(req, ctx))
+    assert result.status == "EXTERNAL_OUTCOME_UNKNOWN"
+    assert result.error_code == "PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN"
+    assert stream.closed
+    gateway.repository.close()
+
+
+def test_sdk_stream_wait_policy_has_no_local_idle_or_overall_deadline(tmp_path):
+    gateway, completions, stream = streaming_gateway(
+        tmp_path, [stream_chunk('{"ok":true}'), stream_chunk(finish="stop")],
+        delays=(0.05, 0.05), idle=None, wait_for_provider=True)
+    ctx, req = authorize_development(gateway, request().model_copy(update={"timeout_seconds": 0.005}))
+    result = asyncio.run(gateway.invoke(req, ctx))
+    assert result.status == "SUCCESS" and result.parsed_json == {"ok": True}
+    timeout = completions.kwargs["timeout"]
+    assert timeout.connect == 0.005 and timeout.read is None
+    assert stream.closed
+    gateway.repository.close()
+
+
+def test_sdk_nonstream_wait_policy_has_no_local_overall_deadline(tmp_path):
+    class Completions:
+        async def create(self, **kwargs):
+            self.kwargs = kwargs
+            await asyncio.sleep(0.05)
+            message = SimpleNamespace(content='{"ok":true}', refusal=None)
+            return SimpleNamespace(id="provider-req", model="synthetic-model",
+                choices=[SimpleNamespace(message=message, finish_reason="stop")],
+                usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5))
+
+    completions = Completions()
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    adapter = OpenAISDKAdapter(api_key="not-used", client=client, wait_for_provider_after_send=True)
+    gateway = new_gateway(tmp_path, adapter)
+    ctx, req = authorize_development(gateway, request().model_copy(update={"timeout_seconds": 0.005}))
+    result = asyncio.run(gateway.invoke(req, ctx))
+    assert result.status == "SUCCESS" and result.parsed_json == {"ok": True}
+    assert completions.kwargs["timeout"].read is None
+    gateway.repository.close()
 
 
 def test_tech012_legacy_and_sdk_adapters_share_gateway_output_contract(tmp_path):

@@ -210,14 +210,17 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
         if len(bodies) == 3:
             raise httpx.ReadTimeout("synthetic missing reply")
         answer = answers.pop(0)
-        return httpx.Response(200, headers={"x-request-id": f"http-{len(bodies)}"}, json={
-            "id": f"completion-{len(bodies)}", "object": "chat.completion", "created": 1,
-            "model": "synthetic-model",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": answer.raw_content},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 40, "completion_tokens": 5, "total_tokens": 45,
-                      "cost": "0.00017", "currency": "USD"},
-        })
+        common = {"id": f"completion-{len(bodies)}", "object": "chat.completion.chunk",
+                  "created": 1, "model": "synthetic-model"}
+        events = [
+            {**common, "choices": [{"index": 0, "delta": {"role": "assistant", "content": answer.raw_content},
+                                    "finish_reason": "stop"}]},
+            {**common, "choices": [], "usage": {"prompt_tokens": 40, "completion_tokens": 5,
+                                                "total_tokens": 45, "cost": "0.00017", "currency": "USD"}},
+        ]
+        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+        return httpx.Response(200, headers={"x-request-id": f"http-{len(bodies)}",
+                                            "content-type": "text/event-stream"}, text=body)
 
     def sdk(**kwargs):
         assert kwargs["max_retries"] == 0
@@ -244,6 +247,8 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     assert config["request_input_token_limit"] == context - 2_001
     assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == output_limit
     assert config["timeout_seconds"] == 1_800
+    assert config["wait_for_provider_after_send"] is True
+    assert config["timeout_policy"] == "CONNECT_ONLY_NO_LOCAL_READ_OR_ATTEMPT_DEADLINE"
     assert config["http_max_attempts"] == 4
     result = json.loads((experiment / "result.json").read_text())
     calls = [json.loads(line) for line in (experiment / "calls.jsonl").read_text().splitlines()]

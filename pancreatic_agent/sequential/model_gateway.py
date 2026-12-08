@@ -165,12 +165,18 @@ class UnifiedModelGateway:
 
     def _provider_profile(self, *, fresh_client: bool | None = None):
         adapter = getattr(self.adapter, "adapter", self.adapter)
-        return canonical_sha256({"adapter": type(adapter).__module__ + "." + type(adapter).__qualname__,
-                                 "endpoint": str(getattr(adapter, "base_url", None) or
-                                                 getattr(getattr(adapter, "client", None), "base_url", "")),
-                                 "thinking": getattr(adapter, "thinking", None),
-                                 "fresh_client": (getattr(adapter, "fresh_client_per_request", None)
-                                                  if fresh_client is None else fresh_client)})
+        profile = {"adapter": type(adapter).__module__ + "." + type(adapter).__qualname__,
+                   "endpoint": str(getattr(adapter, "base_url", None) or
+                                   getattr(getattr(adapter, "client", None), "base_url", "")),
+                   "thinking": getattr(adapter, "thinking", None),
+                   "fresh_client": (getattr(adapter, "fresh_client_per_request", None)
+                                    if fresh_client is None else fresh_client)}
+        if getattr(adapter, "streaming", False):
+            profile.update(streaming=True,
+                           stream_idle_timeout_seconds=adapter.stream_idle_timeout_seconds)
+        if getattr(adapter, "wait_for_provider_after_send", False):
+            profile["wait_for_provider_after_send"] = True
+        return canonical_sha256(profile)
 
     def start_run(self, context, episode_id, releases, model, contracts, config_hash, *, resume=False,
                   authorized_by=None, expires_at=None, comparison_context=None):
@@ -282,9 +288,7 @@ class UnifiedModelGateway:
                 active_adapter = getattr(self.adapter, "adapter", self.adapter)
                 ticket = _dispatch.set((active_adapter, request_hash, validate))
                 try:
-                    if development:
-                        # The SDK timeout bounds individual network operations.
-                        # Also bound the wall time of this physical attempt.
+                    if development and not getattr(active_adapter, "wait_for_provider_after_send", False):
                         deadline = asyncio.timeout(request.timeout_seconds)
                         async with deadline:
                             observation = await self.adapter.send_once(request)
@@ -457,6 +461,10 @@ class UnifiedModelGateway:
 
     @classmethod
     def _classify_development_exception(cls, exc, chain) -> ProviderObservation:
+        if isinstance(exc, ProviderStreamIdleTimeout):
+            return ProviderObservation(status="EXTERNAL_OUTCOME_UNKNOWN",
+                error_code="PROVIDER_STREAM_IDLE_TIMEOUT_OUTCOME_UNKNOWN",
+                retryable=True, outcome_unknown=True)
         if isinstance(exc, openai.APIStatusError):
             status = exc.status_code
             body = exc.body if isinstance(exc.body, dict) else {}
@@ -505,17 +513,32 @@ class UnifiedModelGateway:
         return cls._classify_exception(exc)
 
 
+class ProviderStreamIdleTimeout(TimeoutError):
+    pass
+
+
 class OpenAISDKAdapter:
     def __init__(self, *, api_key: str, base_url: str | None = None, client: Any = None,
-                 thinking: str | None = None, fresh_client_per_request: bool = False):
+                 thinking: str | None = None, fresh_client_per_request: bool = False,
+                 streaming: bool = False, stream_idle_timeout_seconds: float | None = 120.0,
+                 wait_for_provider_after_send: bool = False):
         if fresh_client_per_request and client is not None:
             raise ValueError("FRESH_CLIENT_PER_REQUEST_CANNOT_USE_INJECTED_CLIENT")
+        if stream_idle_timeout_seconds is not None and (
+                type(stream_idle_timeout_seconds) not in {int, float}
+                or not math.isfinite(stream_idle_timeout_seconds) or stream_idle_timeout_seconds <= 0):
+            raise ValueError("INVALID_STREAM_IDLE_TIMEOUT")
+        if wait_for_provider_after_send and streaming and stream_idle_timeout_seconds is not None:
+            raise ValueError("PROVIDER_WAIT_CANNOT_COMBINE_WITH_STREAM_IDLE_TIMEOUT")
         self.api_key = api_key
         self.base_url = base_url
         self.fresh_client_per_request = fresh_client_per_request
         self.client = client or (None if fresh_client_per_request else openai.AsyncOpenAI(
             api_key=api_key, base_url=base_url, max_retries=0))
         self.thinking = thinking
+        self.streaming = streaming
+        self.stream_idle_timeout_seconds = stream_idle_timeout_seconds
+        self.wait_for_provider_after_send = wait_for_provider_after_send
 
     async def aclose(self):
         if self.client is not None:
@@ -528,7 +551,8 @@ class OpenAISDKAdapter:
             "messages": [message.model_dump(mode="json", exclude_none=True) for message in request.messages],
             "temperature": request.temperature,
             "max_tokens": request.max_output_tokens,
-            "timeout": request.timeout_seconds,
+            "timeout": (httpx.Timeout(None, connect=min(request.timeout_seconds, 60.0))
+                        if self.wait_for_provider_after_send else request.timeout_seconds),
         }
         if request.tools:
             kwargs["tools"] = list(request.tools)
@@ -543,12 +567,17 @@ class OpenAISDKAdapter:
                 "name": "pdac_v21_output", "schema": request.wire_schema, "strict": True}}
         elif request.response_mode == "JSON_OBJECT":
             kwargs["response_format"] = {"type": "json_object"}
+        if self.streaming:
+            kwargs["stream"] = True
+            kwargs["stream_options"] = {"include_usage": True}
         client = openai.AsyncOpenAI(
             api_key=self.api_key, base_url=self.base_url, max_retries=0
         ) if self.fresh_client_per_request else self.client
         assert client is not None
         try:
             response = await client.chat.completions.create(**kwargs)
+            if self.streaming:
+                return await self._streaming_observation(response)
         finally:
             if self.fresh_client_per_request:
                 await client.close()
@@ -579,6 +608,91 @@ class OpenAISDKAdapter:
                                        error_code="OUTPUT_TRUNCATED", **metadata)
         tool_calls = tuple(FunctionToolCall.model_validate(tool.model_dump(include={"id", "type", "function"}))
                            for tool in (getattr(message, "tool_calls", None) or ()))
+        return ProviderObservation(status="TOOL_CALLS" if tool_calls else "SUCCESS", raw_content=content,
+                                   finish_reason=finish, tool_calls=tool_calls, **metadata)
+
+    async def _streaming_observation(self, stream) -> ProviderObservation:
+        content_parts = []
+        refusal_parts = []
+        tool_parts = {}
+        usage = None
+        response_id = None
+        response_model = None
+        http_response = getattr(stream, "response", None)
+        request_id = (getattr(stream, "_request_id", None)
+                      or getattr(http_response, "headers", {}).get("x-request-id"))
+        finish = None
+        saw_choice = False
+        last_chunk = stream
+        iterator = stream.__aiter__()
+        try:
+            while True:
+                try:
+                    pending = iterator.__anext__()
+                    chunk = (await pending if self.stream_idle_timeout_seconds is None else
+                             await asyncio.wait_for(pending, timeout=self.stream_idle_timeout_seconds))
+                except StopAsyncIteration:
+                    break
+                except TimeoutError as exc:
+                    raise ProviderStreamIdleTimeout() from exc
+                last_chunk = chunk
+                response_id = response_id or getattr(chunk, "id", None)
+                response_model = response_model or getattr(chunk, "model", None)
+                request_id = request_id or getattr(chunk, "_request_id", None)
+                usage = getattr(chunk, "usage", None) or usage
+                choices = getattr(chunk, "choices", None) or ()
+                if not choices:
+                    continue
+                saw_choice = True
+                choice = choices[0]
+                finish = choice.finish_reason or finish
+                delta = choice.delta
+                content = getattr(delta, "content", None)
+                refusal = getattr(delta, "refusal", None)
+                if content is not None:
+                    content_parts.append(content)
+                if refusal is not None:
+                    refusal_parts.append(refusal)
+                for tool in getattr(delta, "tool_calls", None) or ():
+                    part = tool_parts.setdefault(tool.index, {
+                        "id": None, "type": "function", "name": [], "arguments": []})
+                    part["id"] = part["id"] or tool.id
+                    part["type"] = part["type"] or tool.type
+                    function = getattr(tool, "function", None)
+                    if function is not None:
+                        if function.name is not None:
+                            part["name"].append(function.name)
+                        if function.arguments is not None:
+                            part["arguments"].append(function.arguments)
+        finally:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                await close()
+        if not saw_choice:
+            return ProviderObservation(status="FAILED", error_code="PROVIDER_RESPONSE_INVALID")
+        content = "".join(content_parts) if content_parts else None
+        refusal = "".join(refusal_parts) if refusal_parts else None
+        measured = Usage(status="REPORTED" if usage is not None else "UNKNOWN",
+                         prompt_tokens=getattr(usage, "prompt_tokens", None),
+                         completion_tokens=getattr(usage, "completion_tokens", None),
+                         total_tokens=getattr(usage, "total_tokens", None))
+        metadata = {
+            "provider_request_id": response_id,
+            "http_request_id": request_id,
+            "response_model": response_model,
+            "usage": measured,
+            "provider_cost": _reported_cost(last_chunk, usage),
+        }
+        if refusal or finish == "content_filter":
+            return ProviderObservation(status="REFUSED", raw_content=content, refusal=refusal,
+                                       finish_reason=finish, **metadata)
+        if finish == "length":
+            return ProviderObservation(status="FAILED", raw_content=content, finish_reason=finish,
+                                       error_code="OUTPUT_TRUNCATED", **metadata)
+        tool_calls = tuple(FunctionToolCall.model_validate({
+            "id": part["id"], "type": part["type"], "function": {
+                "name": "".join(part["name"]), "arguments": "".join(part["arguments"])}}
+        ) for _, part in sorted(tool_parts.items()))
         return ProviderObservation(status="TOOL_CALLS" if tool_calls else "SUCCESS", raw_content=content,
                                    finish_reason=finish, tool_calls=tool_calls, **metadata)
 

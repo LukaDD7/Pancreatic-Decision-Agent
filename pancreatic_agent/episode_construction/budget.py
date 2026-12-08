@@ -216,7 +216,7 @@ class EpisodeExecutionProfile:
             if (*_route(gateway.adapter), model) != expected:
                 raise ValueError("PROVIDER_CONTEXT_CAPACITY_PROFILE_MISMATCH")
 
-    def run_config(self, *, task_input_token_limit=None):
+    def run_config(self, *, task_input_token_limit=None, wait_for_provider_after_send=False):
         return {
             "execution_profile": self.name,
             "budget": asdict(self.budget),
@@ -228,7 +228,10 @@ class EpisodeExecutionProfile:
             **({"temperature": self.temperature} if self.temperature else {}),
             "provider_capacity": asdict(self.provider_capacity) if self.provider_capacity else None,
             "timeout_seconds": self.timeout_seconds,
-            "timeout_policy": "SDK_AND_ATTEMPT_WALL_TIME" if self.development else "SDK",
+            "timeout_policy": ("CONNECT_ONLY_NO_LOCAL_READ_OR_ATTEMPT_DEADLINE"
+                               if wait_for_provider_after_send else
+                               "SDK_AND_ATTEMPT_WALL_TIME" if self.development else "SDK"),
+            "wait_for_provider_after_send": wait_for_provider_after_send,
             "http_max_attempts": self.http_max_attempts,
             "max_steps_per_turn": self.max_steps_per_turn,
             "max_turns_per_agent": self.max_turns_per_agent,
