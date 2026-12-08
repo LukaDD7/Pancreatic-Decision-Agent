@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import time
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -32,10 +33,12 @@ def write_private_json(path: Path, value):
         stream.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
-def _completion(send, messages, directory, phase, *, parse=None, tools=None):
+def _completion(send, messages, directory, phase, *, parse=None, tools=None, tool_choice=None):
     payload = {**MODEL_PARAMETERS, "messages": messages}
     if tools is not None:
         payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
     for attempt in (1, 2):
         stem = f"{phase}-{attempt}"
         write_private_json(
@@ -113,6 +116,12 @@ def _assistant_text(body):
 
 
 def _object(content):
+    # The provider can wrap an otherwise valid JSON object when tools are enabled.
+    fence = re.fullmatch(
+        r"```(?:json)?[ \t]*\r?\n([\s\S]+)\r?\n```", content.strip(), re.IGNORECASE,
+    )
+    if fence:
+        content = fence[1]
     try:
         result = parse_json_bytes(content.encode("utf-8"))
     except ValueError:

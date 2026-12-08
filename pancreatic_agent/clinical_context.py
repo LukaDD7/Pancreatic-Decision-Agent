@@ -9,5 +9,5 @@ def render_time(decision_time):
 
 
 def render_document(source, kind, observed_at, passages):
-    heading = f"{source}｜{kind or '文书类型未知'}｜临床观察时间：{observed_at or UNKNOWN_TIME}"
+    heading = f"{source}\n{kind or '文书类型未知'}｜临床观察时间：{observed_at or UNKNOWN_TIME}"
     return heading + "\n" + GAP.join(passages)

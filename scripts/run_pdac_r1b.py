@@ -134,7 +134,8 @@ def main(argv=None):
     try:
         settings = load_boyu_settings(ROOT) if args.execute else None
         endpoint = settings.chat_completions_url if settings else None
-        declaration = json.loads(args.execute.read_bytes()) if args.execute else None
+        release_bytes = args.execute.read_bytes() if args.execute else None
+        declaration = json.loads(release_bytes) if release_bytes is not None else None
         prompt_files = ("config/pdac-r1a-system.md", "config/pdac-r1b-evidence.md")
         prompts = tuple((ROOT / name).read_text(encoding="utf-8") for name in prompt_files)
         output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -165,6 +166,7 @@ def main(argv=None):
         write_private_json(output / "run.json", {
             "started_at_utc": datetime.now(UTC).isoformat(), "conditions": conditions,
             "provider": "boyu" if settings else None, "endpoint": endpoint,
+            "release_sha256": sha256(release_bytes).hexdigest() if release_bytes is not None else None,
             "request_parameters": MODEL_PARAMETERS, "timeout_seconds": TIMEOUT.as_dict(),
             "tool_round_limit": MAX_TOOL_ROUNDS,
             "prompt_sha256": {name: sha256(prompt.encode()).hexdigest() for name, prompt in zip(prompt_files, prompts)},
@@ -179,6 +181,18 @@ def main(argv=None):
         for record, environment, snapshots in prepared:
             base = output / record["directory"]
             base.mkdir(mode=0o700)
+            deltas = base / "environment"
+            deltas.mkdir(mode=0o700)
+            parent = None
+            for label, snapshot in snapshots.items():
+                view = environment.checkpoint(label, state_predecessor=parent) if parent else snapshot
+                write_private_json(deltas / f"{label}.json", {
+                    "permission_sha256": snapshot.permission_sha256,
+                    "decision_time": view.decision_time,
+                    "audit": view.audit,
+                    "delta": view.model_input(),
+                })
+                parent = label
             with httpx.Client(
                 headers={"Authorization": "Bearer " + settings.api_key},
                 timeout=TIMEOUT, follow_redirects=False, trust_env=False,

@@ -21,7 +21,7 @@ class Evidence:
 
 def render_evidence(entries):
     return "\n\n".join(
-        f"{entry.source}｜临床观察时间：{entry.time or UNKNOWN_TIME}\n{entry.quote}"
+        f"{entry.source}\n临床观察时间：{entry.time or UNKNOWN_TIME}\n{entry.quote}"
         for entry in entries
     ) or "目前没有已记录的证据。"
 
@@ -105,18 +105,16 @@ def _bind_candidates(current, candidate):
     return valid, rejected
 
 
-def _repair_feedback(valid, rejected):
+def _repair_feedback(current, valid, rejected):
     if valid is None:
         return '请按约定提交一个 JSON 对象，包含数组 evidence，可以为空。'
     lines = []
     for row in rejected:
         item = row["candidate"]
-        if isinstance(item, dict):
-            source, quote = item.get("source"), item.get("quote")
-            display = " · ".join(value for value in (source, quote) if isinstance(value, str))
-        else:
-            display = ""
-        lines.append(f"第 {row['item']} 条 {display}\n{row['reason']}")
+        source = item.get("source") if isinstance(item, dict) else None
+        if source not in current.sources:
+            source = ""
+        lines.append(f"第 {row['item']} 条 {source}\n{row['reason']}")
     return (
         "仅订正以下证据，其他已核验的项目由程序保留。"
         "输出同样的 evidence 数组。无法核实时可略过。\n\n" + "\n\n".join(lines)
@@ -151,7 +149,7 @@ def collect_evidence(current, previous, *, incremental, prompt, send, directory)
     if error is None:
         valid, rejected = _bind_candidates(current, _object(content))
         if valid is None or rejected:
-            correction = messages + [{"role": "user", "content": _repair_feedback(valid, rejected)}]
+            correction = messages + [{"role": "user", "content": _repair_feedback(current, valid, rejected)}]
             repair, repair_error = retrieval.complete(send, correction, directory, "evidence-repair")
             if repair_error is None:
                 repaired, repair_rejected = _bind_candidates(current, _object(repair))

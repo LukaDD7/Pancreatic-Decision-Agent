@@ -28,6 +28,7 @@ from pancreatic_agent.episode_construction.live import (
 )
 from pancreatic_agent.episode_construction.runtime import SourceRecord, digest
 from pancreatic_agent.evidence_memory import _bind, _recheck
+from pancreatic_agent import evidence_tools
 from pancreatic_agent.sequential_environment import Environment, EnvironmentError
 from scripts import run_pdac_r1b
 from scripts.cohort_construction.model_api import ModelAPISettings
@@ -185,7 +186,9 @@ def test_r1a1_001_render_full_delta_and_tools_share_exact_allowed_passages(layer
     source = first.search_evidence("稳定段")[0]["source"]
     assert "稳定段。" in first.render_history()
     assert "遮蔽段" not in first.render_history()
-    assert "临床观察时间：未知" in first.read_source(source, rendered=True)
+    rendered = first.read_source(source, rendered=True)
+    assert rendered.splitlines()[0] == source
+    assert "临床观察时间：未知" in rendered
 
     expanded = environment.checkpoint("CP01", state_predecessor="CP06")
     assert "扩大段。" in expanded.render_delta()
@@ -233,13 +236,17 @@ def test_r1b_001_exact_binding_keeps_coordinate_identity_and_licensed_time(layer
     assert error is None and selected.time == "2020-01-09"
 
 
-def completion(content):
+def completion(content, *, fenced=False):
+    text = json.dumps(content, ensure_ascii=False)
+    if fenced:
+        text = f"```json\n{text}\n```"
     return httpx.Response(200, json={"choices": [{
-        "finish_reason": "stop", "message": {"content": json.dumps(content, ensure_ascii=False)},
+        "finish_reason": "stop", "message": {"content": text},
     }]})
 
 
-def test_r1b_002_sequential_partial_repair_withdrawal_and_decision_retrieval(layer1, tmp_path):
+def test_r1b_002_sequential_partial_repair_withdrawal_and_decision_retrieval(layer1, tmp_path, monkeypatch):
+    monkeypatch.setattr(evidence_tools, "MAX_TOOL_ROUNDS", 1)
     run, _, _ = layer1
     environment = Environment(run)
     snapshots = {cp: environment.snapshot(cp) for cp in environment.order[:3]}
@@ -263,9 +270,10 @@ def test_r1b_002_sequential_partial_repair_withdrawal_and_decision_retrieval(lay
             return completion({"evidence": [
                 {"source": keep, "quote": "稳定段。"}, {"source": withheld, "quote": "离开后返回。"},
                 {"source": keep, "quote": "不存在的原文"},
-            ]})
+            ]}, fenced=True)
         if count == 2:
-            assert "不存在的原文" in messages[-1]["content"]
+            assert f"第 3 条 {keep}" in messages[-1]["content"]
+            assert "不存在的原文" not in messages[-1]["content"]
             assert "稳定段。" not in messages[-1]["content"]
             return completion({"evidence": [{"source": keep, "quote": "仍然无效"}]})
         if count == 3:
@@ -277,9 +285,11 @@ def test_r1b_002_sequential_partial_repair_withdrawal_and_decision_retrieval(lay
                 {"id": "t2", "type": "function", "function": {"name": "read_source", "arguments": '{"source":"资料 999"}'}},
             ]}}]})
         if count == 4:
-            assert "历史保持。" in messages[-2]["content"]
-            assert "当前检查点无此可读来源" == messages[-1]["content"]
-            return completion(used_tool_output)
+            assert payload["tool_choice"] == "none"
+            assert "历史保持。" in messages[-3]["content"]
+            assert "当前检查点无此可读来源" == messages[-2]["content"]
+            assert messages[-1]["role"] == "user"
+            return completion(used_tool_output, fenced=True)
         if count == 5:
             user = messages[1]["content"]
             assert "稳定段。" in user and "扩大段。" in user
