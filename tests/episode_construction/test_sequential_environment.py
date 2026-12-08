@@ -2,8 +2,11 @@
 
 import gzip
 import json
+from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 
+import httpx
 import pytest
 
 from pancreatic_agent.clinical_context import GAP
@@ -24,7 +27,10 @@ from pancreatic_agent.episode_construction.live import (
     source_manifest,
 )
 from pancreatic_agent.episode_construction.runtime import SourceRecord, digest
+from pancreatic_agent.evidence_memory import _bind, _recheck
 from pancreatic_agent.sequential_environment import Environment, EnvironmentError
+from scripts import run_pdac_r1b
+from scripts.cohort_construction.model_api import ModelAPISettings
 from scripts.run_pdac_r0 import main
 
 
@@ -196,6 +202,140 @@ def test_r1a1_001_render_full_delta_and_tools_share_exact_allowed_passages(layer
     assert not split.search_evidence("段。新版", rendered=True)
     assert "遮蔽段" not in split.render_history()
     assert "新版段。" in split.search_evidence("新版段", rendered=True)[0]["text"]
+
+
+def test_r1b_001_exact_binding_keeps_coordinate_identity_and_licensed_time(layer1):
+    run, _, _ = layer1
+    environment = Environment(run)
+    contiguous = environment.snapshot("CP07")
+    relocated = environment.snapshot("CP08")
+    handle = contiguous.search_evidence("新版段。")[0]["source"]
+    valid, error = _bind(contiguous, {"source": handle, "quote": "稳定段。新版段。"})
+    assert error is None and valid.time is None
+    assert _recheck(relocated, valid) is None
+    assert _bind(relocated, {"source": handle, "quote": "稳定段。新版段。"})[0] is None
+
+    old, error = _bind(contiguous, {"source": handle, "quote": "稳定段。"})
+    assert error is None and _recheck(relocated, old) is None
+    moved, error = _bind(relocated, {"source": handle, "quote": "稳定段。"})
+    assert error is None and moved.id != old.id
+
+    old, error = _bind(contiguous, {"source": handle, "quote": "新版段。"})
+    assert error is None and _recheck(relocated, old) == old
+    assert _bind(contiguous, {"source": handle, "quote": "新版段。", "time": "1999-01-01"})[0] is None
+    ((group, document),) = contiguous.documents(handle)
+    two_times = replace(contiguous, _current={handle: {
+        group: document, ("other-version",): replace(document, observed_at="2020-01-09"),
+    }})
+    ambiguous, feedback = _bind(two_times, {"source": handle, "quote": "新版段。"})
+    assert ambiguous is None and "2020-01-09" in feedback and "未知" in feedback
+    selected, error = _bind(two_times, {"source": handle, "quote": "新版段。", "time": "2020-01-09"})
+    assert error is None and selected.time == "2020-01-09"
+
+
+def completion(content):
+    return httpx.Response(200, json={"choices": [{
+        "finish_reason": "stop", "message": {"content": json.dumps(content, ensure_ascii=False)},
+    }]})
+
+
+def test_r1b_002_sequential_partial_repair_withdrawal_and_decision_retrieval(layer1, tmp_path):
+    run, _, _ = layer1
+    environment = Environment(run)
+    snapshots = {cp: environment.snapshot(cp) for cp in environment.order[:3]}
+    first = snapshots["CP06"]
+    keep = first.search_evidence("稳定段。")[0]["source"]
+    withheld = first.search_evidence("离开后返回。")[0]["source"]
+    recovered = first.search_evidence("历史保持。")[0]["source"]
+    output = {"mode": "HOLD_FOR_EVIDENCE", "assessment": "先补证。", "actions": [],
+              "next_step": "复核。", "conditions": []}
+    used_tool_output = {**output, "actions": [{"action": "复核", "reason": "依据原文", "sources": [recovered]}]}
+    count = 0
+
+    def send(payload):
+        nonlocal count
+        count += 1
+        messages = payload["messages"]
+        assert payload["model"] == "deepseek-v4-pro-0813"
+        assert {tool["function"]["name"] for tool in payload["tools"]} == {"search_evidence", "read_source"}
+        assert "遮蔽段。" not in json.dumps(messages, ensure_ascii=False)
+        if count == 1:
+            return completion({"evidence": [
+                {"source": keep, "quote": "稳定段。"}, {"source": withheld, "quote": "离开后返回。"},
+                {"source": keep, "quote": "不存在的原文"},
+            ]})
+        if count == 2:
+            assert "不存在的原文" in messages[-1]["content"]
+            assert "稳定段。" not in messages[-1]["content"]
+            return completion({"evidence": [{"source": keep, "quote": "仍然无效"}]})
+        if count == 3:
+            assert "稳定段。" in messages[1]["content"]
+            assert "离开后返回。" in messages[1]["content"]
+            assert "历史保持。" not in messages[1]["content"]
+            return httpx.Response(200, json={"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "search_evidence", "arguments": '{"query":"历史保持"}'}},
+                {"id": "t2", "type": "function", "function": {"name": "read_source", "arguments": '{"source":"资料 999"}'}},
+            ]}}]})
+        if count == 4:
+            assert "历史保持。" in messages[-2]["content"]
+            assert "当前检查点无此可读来源" == messages[-1]["content"]
+            return completion(used_tool_output)
+        if count == 5:
+            user = messages[1]["content"]
+            assert "稳定段。" in user and "扩大段。" in user
+            assert "离开后返回。" not in user and "历史保持。" not in user
+            return completion({"evidence": [{"source": keep, "quote": "稳定段。"}]})
+        if count == 6:
+            assert "离开后返回。" not in messages[1]["content"]
+            return completion(output)
+        if count == 7:
+            user = messages[1]["content"]
+            assert "离开后返回。" in user and "稳定段。" in user
+            assert "扩大段。" not in user
+            return completion({"evidence": []})
+        assert count == 8
+        assert "离开后返回。" not in messages[1]["content"]
+        return completion(output)
+
+    directory = tmp_path / "seq"
+    assert run_pdac_r1b._condition("e-sequential", environment, snapshots, ("Decision", "Evidence"), send, directory) == 0
+    assert count == 8
+    initial = json.loads((directory / "CP06/memory-after.json").read_bytes())
+    after = json.loads((directory / "CP01/memory-after.json").read_bytes())
+    assert len(initial["evidence"]) == 2
+    assert initial["repair_rejected"][0]["candidate"]["quote"] == "仍然无效"
+    assert after["duplicates"] == 1 and after["added"] == []
+    assert after["withheld"] == [initial["evidence"][1]["id"]]
+    assert after["evidence"] == initial["evidence"][:1]
+    receipt = json.loads((directory / "CP06/decision-turn-01.tools.json").read_bytes())
+    assert [row["returned_sources"] for row in receipt] == [[recovered], []]
+
+
+def test_r1b_003_run_release_binds_endpoint_and_exact_permission_before_any_transport(layer1, tmp_path, monkeypatch):
+    run, _, _ = layer1
+    private = tmp_path / "private"
+    private.mkdir()
+    off = private / "offline"
+    assert run_pdac_r1b.main([str(run), "--through", "CP06", "--output", str(off)]) == 0
+    case = json.loads((off / "run.json").read_bytes())["episodes"][0]
+    declaration = {
+        "provider": "boyu", "endpoint": "https://example.test/v1/chat/completions",
+        "model": "deepseek-v4-pro-0813", "episodes": [
+            {**case, "deidentification_review": "synthetic", "provider_authorization": "mock"},
+        ],
+    }
+    assert run_pdac_r1b._release_for(case, declaration, declaration["endpoint"])
+    assert run_pdac_r1b._release_for(case, declaration, "https://different.test/v1/chat/completions") is None
+    declaration["episodes"][0]["checkpoint_permissions"] = {"CP06": "wrong-scope"}
+    release = private / "release.json"
+    write(release, declaration)
+    monkeypatch.setattr(run_pdac_r1b, "load_boyu_settings", lambda _: ModelAPISettings(
+        "synthetic", "https://example.test/v1", "deepseek-v4-pro-0813",
+    ))
+    monkeypatch.setattr(httpx, "Client", lambda **_: pytest.fail("Unverified scope reached transport"))
+    blocked = private / "blocked"
+    assert run_pdac_r1b.main([str(run), "--through", "CP06", "--output", str(blocked), "--execute", str(release)]) == 1
+    assert list(path.name for path in Path(blocked).iterdir()) == ["run.json"]
 
 
 def test_r0_001_real_layer1_projection_deltas_and_scoped_tools(layer1):

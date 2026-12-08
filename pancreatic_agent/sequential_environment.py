@@ -241,6 +241,7 @@ class CheckpointEnvironment:
     _withdrawn: tuple
     decision_time: dict
     audit: dict
+    episode_sha256: str
 
     def model_input(self):
         return {
@@ -263,6 +264,19 @@ class CheckpointEnvironment:
     @property
     def sources(self):
         return tuple(self._current)
+
+    @property
+    def permission_sha256(self):
+        # The old projection hash alone cannot distinguish two equal quotes
+        # released at different offsets of the same archived document.
+        return digest({
+            "projection": self.audit["memory_content_sha256"],
+            "decision_time": self.decision_time,
+            "locations": [
+                (source, [(group, doc.ranges()) for group, doc in self.documents(source)])
+                for source in self.sources
+            ],
+        })
 
     def documents(self, source):
         """The verified documents and immutable archive handles for local binding."""
@@ -551,5 +565,6 @@ class Environment:
             "withdrawn": len(withdrawn),
         }
         return CheckpointEnvironment(
-            readable, added, revised, tuple(withdrawn), self._decision_time(label), audit
+            readable, added, revised, tuple(withdrawn), self._decision_time(label), audit,
+            self.episode_sha256,
         )

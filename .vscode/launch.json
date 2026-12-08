@@ -2,6 +2,33 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "PDAC R1b · 核验开发回放范围",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.run_pdac_r1b",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "${input:pdacR0Run}",
+        "--output", "${workspaceFolder}/private/${input:pdacR1bRunName}"
+      ]
+    },
+    {
+      "name": "PDAC R1b · 已许可的三条件回放",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.run_pdac_r1b",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "${input:pdacR0Run}",
+        "--output", "${workspaceFolder}/private/${input:pdacR1bRunName}",
+        "--execute", "${input:pdacR1bRelease}"
+      ]
+    },
+    {
       "name": "PDAC R1a · Natural Decision 单 CP",
       "type": "debugpy",
       "request": "launch",
@@ -110,6 +137,17 @@
     }
   ],
   "inputs": [
+    {
+      "id": "pdacR1bRunName",
+      "type": "promptString",
+      "description": "一个新的私有运行目录名",
+      "default": "r1b-debug"
+    },
+    {
+      "id": "pdacR1bRelease",
+      "type": "promptString",
+      "description": "本次已核验脱敏和供应商处理授权的私有回执路径"
+    },
     {
       "id": "pdacR1aCheckpoint",
       "type": "promptString",

@@ -32,8 +32,10 @@ def write_private_json(path: Path, value):
         stream.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
-def _completion(send, messages, directory, phase):
+def _completion(send, messages, directory, phase, *, parse=None, tools=None):
     payload = {**MODEL_PARAMETERS, "messages": messages}
+    if tools is not None:
+        payload["tools"] = tools
     for attempt in (1, 2):
         stem = f"{phase}-{attempt}"
         write_private_json(
@@ -55,6 +57,8 @@ def _completion(send, messages, directory, phase):
             receipt["outcome_unknown"] = not isinstance(
                 exc, (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout)
             )
+            if tools is not None and receipt["outcome_unknown"]:
+                retryable = False
         else:
             status = response.status_code
             receipt.update(
@@ -77,7 +81,7 @@ def _completion(send, messages, directory, phase):
                 error = f"HTTP {status}"
                 retryable = status in (408, 429) or 500 <= status <= 599
             else:
-                content, error = _assistant_text(body)
+                content, error = (parse or _assistant_text)(body)
         retry = retryable and attempt == 1
         write_private_json(
             directory / f"{stem}.response.json",
@@ -189,9 +193,14 @@ def _merge_repair(candidate, repair, problems, licensed):
     return result
 
 
-def decide(current, system_prompt, send, directory: Path, *, user_content=None):
+def decide(current, system_prompt, send, directory: Path, *, user_content=None, retrieval=None):
     """Send the current snapshot and, if necessary, repair only invalid positions."""
-    licensed = {row["source"] for row in current["history"]}
+    if retrieval is None:
+        licensed = {row["source"] for row in current["history"]}
+        complete = _completion
+    else:
+        licensed = retrieval.seen_sources
+        complete = retrieval.complete
     messages = [
         {"role": "system", "content": system_prompt},
         {
@@ -202,7 +211,7 @@ def decide(current, system_prompt, send, directory: Path, *, user_content=None):
             ),
         },
     ]
-    content, error = _completion(send, messages, directory, "decision")
+    content, error = complete(send, messages, directory, "decision")
     if error:
         return {"output": None, "technical_error": error}
     candidate = _object(content)
@@ -218,7 +227,7 @@ def decide(current, system_prompt, send, directory: Path, *, user_content=None):
                 "只订正以下位置。返回 JSON 对象，以列出的位置作为键，以订正值作为值。"
                 "其余内容由程序保留。\n" + locations
             )
-        repair, error = _completion(
+        repair, error = complete(
             send,
             messages
             + [
