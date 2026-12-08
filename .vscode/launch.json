@@ -2,6 +2,16 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "PDAC R0 · 许可原文序贯回放",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.run_pdac_r0",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": ["${input:pdacR0Run}"]
+    },
+    {
       "name": "PDAC Episode · Visibility Debug",
       "type": "debugpy",
       "request": "launch",
@@ -85,6 +95,12 @@
     }
   ],
   "inputs": [
+    {
+      "id": "pdacR0Run",
+      "type": "promptString",
+      "description": "已有 Layer 1 Visibility 运行目录",
+      "default": "../PDAC_Episode_Harness_Dev/private/pdac-batch-validation-20261207/kimi-compat/a1/SCALE-03/kimi-k3.1-pro/visibility/runs/SCALE-03-p97dckmz"
+    },
     {
       "id": "episodePatient",
       "type": "promptString",
