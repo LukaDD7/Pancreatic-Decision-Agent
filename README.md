@@ -8,6 +8,10 @@
 
 Phase A 交接入口为 `python -m pancreatic_agent.phase_a`：冻结四问输入与来源复核记录、离线校验、按指定模型独立复跑。克隆后的虚构示例、真实样本交接包使用方式、历史 Codex 复核执行过程与数据流转见 [Phase A 交接指南](docs/phase-a-handoff.md)。真实样本另以本地包交接，不进入公开仓库。
 
+## PDAC v2.1 Layer 2 与 Layer 3
+
+新版 Episode Harness 物化包可用于开发态 Memory、Decision 和 Verified RSI。开发报告记录真实多 CP 回放、候选策略配对验收及离线医生评价，并提供运行命令与 VSCode 配置入口。[开发报告](receipts/pdac-v21-layer2-layer3-development-20261208.md)
+
 ## Episode Harness v1.2：CP Normalization
 
 v1.2 在既有 Domain Projection 槽中消费 Kimi 冻结的 CP Normalization v0.1.1 包，采用 DQ01–DQ14；研究 Scope 为非破坏性用途投影，CP 独立性、Episode、严格时间资格与材料投影各自判断。Transition 默认作为可选分析。历史 v1.1 默认入口与冻结产物保留。

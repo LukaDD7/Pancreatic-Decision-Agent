@@ -283,11 +283,14 @@ EPISODE_DEVELOPMENT_BUDGET_ID = "episode-development"
 
 
 class RunRepository:
-    def __init__(self, database: str | Path, artifacts: ArtifactRepository):
+    def __init__(self, database: str | Path, artifacts: ArtifactRepository, *, read_only: bool = False):
         self.database = Path(database)
         self.artifacts = artifacts
-        self.connection = sqlite3.connect(str(self.database), timeout=5, isolation_level=None, check_same_thread=False)
+        location = self.database.resolve().as_uri() + "?mode=ro" if read_only else str(self.database)
+        self.connection = sqlite3.connect(location, uri=read_only, timeout=5, isolation_level=None, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
+        if read_only:
+            return
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA synchronous=FULL")
         self.connection.execute("PRAGMA foreign_keys=ON")
@@ -484,6 +487,9 @@ class RunRepository:
         run = self._run_locked(run_id)
         if run["patient_id"] != patient_id or run["purpose"] != purpose:
             raise BindingMismatch("MODEL_CONTEXT_PATIENT_OR_PURPOSE_MISMATCH")
+
+    def run_purpose(self, run_id: str) -> str:
+        return self._run_locked(run_id)["purpose"]
 
     def grant_model_run(self, context, *, episode_id, releases, model, output_contracts, expires_at,
                         authorized_by, provider_profile, config_hash, comparison_context=None):

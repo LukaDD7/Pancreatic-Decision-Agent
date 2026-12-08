@@ -82,9 +82,103 @@
         "--stop-after", "cp-adjudication",
         "--output", "${workspaceFolder}/private/episode-harness-dev"
       ]
+    },
+    {
+      "name": "PDAC v2.1 · Materialized Memory and Decision",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.cohort_construction.p2_checkpoint_harness.run_materialized_replay",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "--visibility-run", "${input:materializedVisibilityRun}",
+        "--development-split", "${input:materializedDevelopmentSplit}",
+        "--condition", "${input:materializedReplayCondition}",
+        "--max-output-tokens", "32768",
+        "--output", "${input:materializedOutput}"
+      ]
+    },
+    {
+      "name": "PDAC v2.1 · Verify Sealed Replay",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.cohort_construction.p2_checkpoint_harness.run_materialized_rsi",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "--visibility-run", "${input:materializedVisibilityRun}",
+        "--replay", "${input:materializedReplayRun}",
+        "--audit-only",
+        "--output", "${input:materializedOutput}"
+      ]
+    },
+    {
+      "name": "PDAC v2.1 · Verified Locator Repair and Learning",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.cohort_construction.p2_checkpoint_harness.run_materialized_rsi",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "--visibility-run", "${input:materializedVisibilityRun}",
+        "--development-split", "${input:materializedDevelopmentSplit}",
+        "--replay", "${input:materializedReplayRun}",
+        "--repair-locator", "--learn",
+        "--learning-condition", "${input:materializedLearningCondition}",
+        "--output", "${input:materializedOutput}"
+      ]
+    },
+    {
+      "name": "PDAC v2.1 · Synthetic Doctor Review",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.cohort_construction.p2_checkpoint_review_app.study_demo",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": ["${input:materializedOutput}"]
     }
   ],
   "inputs": [
+    {
+      "id": "materializedVisibilityRun",
+      "type": "promptString",
+      "description": "包含 run-manifest.json、research/episode.json 和 memory/ 的 Layer 1 运行目录"
+    },
+    {
+      "id": "materializedDevelopmentSplit",
+      "type": "promptString",
+      "description": "本地开发患者分组 JSON",
+      "default": "private/layer23-development-datasets.json"
+    },
+    {
+      "id": "materializedReplayCondition",
+      "type": "pickString",
+      "description": "Layer 2 回放配置",
+      "options": ["S0", "MEDIATED", "SUMMARY", "FULL_HISTORY"],
+      "default": "S0"
+    },
+    {
+      "id": "materializedLearningCondition",
+      "type": "pickString",
+      "description": "RSI 学习配置",
+      "options": ["S_single", "S_long"],
+      "default": "S_single"
+    },
+    {
+      "id": "materializedReplayRun",
+      "type": "promptString",
+      "description": "含封存 episode_receipt.json 的 Layer 2 回放目录"
+    },
+    {
+      "id": "materializedOutput",
+      "type": "promptString",
+      "description": "新建的运行结果目录",
+      "default": "private/layer23/debug-run"
+    },
     {
       "id": "episodePatient",
       "type": "promptString",

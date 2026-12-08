@@ -77,6 +77,28 @@ class EpisodeSchedule:
         return self.steps
 
 
+def navigation_edge(harness, left, right, task, *, basis):
+    before = harness.get_snapshot(left.checkpoint_id)['snapshot']
+    after = harness.get_snapshot(right.checkpoint_id)['snapshot']
+    binding = canonical_sha256([left.content_sha256, right.content_sha256,
+                                before.snapshot_sha256, after.snapshot_sha256])
+    edge_id = 'EPISODE-NAV-' + binding[:24]
+    return seal(CheckpointTransition(
+        object_id=edge_id, revision_id='1', parent_revision_id=None,
+        created_at=right.created_at, producer=right.producer, input_bindings=(),
+        patient_id=right.patient_id, episode_id=right.episode_id, transition_id=edge_id,
+        from_checkpoint_ref=object_ref(left), to_checkpoint_ref=object_ref(right),
+        management_question_id=task.management_question_id, relation_type='NAVIGATION_ONLY',
+        ordering_evidence=(), comparability_assessment=ComparabilityAssessment(
+            status=VerificationStatus.NOT_REVIEWED, reviewer_ref=None, basis=basis,
+            review_input_sha256=binding),
+        mechanical_receipt=ValidationReceipt(status='PASS', issues=(), input_sha256=binding,
+                                               output_sha256=None), independent_review_ref=None,
+        independent_validity=VerificationStatus.NOT_REVIEWED, from_snapshot_hash=before.snapshot_sha256,
+        to_snapshot_hash=after.snapshot_sha256, analysis_eligibility='INELIGIBLE',
+        data_origin=right.data_origin))
+
+
 def episode_schedule(harness, patient_id, episode_id):
     episode = next((item for item in harness.get_episodes(patient_id) if item.episode_id == episode_id), None)
     if episode is None:
@@ -138,26 +160,8 @@ def episode_schedule(harness, patient_id, episode_id):
             continue
         edge = edges.get((prior, cp_id))
         if prior is not None and edge is None:
-            left, right = checkpoints[prior], checkpoints[cp_id]
-            before = harness.get_snapshot(prior)['snapshot']
-            after = harness.get_snapshot(cp_id)['snapshot']
-            binding = canonical_sha256([left.content_sha256, right.content_sha256,
-                                        before.snapshot_sha256, after.snapshot_sha256])
-            edge_id = 'EPISODE-NAV-' + binding[:24]
-            edge = seal(CheckpointTransition(
-                object_id=edge_id, revision_id='1', parent_revision_id=None,
-                created_at=right.created_at, producer=right.producer, input_bindings=(),
-                patient_id=patient_id, episode_id=episode_id, transition_id=edge_id,
-                from_checkpoint_ref=object_ref(left), to_checkpoint_ref=object_ref(right),
-                management_question_id=tasks[cp_id].management_question_id, relation_type='NAVIGATION_ONLY',
-                ordering_evidence=(), comparability_assessment=ComparabilityAssessment(
-                    status=VerificationStatus.NOT_REVIEWED, reviewer_ref=None, basis='Strict task clock intervals; navigation only.',
-                    review_input_sha256=binding),
-                mechanical_receipt=ValidationReceipt(status='PASS', issues=(), input_sha256=binding,
-                                                       output_sha256=None), independent_review_ref=None,
-                independent_validity=VerificationStatus.NOT_REVIEWED, from_snapshot_hash=before.snapshot_sha256,
-                to_snapshot_hash=after.snapshot_sha256, analysis_eligibility='INELIGIBLE',
-                data_origin=right.data_origin))
+            edge = navigation_edge(harness, checkpoints[prior], checkpoints[cp_id], tasks[cp_id],
+                                   basis='Strict task clock intervals; navigation only.')
         rows.append((cp_id, prior, edge))
     return EpisodeSchedule(tuple(rows), tuple(blocked.values()))
 
@@ -501,9 +505,9 @@ class EpisodeRunner(DevelopmentTransitionRunner):
     def _episode_call_budget(self, resumed):
         return self.settings.max_model_requests
 
-    def execute_episode(self, *, resume=None, resume_from=None, checkpoint_limit=None, observe=None) -> EpisodeRun:
+    def execute_episode(self, *, resume=None, resume_from=None, checkpoint_limit=None, observe=None, schedule_override=None) -> EpisodeRun:
         settings = self.settings
-        plan = episode_schedule(self.harness, settings.patient_id, settings.episode_id)
+        plan = schedule_override or episode_schedule(self.harness, settings.patient_id, settings.episode_id)
         schedule = plan.executable_steps(checkpoint_limit)
         calls_at_start = len(self._all_calls)
         results = {}

@@ -12,6 +12,8 @@ from .cognitive_episode import DECISION_WIRE_V2, OPERATION_WIRE_V1, OPERATION_WI
 from .cognitive_operations import (
     OperationError,
     SourcePermissions,
+    UNSCOPED_REFRESH_PROJECTION,
+    WITHHELD_SCOPE_PROJECTION,
     artifact_ref,
     ambiguous_quote_choices,
     apply_operations,
@@ -28,6 +30,11 @@ from .contracts import canonical_sha256, verify_sealed
 from .decision import build_decision
 from .evidence_chronology import separate_assessments
 from .historical_evidence import CHRONOLOGY_TOOL_PROFILE, HISTORICAL_PROFILE, HistoricalDialogue, HistoricalEvidence
+from .operation_repair_input import (
+    FIELD_REPAIR_WIRE, PREMISE_ERRORS, PREMISE_REPAIR_PROMPT, PREMISE_REPAIR_WIRE, QUOTE_ERRORS,
+    QUOTE_REPAIR_PROMPT, QUOTE_REPAIR_WIRE, REFERENCE_REPAIR_PROMPT, REFERENCE_REPAIR_WIRE, field_repair_input,
+    quote_repair_input, reference_repair_input, retrieved_quotes,
+)
 from .memory_skills import SKILL_TOOL_NAME, SkillBank
 from .replay import object_ref, prepare_replay
 from .transitions import operation_transition_changes
@@ -59,7 +66,11 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
         reassessments={item.current_object_id: item.update_type for item in after.memory.update_log}, typed=typed)
     prior = working_memory(previous, old_revisions, scope,
         reassessments={item.current_object_id: item.update_type for item in previous.update_log} if previous else {}, typed=typed)
-    previous_body = prior_memory_body(previous, old_revisions, prior, typed=typed)
+    execution = after.operation_execution
+    projection = execution.get('withheld_scope_projection')
+    _require(projection is None or (typed and projection in {WITHHELD_SCOPE_PROJECTION, UNSCOPED_REFRESH_PROJECTION}),
+             'AUDIT_UNKNOWN_WITHHELD_SCOPE_PROJECTION')
+    previous_body = prior_memory_body(previous, old_revisions, prior, typed=typed, withheld_scope_projection=projection)
     aliases = {f'SRC-{index:04d}': item for index, item in enumerate(source_segments(release.permitted_citations), 1)}
     sources = [{'citation_id': key, 'source_identity': source_handle(item.source_id), 'source_version': item.source_version,
                 'start': item.start, 'end': item.end, 'exact_quote': item.exact_quote} for key, item in aliases.items()]
@@ -69,7 +80,7 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
         row = project_commitment(item, deps)
         if row:
             expected_history.append(row)
-    execution = after.operation_execution
+    quote_layout_policy = execution.get('quote_layout_policy')
     execution_ref = ArtifactRef.model_validate(execution['execution_ref'])
     _require(json.loads(artifacts.read(execution_ref)) == {key: val for key, val in execution.items() if key != 'execution_ref'},
              'AUDIT_OPERATION_EXECUTION_ARTIFACT_MISMATCH')
@@ -84,6 +95,9 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
         profile = history_execution['profile']
         _require(typed and profile in (HISTORICAL_PROFILE, CHRONOLOGY_TOOL_PROFILE), 'AUDIT_HISTORY_PROFILE_MISMATCH')
         expected_fields = {'profile', 'call_refs'}
+        focused = history_execution.get('focused_dialogue') is True
+        if focused:
+            expected_fields.add('focused_dialogue')
         if profile == CHRONOLOGY_TOOL_PROFILE:
             expected_fields.add('skill_bank_ref')
             ref = ArtifactRef.model_validate(history_execution['skill_bank_ref'])
@@ -93,7 +107,8 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
             skills = bank.discover('MEMORY', has_previous_memory=previous is not None)
         _require(set(history_execution) == expected_fields and ('evidence_chronology' in execution) == (skills is not None),
                  'AUDIT_HISTORY_PROFILE_MISMATCH')
-        history = HistoricalDialogue(HistoricalEvidence(harness, scope, after.memory.episode_id), skills=skills)
+        history = HistoricalDialogue(HistoricalEvidence(harness, scope, after.memory.episode_id),
+                                     skills=skills, focused=focused)
         history_refs = iter(history_execution['call_refs'])
     memory_contract = history.output_contract if history else OPERATION_WIRE_V2 if typed else OPERATION_WIRE_V1
 
@@ -108,6 +123,8 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
     task = {key: packet['task'][key] for key in task_keys}
     memory_requests, decision_requests, locator_calls = [], [], {}
     field_calls = {}
+    local_rejections = []
+    rejections = {row['request_id']: row['code'] for row in execution['operation_attempts']}
     tentative = None
     permitted_context = None
     history_call_count = skill_call_count = 0
@@ -137,22 +154,39 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
             except OperationError:
                 pass  # Rejected responses are checked against their own immutable receipt below.
             continue
-        if request.output_contract == 'PDAC21_OPERATION_FIELD_REPAIR_V1':
+        if request.output_contract in {FIELD_REPAIR_WIRE, PREMISE_REPAIR_WIRE, REFERENCE_REPAIR_WIRE, QUOTE_REPAIR_WIRE}:
             try:
                 apply_operations(previous, old_revisions, legacy_proposal(tentative), scope=scope, aliases=aliases,
-                                 historical_aliases=history.citations if history else None, run_id=after.memory.run_id, policy=policy)
+                                 historical_aliases=history.citations if history else None, run_id=after.memory.run_id,
+                                 policy=policy, quote_layout_policy=quote_layout_policy)
             except OperationError as error:
                 repair_scope = operation_repair_scope(tentative, error, old_revisions)
                 _require(repair_scope is not None, 'AUDIT_NONLOCAL_REPAIR')
-                ops = tentative['operations']
-                expected = {'operation': ops[repair_scope['operation_index']], 'reason': error.code, **repair_scope,
-                            'dependents': [ops[i] for i in repair_scope['dependent_indices']],
-                            'evidence_proposals': [op for op in ops if op['component'] == 'E'],
-                            'permitted_context': permitted_context}
+                premise_repair = request.output_contract == PREMISE_REPAIR_WIRE
+                if premise_repair:
+                    _require(error.code in PREMISE_ERRORS
+                             and request.messages[0].content == PREMISE_REPAIR_PROMPT, 'AUDIT_PREMISE_REPAIR_CONTRACT_CHANGED')
+                feedback = ({'attempt': len(local_rejections), 'code': local_rejections[-1]}
+                            if local_rejections else None)
+                if request.output_contract == REFERENCE_REPAIR_WIRE:
+                    _require(error.code in PREMISE_ERRORS and request.messages[0].content == REFERENCE_REPAIR_PROMPT,
+                             'AUDIT_PREMISE_REPAIR_CONTRACT_CHANGED')
+                    expected = reference_repair_input(tentative, repair_scope, error, permitted_context, feedback)
+                elif request.output_contract == QUOTE_REPAIR_WIRE:
+                    _require(history and history.focused and error.code in QUOTE_ERRORS
+                             and request.messages[0].content == QUOTE_REPAIR_PROMPT, 'AUDIT_QUOTE_REPAIR_CONTRACT_CHANGED')
+                    expected = quote_repair_input(tentative, repair_scope, error, permitted_context,
+                                                  retrieved_quotes(history), feedback)
+                else:
+                    expected = field_repair_input(tentative, repair_scope, error, permitted_context,
+                                                  retrieved_quotes(history), focused=bool(history and history.focused),
+                                                  premise_repair=premise_repair)
                 _require(visible == expected, 'AUDIT_FIELD_REPAIR_INPUT_CHANGED')
             else:
                 raise CognitiveAuditError('AUDIT_UNNECESSARY_FIELD_REPAIR')
             field_calls[request.request_id] = call, repair_scope
+            if request.request_id in rejections:
+                local_rejections.append(rejections[request.request_id])
             try:
                 tentative = bind_operation_repair(tentative, call.parsed_json, repair_scope)
             except OperationError:
@@ -160,6 +194,7 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
             continue
         _require(visible.get('task') == task, 'AUDIT_UNEXPECTED_TASK_INPUT')
         if request.output_contract == memory_contract:
+            local_rejections.clear()
             expected = {'task': task, 'permitted_citations': sources, 'previous_memory': previous_body}
             if skills is not None:
                 expected['memory_skill_catalog'] = [skill.catalog_entry() for skill in skills]
@@ -168,6 +203,8 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
             memory_requests.append(call)
             tentative = call.parsed_json
             permitted_context = visible
+            if history:
+                history.observe_terminal_failure(request, call)
             if history and call.status == 'TOOL_CALLS':
                 try:
                     results = history.receive(request, call)
@@ -219,16 +256,18 @@ def verify_operation_checkpoint(harness, before, after, artifacts, decision_acce
         effective = bind_operation_repair(effective, call.parsed_json, authorized)
     _require(effective == tentative and effective == field_repair.get('effective_proposal', effective),
              'AUDIT_REPAIR_CHAIN_MISMATCH')
-    core, assessments, application = separate_assessments(effective) if skills is not None else (effective, {}, None)
+    core, assessments, application, moves = (
+        separate_assessments(effective) if skills is not None else (effective, {}, None, ()))
     rebuild = apply_operations(previous, old_revisions, core, scope=scope, aliases=aliases,
-                               historical_aliases=history.citations if history else None, run_id=after.memory.run_id, policy=policy)
+                               historical_aliases=history.citations if history else None, run_id=after.memory.run_id,
+                               policy=policy, quote_layout_policy=quote_layout_policy)
     _require(list(rebuild.binding_moves) == execution.get('binding_moves', []), 'AUDIT_OPERATION_BINDING_CHANGED')
     _require(rebuild.revisions == revisions and rebuild.update_log == after.memory.update_log
              and list(rebuild.changes) == execution['changes']
              and (after.memory.evidence, after.memory.beliefs, after.memory.uncertainties) == tuple(rebuild.components.values()),
              'AUDIT_EXECUTION_DIFFERS_FROM_SEALED_MEMORY')
     if skills is not None:
-        expected = history.chronology_receipt(rebuild, assessments, application, previous, old_revisions, aliases)
+        expected = history.chronology_receipt(rebuild, assessments, application, previous, old_revisions, aliases, moves=moves)
         _require(expected == execution['evidence_chronology'], 'AUDIT_EVIDENCE_CHRONOLOGY_CHANGED')
     operation_transition_changes(previous, after.memory, execution)
     if typed and (before is None or transition is not None):

@@ -306,7 +306,7 @@ def _pointer(body, path):
 class DevelopmentCriticRunner:
     def __init__(self, case: CriticCase, repository, adapter, *, run_id, condition, model,
                  created_at, code_commit, max_output_tokens=4000, timeout_seconds=300, progress=None, focus=None,
-                 authorization_ref=None, authorization_expires_at=None):
+                 authorization_ref=None, authorization_expires_at=None, compact_actor_review=False):
         if condition not in {'F0', 'F1', 'F2'}:
             raise CriticExecutionError('UNKNOWN_CRITIC_CONDITION')
         self.case, self.repository = case, repository
@@ -315,6 +315,8 @@ class DevelopmentCriticRunner:
         self.max_output_tokens, self.timeout_seconds = max_output_tokens, timeout_seconds
         self.progress = progress
         self.focus = focus
+        self.compact_actor_review = compact_actor_review
+        self.rejected_claims = []
         self.authorization_ref, self.authorization_expires_at = authorization_ref, authorization_expires_at
         provisional = InvocationContext(patient_id=case.patient_id, purpose='D_evo', condition=condition,
                                         repetition=0, run_id=run_id, budget_id='BUDGET-' + run_id,
@@ -361,7 +363,7 @@ class DevelopmentCriticRunner:
             return (*COGNITIVE_DEFECTS, 'QUOTE_NOT_VERBATIM', 'UNKNOWN_CITATION_ID', 'OTHER_REVIEW_REQUIRED')
         return DEFECT_TYPES + (OPERATION_CRITIC_TYPES if self.case.uses_operations else ())
 
-    def _claims(self, wire, visible, request):
+    def _claims(self, wire, visible, request, *, store=True):
         if set(wire) != {'claims', 'overall_assessment'} or not isinstance(wire['claims'], list):
             raise CriticExecutionError('CRITIC_RESPONSE_CONTRACT_INVALID')
         if not isinstance(wire['overall_assessment'], str) or not wire['overall_assessment']:
@@ -404,8 +406,9 @@ class DevelopmentCriticRunner:
             claim = seal(claim.model_copy(update={'dedup_key': feedback_dedup_key(claim), 'content_sha256': None}))
             validate_feedback_claim(claim)
             claims.append(claim)
-        for claim in claims:
-            self._store(claim, claim.object_id)
+        if store:
+            for claim in claims:
+                self._store(claim, claim.object_id)
         return tuple(claims)
 
     def _repair_metadata(self, wire, visible, error):
@@ -452,7 +455,7 @@ class DevelopmentCriticRunner:
                                    max_model_requests=2 if self.case.cognitive_v0 else 3)
         self.gateway.start_run(self.context, self.case.episode_id, self.case.releases, self.model,
             {'PDAC21_CRITIC_FEEDBACK_V1', 'PDAC21_CRITIC_METADATA_REPAIR_V1', 'PDAC21_CRITIC_PRELIMINARY_V1'},
-            canonical_sha256([self.code_commit, self.focus, self.case.transition_ref.sha256,
+            canonical_sha256([self.code_commit, self.focus, self.compact_actor_review, self.case.transition_ref.sha256,
                               self.max_output_tokens, self.timeout_seconds, self.case.entries() and
                               [item.content_sha256 for item in self.case.entries()]]),
             authorized_by=self.authorization_ref, expires_at=self.authorization_expires_at)
@@ -567,7 +570,14 @@ class DevelopmentCriticRunner:
         if self.case.cognitive_v0:
             contract['defect_definitions'] = COGNITIVE_DEFECTS
             properties = contract['response_schema']['properties']['claims']['items']['properties']
-            properties['evidence_content_ids']['items']['enum'] = [row['content_id'] for row in visible['content'] if row['source_ref']]
+            if self.compact_actor_review:
+                properties['target_content_id'].pop('enum')
+                contract['rules'].append(
+                    'This is a focused review of the actor and the supplied source spans linked to its observations. '
+                    'Do not use an absent source in this projection as evidence of omission or historical unavailability. '
+                    'Cite content_id values, never object_key, source text, or internal evidence IDs.')
+            else:
+                properties['evidence_content_ids']['items']['enum'] = [row['content_id'] for row in visible['content'] if row['source_ref']]
             contract['rules'].extend([
                 'Return up to six specific claims. NOT_REASSESSED alone is insufficient, and a new source need not change a judgment.',
                 'Use SOURCE_ALREADY_PERMITTED with TEMPORAL_RELATION only for the same anchored span, targeting the AFTER E and citing both SOURCE atoms.',
@@ -582,9 +592,24 @@ class DevelopmentCriticRunner:
                     'only. Examine the text before concluding. If history is unavailable, assess only current evidence. '
                     'Prioritize precise chronology findings over broad clinical concerns for this focused comparison.')
         request, final = self._call(visible, contract, 'PDAC21_CRITIC_FEEDBACK_V1')
+        wire = final.parsed_json
+        if self.compact_actor_review and isinstance(wire.get('claims'), list):
+            valid = []
+            for row in wire['claims']:
+                if not isinstance(row, dict):
+                    self.rejected_claims.append({'reason': 'CRITIC_CLAIM_FIELDS_OR_ID_INVALID', 'candidate': row})
+                    continue
+                try:
+                    # Check each output locally. Keep claim IDs and the full input binding.
+                    self._claims({**wire, 'claims': [row]}, visible, request, store=False)
+                except (CriticExecutionError, ValueError, KeyError, TypeError) as error:
+                    self.rejected_claims.append({'reason': str(error), 'candidate': row})
+                else:
+                    valid.append(row)
+            wire = {**wire, 'claims': valid}
         metadata_repaired = False
         try:
-            claims = self._claims(final.parsed_json, visible, request)
+            claims = self._claims(wire, visible, request)
         except CriticExecutionError as exc:
             if str(exc) not in {'CRITIC_DEFECT_TYPE_NOT_IN_DRAFT_DICTIONARY', 'CRITIC_FEEDBACK_KIND_INVALID',
                                 'CLAIM_FIELD_PATH_MUST_BE_JSON_POINTER', 'CLAIM_FIELD_PATH_NOT_IN_TARGET'}:
@@ -600,11 +625,26 @@ class DevelopmentCriticRunner:
         if self.condition not in {'F0', 'F2'}:
             raise CriticExecutionError('COGNITIVE_CRITIC_REQUIRES_SINGLE_OR_LONGITUDINAL')
         single = self.case.visible(current_only=True)
+        if self.compact_actor_review:
+            single = _focused_actor_atoms(single, single)
         ids = {row['content_id'] for row in single}
         visible = {'stage': 'FEEDBACK', 'content': single, 'development_only': True}
         if self.condition == 'F2':
-            visible['content'] = [*single, *(row for row in self.case.visible() if row['content_id'] not in ids)]
-            visible['alignment_rows'] = list(self.case.alignment_rows)
+            history = [row for row in self.case.visible() if row['side'] == 'BEFORE']
+            if self.compact_actor_review:
+                history = _focused_actor_atoms(history, [*single, *history])
+                operations = [row for row in self.case.visible()
+                              if row['side'] == 'AFTER' and row['group'] == 'OPERATION_EXECUTION']
+                history += _focused_actor_atoms(operations, ())
+                included = ids | {row['content_id'] for row in history}
+                visible['alignment_rows'] = [row for row in self.case.alignment_rows
+                                             if row.get('before_content_id') in included and row.get('after_content_id') in included]
+                visible['content'] = [*single, *history]
+            else:
+                visible['content'] = [*single, *(row for row in self.case.visible() if row['content_id'] not in ids)]
+                visible['alignment_rows'] = list(self.case.alignment_rows)
+        if self.compact_actor_review:
+            visible['scope'] = 'Source spans linked to actor observations, within each checkpoint permission.'
         if self.focus == 'source-chronology':
             visible['current_source_index'], history = _source_version_index(visible['content'])
             if self.condition == 'F2':
@@ -619,8 +659,28 @@ class DevelopmentCriticRunner:
                    'request_sha256': [call.request_sha256 for call in self.calls],
                    'claim_refs': [object_ref(item).model_dump(mode='json') for item in claims],
                    'resource_use': model_usage(self.calls)}
+        if self.compact_actor_review:
+            receipt['rejected_claims'] = self.rejected_claims
         self._store(receipt, 'CRITIC-RECEIPT-' + self.run_id)
         return receipt, None, claims
+
+
+def _focused_actor_atoms(rows, context):
+    """Keep original support spans for visible observations and the same versions in prior releases."""
+    cited = {canonical_sha256(row['content']['source_version_ref'])
+             for row in context if row['group'] == 'E' and row['source_ref']}
+    atoms = []
+    for row in rows:
+        if not row['source_ref']:
+            continue
+        atom = {**row, 'source_ref': True}
+        if row['group'] == 'SOURCE':
+            body = row['content']
+            if canonical_sha256(body['evidence_version_ref']) not in cited:
+                continue
+            atom['content'] = {key: body[key] for key in ('exact_quote', 'evidence_version_ref')}
+        atoms.append(atom)
+    return atoms
 
 
 def _source_version_index(content):

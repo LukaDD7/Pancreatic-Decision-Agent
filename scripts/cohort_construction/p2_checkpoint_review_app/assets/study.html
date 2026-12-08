@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>PDAC 病例评价</title>
+<style>/* CSS */</style>
+</head>
+<body>
+<div id="review-pane">
+<header>
+  <div id="scope"></div>
+  <h1 id="title">PDAC 病例评价</h1>
+  <p id="question"></p>
+</header>
+<main>
+  <aside aria-labelledby="evidence-title">
+    <h2 id="evidence-title">原文资料 <span id="evidence-count"></span></h2>
+    <div class="filters">
+      <label>搜索原文<input id="search" type="search" placeholder="关键词、文书、日期"></label>
+      <label>文书类型<select id="types"></select></label>
+    </div>
+    <div id="documents"></div>
+  </aside>
+  <section aria-label="评价表">
+    <div id="notice"></div>
+    <nav id="task-index" aria-label="评价对象"></nav>
+    <form id="questions"></form>
+  </section>
+</main>
+</div>
+<footer>
+  <div id="status" role="status" aria-live="polite"></div>
+  <div class="toolbar">
+    <button type="button" id="restore">恢复草稿</button>
+    <input type="file" id="draft-file" accept=".json,application/json" hidden>
+    <button type="button" id="draft">导出草稿</button>
+    <button type="button" id="final" class="primary">导出最终评价</button>
+  </div>
+</footer>
+<dialog id="submit-dialog">
+  <h2>导出最终评价</h2>
+  <p>请把下载的 JSON 文件交给研究协调员。台账完成接收后，评价即锁定。</p>
+  <form method="dialog" class="toolbar">
+    <button value="cancel">返回检查</button>
+    <button class="primary" value="final">确认导出</button>
+  </form>
+</dialog>
+<script id="assignment" type="application/json">__ASSIGNMENT_JSON__</script>
+<script>/* JS */</script>
+</body>
+</html>

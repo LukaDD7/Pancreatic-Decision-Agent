@@ -310,9 +310,11 @@ class HistoricalEvidence:
 class HistoricalDialogue:
     """Bind tool responses and citation handles to the current Memory conversation."""
 
-    def __init__(self, evidence: HistoricalEvidence, *, skills=None):
+    def __init__(self, evidence: HistoricalEvidence, *, skills=None, focused=False):
         self.evidence = evidence
         self.skills = skills
+        self.focused = focused
+        self.final_only = False
         self.messages: list[ModelMessage] = []
         self.citations: dict[str, HistoricalCitation] = {}
         self.call_ids: set[str] = set()
@@ -322,7 +324,17 @@ class HistoricalDialogue:
 
     @property
     def tools(self):
-        return HISTORICAL_TOOL if self.skills is None else CHRONOLOGY_TOOLS
+        tools = HISTORICAL_TOOL if self.skills is None else CHRONOLOGY_TOOLS
+        if not self.focused:
+            return tools
+        if self.final_only:
+            return ()
+        names = set()
+        if len(self.evidence.checkpoints) > 1 and self.retrieval_count < MAX_TOOL_CALLS:
+            names.add(TOOL_NAME)
+        if self.skills and not self.selection_attempted:
+            names.add(SKILL_TOOL_NAME)
+        return tuple(tool for tool in tools if tool['function']['name'] in names)
 
     @property
     def output_contract(self):
@@ -330,12 +342,14 @@ class HistoricalDialogue:
 
     @property
     def tool_choice(self):
+        if self.focused:
+            return 'auto' if self.tools else None
         can_select = self.skills is not None and not self.selection_attempted
         return 'auto' if self.retrieval_count < MAX_TOOL_CALLS or can_select else 'none'
 
     def bind(self, request):
         messages = (*request.messages[:2], *self.messages)
-        request_id = request.request_id if messages == request.messages and request.tool_choice == self.tool_choice else (
+        request_id = request.request_id if messages == request.messages and request.tool_choice == self.tool_choice and request.tools == self.tools else (
             'REQ-' + canonical_sha256([request.request_id, [item.model_dump(mode='json') for item in messages], self.tool_choice])[:32])
         return request.model_copy(update={'messages': messages, 'request_id': request_id,
                                           'tools': self.tools, 'tool_choice': self.tool_choice})
@@ -345,10 +359,16 @@ class HistoricalDialogue:
                 or request.tool_choice != self.tool_choice or request.messages[2:] != tuple(self.messages)):
             raise OperationError('HISTORY_TOOL_UNAUTHORIZED_REQUEST')
 
-    def chronology_receipt(self, applied, assessments, application, previous, revisions, aliases):
+    def observe_terminal_failure(self, request, call):
+        if (self.focused and request.tools and call.status == 'PARSE_ERROR'
+                and call.error_code in {'PROVIDER_OUTPUT_NOT_STRICT_JSON', 'PROVIDER_OUTPUT_NOT_OBJECT'}):
+            self.final_only = True
+
+    def chronology_receipt(self, applied, assessments, application, previous, revisions, aliases, *, moves=()):
         parent_id = previous.checkpoint_ref.artifact_id if previous else None
         prior_scopes, incomplete, parent = self.evidence.prior_packet_scopes(parent_id)
-        return {'version': CHRONOLOGY_VERSION, 'relations': evidence_relations(
+        return {'version': CHRONOLOGY_VERSION, **({'binding_moves': list(moves)} if moves else {}),
+                'relations': evidence_relations(
             applied, assessments, old_revisions=revisions, scope=self.evidence.current, ordered_prior_scopes=prior_scopes,
             prior_incomplete=incomplete, state_parent_scope=parent, has_state_parent=previous is not None,
             aliases=aliases, historical_aliases=self.citations),
@@ -375,6 +395,7 @@ class HistoricalDialogue:
         retrievals, selections = names.count(TOOL_NAME), names.count(SKILL_TOOL_NAME)
         if (call.status != 'TOOL_CALLS' or self.tool_choice != 'auto' or not ids
                 or len(ids) != len(call.tool_calls) or ids & self.call_ids
+                or any(name not in {tool['function']['name'] for tool in request.tools} for name in names)
                 or len(ids) != retrievals + selections or self.retrieval_count + retrievals > MAX_TOOL_CALLS
                 or selections > (1 if self.skills is not None and not self.selection_attempted else 0)):
             raise OperationError('HISTORY_TOOL_CALL_NOT_ALLOWED')

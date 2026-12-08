@@ -122,7 +122,7 @@ def generate_learning_unit(runner, parent, signals, analysis, *, analysis_ref):
     return unit, lesson
 
 
-def generate_strategy(runner, parent, unit, lesson, budget, operator):
+def generate_strategy(runner, parent, unit, lesson, budget, operator, *, task_instruction=None, maximum=1400):
     """Both operator requests read the same general lesson and parent."""
     if runner.context.purpose != 'D_evo' or operator not in {'PROMPT', 'SKILL'}:
         raise RSIError('STRATEGY_OPERATOR_OUTSIDE_D_EVO')
@@ -130,8 +130,8 @@ def generate_strategy(runner, parent, unit, lesson, budget, operator):
             'parent_skill_catalog': [skill.catalog_entry() for skill in parent.skill_bank.skills],
             'existing_tool': HISTORY_TOOL_NAME, 'event_relations': ['NEW_MEASUREMENT', 'SAME_OBSERVATION', 'REPORT_REVISION', 'UNKNOWN']}
     instruction = (
-        'Propose a small change addressing the verified auditability failure. Optional historical retrieval is already '
-        'permitted within the episode. Decide when the procedure applies, including when the evidence is insufficient. '
+        (task_instruction or 'Propose a small change addressing the verified auditability failure. Optional historical retrieval is '
+         'already permitted within the episode. Decide when the procedure applies, including when evidence is insufficient.') + ' '
         'Preserve relevant evidence and the fixed output contract. Do not change the model, permissions, code or evaluation. '
         'Use English text without digits, Markdown, identifiers or clinical examples in prose fields. Return strict JSON. '
     )
@@ -151,7 +151,7 @@ def generate_strategy(runner, parent, unit, lesson, budget, operator):
             'Return exactly operation, skill_id, skill, and hypothesis. operation is CREATE for a new skill_id or REVISE '
             'for an active skill_id. A new ID is memory- followed by lowercase letters and hyphens. skill conforms to '
             'skill_procedure_schema. The procedure is loaded on demand. Use allowed_tools only for tools the procedure '
-            'might use. Selection and retrieval remain optional.', args, maximum=1400)
+            'might use. Selection and retrieval remain optional.', args, maximum=maximum)
         body = output.parsed_json
         if set(body) != {'operation', 'skill_id', 'skill', 'hypothesis'}:
             raise RSIError('CHRONOLOGY_SKILL_PATCH_RESPONSE_INVALID')

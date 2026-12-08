@@ -55,7 +55,20 @@
       "required_tests": [
         "scripts.cohort_construction.p2_checkpoint_review_app.tests.test_browser.test_CE_APP004_actual_browser_export_roundtrips_through_python_and_fhir"
       ]
+    },
+    {
+      "id": "PDAC-L23-023",
+      "problem": "Counting an undecidable material review as a determinate denominator can turn an unjudged packet into a zero contamination rate.",
+      "counterexamples": [
+        "A packet with only an UNDETERMINED contamination judgment has a null rate.",
+        "An UNDETERMINED CP validity judgment stays in the answer counts and outside the validity denominator."
+      ],
+      "controls": [
+        "An explicit ABSENT judgment contributes to a determinate zero leakage rate."
+      ],
+      "required_tests": [
+        "scripts.cohort_construction.p2_checkpoint_review_app.tests.test_study.test_pdac_l23_006_four_review_modes_browser_roundtrip"
+      ]
     }
-
   ]
 }

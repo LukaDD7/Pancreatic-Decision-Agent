@@ -11,13 +11,14 @@ from .cognitive_operations import (
     OperationError,
     SourceSpan,
     _parse,
+    bind_operation_metadata,
     source_segments,
 )
 from .contracts import canonical_sha256
 
 CHRONOLOGY_VERSION = 'PDAC21-evidence-chronology-v1'
 CHRONOLOGY_WIRE = 'PDAC21_COGNITIVE_OPERATIONS_CHRONOLOGY_V1'
-CHRONOLOGY_PROMPT = '''Evidence chronology assessment is separate from the existing E operation label. For an E operation, use event_assessment to state whether the observation is a NEW_MEASUREMENT, the SAME_OBSERVATION relative to another report or observation, a REPORT_REVISION, or UNKNOWN. Use precise verbatim comparison excerpts from any legally supplied SRC or returned HIST handle. For a determinate comparison include the contrasting source span or spans. For UNKNOWN, name what remains uncertain with the uncertainty field. The program separately records which source spans were permitted earlier and whether an observation entered Memory. Earlier permission, first incorporation and a different report date do not establish clinical event identity or timing. For an E ADD from an earlier-permitted source, report a source-bound comparison or explicit uncertainty if the relation cannot be established. Continue to preserve relevant observations when their clinical relation is unclear. The evidence_change label still governs legacy operation handling.'''  # The same instruction is used by every arm.
+CHRONOLOGY_PROMPT = '''Evidence chronology assessment is separate from the existing E operation label. For an E operation, put event_assessment beside changes, then state whether the observation is a NEW_MEASUREMENT, the SAME_OBSERVATION relative to another report or observation, a REPORT_REVISION, or UNKNOWN. Use precise verbatim comparison excerpts from any legally supplied SRC or returned HIST handle. For a determinate comparison include the contrasting source span or spans. For UNKNOWN, name what remains uncertain with the uncertainty field. The program separately records which source spans were permitted earlier and whether an observation entered Memory. Earlier permission, first incorporation and a different report date do not establish clinical event identity or timing. For an E ADD from an earlier-permitted source, report a source-bound comparison or explicit uncertainty if the relation cannot be established. Continue to preserve relevant observations when their clinical relation is unclear. The evidence_change label still governs legacy operation handling.'''  # The same instruction is used by every arm.
 SKILL_DISCOVERY_PROMPT = '''The memory_skill_catalog lists candidate skill identities, versions and triggers. If a trigger fits this task, you can load that specific version with load_memory_skill and state the selection reason. A catalog listing alone supplies no procedure. You can continue without a skill. A loaded skill guides this Memory dialogue subject to the existing evidence permissions, operation contract and tool limits. When you request historical evidence, intended_use records your reason category. Decide whether retrieval is useful. You may report skill_application with the loaded skill ID, version and affected operation targets. Use an empty targets array when the skill informed a decision to propose no changes.'''
 
 
@@ -55,10 +56,12 @@ class ChronologyOperations(ContractModel):
 
 
 def separate_assessments(proposal):
-    checked = _parse(ChronologyOperations, proposal, 'INVALID_CHRONOLOGY_OPERATION_CONTRACT')
+    bound, moves = bind_operation_metadata(proposal, ('event_assessment',))
+    checked = _parse(ChronologyOperations, bound, 'INVALID_CHRONOLOGY_OPERATION_CONTRACT')
     core = {'operations': [{key: value for key, value in row.items() if key != 'event_assessment'}
-                          for row in proposal['operations']]}
-    return core, {index: row.event_assessment for index, row in enumerate(checked.operations) if row.event_assessment}, checked.skill_application
+                          for row in bound['operations']]}
+    assessments = {index: row.event_assessment for index, row in enumerate(checked.operations) if row.event_assessment}
+    return core, assessments, checked.skill_application, moves
 
 
 def application_receipt(applied, application, loaded):

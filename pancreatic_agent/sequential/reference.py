@@ -34,6 +34,7 @@ class ReferenceFormationError(ValueError):
 class ReferenceFormation:
     status: Literal["FORMED", "NO_CONSENSUS", "INSUFFICIENT_CLINICAL_INFORMATION", "NOT_COMPLETED"]
     reference: ModeConsensus | Q4Majority | BeliefReference | UncertaintyReference | AcceptablePlanReference | None = None
+    field_results: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,7 @@ def mode_consensus(responses: tuple[ClinicalCRF, ...], mode: DecisionMode) -> Re
 
 def q4_majority(responses: tuple[ClinicalCRF, ...], output_id: str) -> ReferenceFormation:
     _five_locked(responses, "PHASE_2_ANONYMOUS_PLANS")
-    if any(item.output_id != output_id for item in responses):
+    if any(item.output_id != output_id for item in responses) or len({item.output_sha256 for item in responses}) != 1:
         raise ReferenceFormationError("Q4_RESPONSES_NOT_FOR_SAME_ANONYMOUS_OUTPUT")
     answers = [_answer_map(item).get("Q4." + output_id) for item in responses]
     if any(answer is None for answer in answers):
@@ -142,30 +143,51 @@ def q4_majority(responses: tuple[ClinicalCRF, ...], output_id: str) -> Reference
         uncertain_votes=uncertain, status=status))
 
 
+def _field_consensus(answers):
+    def category(answer):
+        if answer is None:
+            return "NOT_FILLED"
+        if answer.answer_status.value != "ANSWERED":
+            return answer.answer_status.value
+        if not isinstance(answer.value, str):
+            raise ReferenceFormationError("CATEGORICAL_ANSWER_REQUIRED")
+        return answer.value
+
+    values = [category(answer) for answer in answers]
+    counts = {value: values.count(value) for value in sorted(set(values))}
+    winner = next((value for value, count in counts.items() if count >= 4 and value != "NOT_FILLED"), None)
+    status = "FORMED"
+    if winner in {"UNDETERMINED", "UNCERTAIN"}:
+        status = "INSUFFICIENT_CLINICAL_INFORMATION"
+    elif winner == "NOT_APPLICABLE":
+        status = "NOT_APPLICABLE"
+    elif winner is None:
+        status = "NOT_COMPLETED" if "NOT_FILLED" in counts else "NO_CONSENSUS"
+    return {"status": status, "category": winner, "votes": counts}
+
+
+def categorical_consensus(responses, link_id, *, phase="PHASE_1_INDEPENDENT"):
+    """Keep a separate tally of insufficient, inapplicable and unfilled answers."""
+    _five_locked(responses, phase)
+    if phase == "PHASE_2_ANONYMOUS_PLANS" and len({(r.output_id, r.output_sha256) for r in responses}) != 1:
+        raise ReferenceFormationError("ANONYMOUS_OUTPUT_BINDING_MISMATCH")
+    return _field_consensus([_answer_map(item).get(link_id) for item in responses])
+
+
 def belief_consensus(
     responses: tuple[ClinicalCRF, ...],
     dimension: BeliefDimension,
 ) -> ReferenceFormation:
-    _five_locked(responses, "PHASE_1_INDEPENDENT")
-    answers = [_answer_map(item).get("Q1c." + dimension.value) for item in responses]
-    if any(answer is None for answer in answers):
-        return ReferenceFormation("NOT_COMPLETED")
-    answers = cast(list[AnswerValue], answers)
-    statuses = [answer.answer_status.value for answer in answers]
-    values = ["UNDETERMINED" if answer.answer_status.value == "UNDETERMINED"
-              else answer.value if isinstance(answer.value, str) else None for answer in answers]
-    _, winner = _category_votes(values, statuses)
-    if winner == "NOT_COMPLETED":
-        return ReferenceFormation("NOT_COMPLETED")
+    tally = categorical_consensus(responses, "Q1c." + dimension.value)
+    status = tally["status"]
     reference = BeliefReference(
         reference_belief_id="REF-B-" + dimension.value,
         dimension=dimension,
-        consensus_value=winner if winner not in {"NO_CONSENSUS", "UNDETERMINED"} else None,
-        status="CONSENSUS" if winner not in {"NO_CONSENSUS", "UNDETERMINED"} else "NO_CONSENSUS",
+        consensus_value=tally["category"] if status == "FORMED" else None,
+        status={"FORMED": "CONSENSUS", "NOT_APPLICABLE": "INSUFFICIENT_CLINICAL_INFORMATION"}.get(status, status),
         response_refs=_response_refs(responses),
     )
-    return ReferenceFormation("FORMED" if reference.status == "CONSENSUS" else "NO_CONSENSUS", reference)
-
+    return ReferenceFormation(reference.status if status != "FORMED" else "FORMED", reference, tally)
 
 def _uncertainty_answers(response: ClinicalCRF, item_instance_id: str):
     matches = [item for item in response.response.repeated_groups
@@ -184,37 +206,28 @@ def uncertainty_consensus(
 ) -> ReferenceFormation:
     _five_locked(responses, "PHASE_1_CONFIRMATION")
     grouped = [_uncertainty_answers(item, item_instance_id) for item in responses]
-    results = {}
-    for field in ("existence", "status", "blocking"):
-        answers = [item.get(field) for item in grouped]
-        if any(answer is None for answer in answers):
-            return ReferenceFormation("NOT_COMPLETED")
-        values = ["UNDETERMINED" if answer.answer_status.value == "UNDETERMINED"
-              else answer.value if isinstance(answer.value, str) else None for answer in answers]
-        _, winner = _category_votes(values, [answer.answer_status.value for answer in answers])
-        if winner == "NOT_COMPLETED":
-            return ReferenceFormation("NOT_COMPLETED")
-        results[field] = winner
-    status: Literal["FORMED", "NO_CONSENSUS"]
-    if any(value == "NO_CONSENSUS" for value in results.values()):
-        existence = "NO_CONSENSUS"
-        state = "NO_CONSENSUS"
-        blocking = "NO_CONSENSUS"
+    tallies = {field: _field_consensus([item.get(field) for item in grouped])
+               for field in ("existence", "status", "blocking")}
+    results = {field: row["category"] for field, row in tallies.items()}
+    statuses = {row["status"] for row in tallies.values()}
+    if "NOT_COMPLETED" in statuses:
+        status = "NOT_COMPLETED"
+    elif "NO_CONSENSUS" in statuses:
         status = "NO_CONSENSUS"
+    elif "INSUFFICIENT_CLINICAL_INFORMATION" in statuses:
+        status = "INSUFFICIENT_CLINICAL_INFORMATION"
     else:
-        existence = results["existence"]
-        state = results["status"]
-        blocking = "UNCERTAIN" if results["blocking"] == "UNDETERMINED" else results["blocking"]
         status = "FORMED"
+    state = results["status"]
     reference = UncertaintyReference(
         reference_uncertainty_id="REF-U-" + item_instance_id,
-        existence_status=existence,
-        state_status=UncertaintyStatus(state) if state != "NO_CONSENSUS" else "NO_CONSENSUS",
-        blocking_status=blocking,
+        existence_status=results["existence"] or "NO_CONSENSUS",
+        state_status=UncertaintyStatus(state) if state in {v.value for v in UncertaintyStatus} else "NO_CONSENSUS",
+        blocking_status={"UNDETERMINED": "UNCERTAIN", None: "NO_CONSENSUS",
+                         "NOT_APPLICABLE": "NO_CONSENSUS"}.get(results["blocking"], results["blocking"]),
         response_refs=_response_refs(responses),
     )
-    return ReferenceFormation(status, reference)
-
+    return ReferenceFormation(status, reference, tallies)
 
 def confirm_plan_groups(
     proposed: AcceptablePlanReference,

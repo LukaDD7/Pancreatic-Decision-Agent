@@ -28,7 +28,10 @@ from .cognitive_commitments import (
 from .cognitive_operations import (
     BELIEF_DICTIONARY,
     OPERATION_POLICY,
+    QUOTE_LAYOUT_POLICY,
+    UNSCOPED_REFRESH_PROJECTION,
     STATE_ROLE,
+    WITHHELD_SCOPE_PROJECTION,
     BeliefStateOperations,
     CognitiveOperations,
     OperationError,
@@ -73,6 +76,11 @@ from .historical_evidence import (
     HistoricalDialogue,
     HistoricalEvidence,
 )
+from .operation_repair_input import (
+    FIELD_REPAIR_PROMPT, FIELD_REPAIR_WIRE, PREMISE_ERRORS, QUOTE_ERRORS, QUOTE_REPAIR_PROMPT, QUOTE_REPAIR_WIRE,
+    REFERENCE_REPAIR_PROMPT, REFERENCE_REPAIR_WIRE, field_repair_input, quote_repair_input, reference_repair_input,
+    retrieved_quotes,
+)
 from .memory_skills import SkillBank
 from .model_gateway import expected_cache_namespace
 from .replay import object_ref
@@ -85,7 +93,7 @@ B ADD changes require dimension (ANATOMY/BIOLOGY/PATIENT_CONDITION), state_value
 U ADD changes require question, next_key_step (or null), existence (PRESENT/ABSENT/UNDETERMINED), status (UNRESOLVED/PARTIALLY_RESOLVED/RESOLVED/NO_LONGER_RELEVANT/UNDETERMINED), blocking (YES/NO/UNCERTAIN), support_evidence_ids, potentially_decisive_evidence (or null), and evidence_availability (AVAILABLE/PARTIALLY_AVAILABLE/MISSING/PLANNED/UNKNOWN). Keep the question text and identity fixed when changing other fields. Use RESOLVE for a supported move to RESOLVED, REOPEN for a prior RESOLVED question that is now UNRESOLVED. Evidence acquisition, question resolution, and blocking are separate. Preserve the evidence requirement text when the same requirement persists so later assessment can trace it.
 Declare support/conflict E IDs and basis_evidence_ids for free-text dependencies. Empty dependencies limit historical inheritance. Evidence used must be visible or newly proposed. A missing item may be supported by the context framing the question, without inventing a negative finding. Use selective, clinically substantive updates and short reasons.'''
 
-TYPED_BELIEF_INSTRUCTIONS = '''B represents an independently assessable clinical judgment. Use dimension and one matching belief_type from the S0 dictionary. ADD at any checkpoint for a distinct, relevant judgment. Reuse the existing ID for the same type and clinical scope. Omit unused categories. clinical_scope is optional, stable, and only needed when separate targets warrant separate judgments. For ADD include state_value, status, support_evidence_ids, and conflict_evidence_ids. Give the short, specific rationale in the operation reason; a distinct belief-specific reason is optional. Optional assessment_time and treatment_context describe source-grounded timing or interventions relevant to the assessment. status is DETERMINED, INDETERMINATE (the available evidence itself leaves the question open), INSUFFICIENT_INFORMATION (needed evidence is lacking), NOT_ASSESSED or NOT_APPLICABLE. Do not instantiate irrelevant response categories. Use depends_on_belief_ids on B/U for any distinct B judgments actually used as premises, including temporary B ADD targets. The executor pins exact revisions. A change or absence of reassessment of a premise is an observation to consider. It does not determine the dependent judgment. Omit depends_on_belief_ids to preserve pinned links; provide [] to explicitly clear them. Withheld rows are handles only. Refresh a withheld B only when you can independently re-establish the same scope, all mutable fields, and a new permitted basis, using null for unknown time or context. Refresh a withheld U only when you can provide its exact question, all mutable fields and a new permitted basis.'''
+TYPED_BELIEF_INSTRUCTIONS = '''B represents an independently assessable clinical judgment. Use dimension and one matching belief_type from the S0 dictionary. ADD at any checkpoint for a distinct, relevant judgment. Reuse the existing ID for the same type and clinical scope. Omit unused categories. clinical_scope is optional, stable, and only needed when separate targets warrant separate judgments. For ADD include state_value, status, support_evidence_ids, and conflict_evidence_ids. Give the short, specific rationale in the operation reason; a distinct belief-specific reason is optional. Optional assessment_time and treatment_context describe source-grounded timing or interventions relevant to the assessment. status is DETERMINED, INDETERMINATE (the available evidence itself leaves the question open), INSUFFICIENT_INFORMATION (needed evidence is lacking), NOT_ASSESSED or NOT_APPLICABLE. Do not instantiate irrelevant response categories. On B/U put depends_on_belief_ids beside changes for any distinct B judgments actually used as premises, including temporary B ADD targets. The executor pins exact revisions. A change or absence of reassessment of a premise is an observation to consider. It does not determine the dependent judgment. Omit depends_on_belief_ids to preserve pinned links; provide [] to explicitly clear them. Withheld rows are handles only. Refresh a withheld B only when you can independently establish its scope and a fresh permitted basis. Use the displayed revision. Supply fresh state_value, status, support_evidence_ids and conflict_evidence_ids, plus clinical_scope when independently established for a specific scope. Omitted time and treatment context are cleared. The operation reason supplies the default belief reason. Declare the current belief premises, using [] when there are none. Refresh a withheld U only when you can provide its exact question, all mutable fields and a new permitted basis.'''
 BELIEF_STATE_PROMPT = '\n'.join(
     TYPED_BELIEF_INSTRUCTIONS if line.startswith('B ADD changes') else line
     for line in OPERATION_PROMPT.splitlines())
@@ -140,7 +148,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
 
     def __init__(self, *args, memory_method: Literal['OPERATIONS', 'SNAPSHOT'] = 'OPERATIONS',
                  decision_access: Literal['MEDIATED', 'AUGMENTED'] = 'MEDIATED', decision_strategy='',
-                 historical_retrieval=False, skill_bank: SkillBank | None = None, **kwargs):
+                 historical_retrieval=False, skill_bank: SkillBank | None = None, focused_dialogue=False,
+                 quote_layout_policy=None, withheld_scope_projection=None, **kwargs):
         super().__init__(*args, **kwargs)
         if memory_method not in {'OPERATIONS', 'SNAPSHOT'} or decision_access not in {'MEDIATED', 'AUGMENTED'}:
             raise DevelopmentReplayError('INVALID_COGNITIVE_EPISODE_CONDITION')
@@ -154,6 +163,14 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         if historical_retrieval and not self.typed:
             raise DevelopmentReplayError('HISTORICAL_RETRIEVAL_REQUIRES_TYPED_OPERATIONS')
         self.historical_retrieval = historical_retrieval
+        self.focused_dialogue = focused_dialogue
+        if quote_layout_policy not in {None, QUOTE_LAYOUT_POLICY}:
+            raise DevelopmentReplayError('UNKNOWN_QUOTE_LAYOUT_POLICY')
+        self.quote_layout_policy = quote_layout_policy
+        if (withheld_scope_projection not in {None, WITHHELD_SCOPE_PROJECTION, UNSCOPED_REFRESH_PROJECTION}
+                or (withheld_scope_projection and not self.typed)):
+            raise DevelopmentReplayError('UNKNOWN_WITHHELD_SCOPE_PROJECTION')
+        self.withheld_scope_projection = withheld_scope_projection
         self.skill_bank = skill_bank
         if skill_bank is not None and not self.historical_retrieval:
             raise DevelopmentReplayError('CHRONOLOGY_PROFILE_REQUIRES_HISTORICAL_RETRIEVAL')
@@ -170,6 +187,29 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         if self.skill_bank is not None:
             schema = ChronologyOperations
         self.operation_prompt = (BELIEF_STATE_PROMPT if self.typed else OPERATION_PROMPT) + '\n' + canonical_json(schema.model_json_schema())
+        if self.withheld_scope_projection == UNSCOPED_REFRESH_PROJECTION:
+            self.operation_prompt = self.operation_prompt.replace(
+                'Refresh a withheld B only when you can independently establish its scope and a fresh permitted basis. '
+                'Use the displayed revision. Supply fresh state_value, status, support_evidence_ids and conflict_evidence_ids, '
+                'plus clinical_scope when independently established for a specific scope.',
+                'The displayed withheld B handles are unscoped. Refresh one only with a fresh permitted basis for that '
+                'unscoped judgment. Use the displayed revision. Supply state_value, status, support_evidence_ids and '
+                'conflict_evidence_ids. Omit clinical_scope. For a distinct scoped judgment grounded in current evidence, '
+                'propose ADD. Leave uncertain identity unresolved.')
+            self.operation_prompt += (
+                '\nIdentify open questions that could change the current next key step and assess their blocking '
+                'status from the currently permitted material. The evidence framing a question can support '
+                'recording it even when the answer is missing. Build an evidenced U for a current question when '
+                'no visible U captures it. A withheld U handle carries no clinical content or verified identity. '
+                'Keep unresolved prior identity and status as recorded. If no decision-relevant question is '
+                'supported by current material, add none.')
+        elif self.withheld_scope_projection == WITHHELD_SCOPE_PROJECTION:
+            self.operation_prompt = self.operation_prompt.replace(
+                'plus clinical_scope when independently established for a specific scope.',
+                'with scope handled as follows. For scope_status UNSCOPED omit clinical_scope. '
+                'For scope_status WITHHELD, refresh only if current evidence independently establishes the same '
+                'specific scope and you can state it. Use ADD for a distinct evidenced judgment. '
+                'Leave an uncertain match unresolved. An update cannot change the scope of a prior handle.')
         if self.typed:
             self.operation_prompt += '\nS0 belief dictionary:\n' + canonical_json(BELIEF_TYPES)
         if self.historical_retrieval:
@@ -181,6 +221,11 @@ class CognitiveEpisodeRunner(EpisodeRunner):
             self.operation_prompt += '\n' + CHRONOLOGY_PROMPT + '\n' + SKILL_DISCOVERY_PROMPT
         if self.memory_strategy:
             self.operation_prompt += '\nApproved technical memory strategy:\n' + self.memory_strategy
+        if self.focused_dialogue:
+            self.operation_prompt += ('\nLink evidence in basis_evidence_ids, support_evidence_ids and '
+                                      'conflict_evidence_ids using E only. Use depends_on_belief_ids for '
+                                      'B premises. Reassess or revise the existing handle for a judgment '
+                                      'with the same type and scope. A pending ADD cannot be used as a premise.')
         self.prompt_hash = canonical_sha256([self.operation_prompt if memory_method == 'OPERATIONS' else self.prompt_hash,
                                              self.decision_prompt, LOCATOR_PROMPT])
         self.config_hash = canonical_sha256([self.config_hash, memory_method, decision_access,
@@ -190,6 +235,13 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         if self.skill_bank_ref:
             self.config_hash = canonical_sha256([self.config_hash, CHRONOLOGY_TOOL_PROFILE,
                                                  self.skill_bank_ref.model_dump(mode='json')])
+        if self.focused_dialogue:
+            self.config_hash = canonical_sha256([self.config_hash, 'focused-tool-dialogue-v1',
+                                                 REFERENCE_REPAIR_WIRE, REFERENCE_REPAIR_PROMPT])
+        if self.quote_layout_policy is not None:
+            self.config_hash = canonical_sha256([self.config_hash, self.quote_layout_policy])
+        if self.withheld_scope_projection:
+            self.config_hash = canonical_sha256([self.config_hash, self.withheld_scope_projection])
         self._scopes = {}
         self._source_catalog = self.harness.citation_catalog(self.settings.patient_id)
         self._decision_inputs = {}
@@ -200,6 +252,9 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                 **({'historical_retrieval': HISTORICAL_PROFILE} if self.historical_retrieval else {}),
                 **({'chronology_profile': CHRONOLOGY_TOOL_PROFILE, 'skill_bank_ref': self.skill_bank_ref.model_dump(mode='json')}
                    if self.skill_bank_ref else {}),
+                **({'focused_dialogue': True} if self.focused_dialogue else {}),
+                **({'quote_layout_policy': self.quote_layout_policy} if self.quote_layout_policy else {}),
+                **({'withheld_scope_projection': self.withheld_scope_projection} if self.withheld_scope_projection else {}),
                 'belief_dictionary': BELIEF_STATE_DICTIONARY if self.typed else BELIEF_DICTIONARY,
                 'model': self.settings.model, 'model_config': {
                     'max_output_tokens': self.settings.max_output_tokens, 'temperature': 0,
@@ -224,7 +279,7 @@ class CognitiveEpisodeRunner(EpisodeRunner):
 
     def _model_contracts(self):
         return super()._model_contracts() | {self.operation_contract, DECISION_WIRE_V2,
-            'PDAC21_OPERATION_LOCATOR_REPAIR_V1', 'PDAC21_OPERATION_FIELD_REPAIR_V1'}
+            'PDAC21_OPERATION_LOCATOR_REPAIR_V1', FIELD_REPAIR_WIRE, QUOTE_REPAIR_WIRE, REFERENCE_REPAIR_WIRE}
 
     def _resume_model_matches(self, checkpoint):
         return (checkpoint.operation_execution is not None and checkpoint.plan.producer.model == self.settings.model
@@ -312,7 +367,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         body = {'task': self._task(packet), 'permitted_citations': self._source_input(bundle.release),
                 'previous_memory': view.body if prior else None}
         if self.memory_method == 'OPERATIONS':
-            body['previous_memory'] = prior_memory_body(prior, revisions, view, typed=self.typed)
+            body['previous_memory'] = prior_memory_body(prior, revisions, view, typed=self.typed,
+                                                       withheld_scope_projection=self.withheld_scope_projection)
             if self.skill_bank_ref:
                 stored = self._store(self.skill_bank, self.skill_bank_ref.artifact_id)
                 if stored != self.skill_bank_ref:
@@ -378,7 +434,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         locator_proposals = set()
         available_skills = (self.skill_bank.discover('MEMORY', has_previous_memory=previous is not None)
                             if self.skill_bank_ref else None)
-        history = (HistoricalDialogue(HistoricalEvidence(self.harness, scope, self.settings.episode_id), skills=available_skills)
+        history = (HistoricalDialogue(HistoricalEvidence(self.harness, scope, self.settings.episode_id),
+                                       skills=available_skills, focused=self.focused_dialogue)
                    if self.historical_retrieval else None)
         history_records = []
 
@@ -391,11 +448,13 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                     calls.append(self._all_calls[-1])
 
         def execute(candidate):
-            core, assessments, application = separate_assessments(candidate) if self.skill_bank_ref else (candidate, {}, None)
+            core, assessments, application, moves = (
+                separate_assessments(candidate) if self.skill_bank_ref else (candidate, {}, None, ()))
             applied = apply_operations(previous, revisions, core, scope=scope, aliases=aliases,
                                        run_id=self.settings.run_id, policy=self.settings.memory_policy_version,
-                                       historical_aliases=history.citations if history else None)
-            chronology = (history.chronology_receipt(applied, assessments, application, previous, revisions, aliases)
+                                       historical_aliases=history.citations if history else None,
+                                       quote_layout_policy=self.quote_layout_policy)
+            chronology = (history.chronology_receipt(applied, assessments, application, previous, revisions, aliases, moves=moves)
                           if self.skill_bank_ref else None)
             return applied, chronology
 
@@ -415,10 +474,13 @@ class CognitiveEpisodeRunner(EpisodeRunner):
         def history_receipt():
             if not history:
                 return None
+            receipt = {'call_refs': history_records}
+            if self.focused_dialogue:
+                receipt['focused_dialogue'] = True
             if self.skill_bank_ref:
-                return {'profile': CHRONOLOGY_TOOL_PROFILE, 'call_refs': history_records,
+                return {**receipt, 'profile': CHRONOLOGY_TOOL_PROFILE,
                         'skill_bank_ref': self.skill_bank_ref.model_dump(mode='json')}
-            return {'profile': HISTORICAL_PROFILE, 'call_refs': history_records}
+            return {**receipt, 'profile': HISTORICAL_PROFILE}
 
         def reject(error, request, call, raw_ref):
             code = getattr(error, 'code', str(error).split(':', 1)[0])
@@ -451,6 +513,8 @@ class CognitiveEpisodeRunner(EpisodeRunner):
             except (OperationError, ContractValidationError, DevelopmentReplayError) as exc:
                 if primary_call is None and calls and calls[-1].request_id == request.request_id:
                     primary_call = calls[-1]
+                if history and primary_call:
+                    history.observe_terminal_failure(request, primary_call)
                 failure = reject(exc, request, primary_call, raw_ref)
                 if primary_call and primary_call.status == 'EXTERNAL_OUTCOME_UNKNOWN':
                     raise
@@ -485,24 +549,29 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                 if repair_scope:
                     repairs = []
                     for ordinal in range(3):
-                        body = {'operation': effective['operations'][repair_scope['operation_index']],
-                                'reason': current_error.code, **repair_scope,
-                                'dependents': [effective['operations'][i] for i in repair_scope['dependent_indices']],
-                                'evidence_proposals': [op for op in effective['operations'] if op['component'] == 'E'],
-                                'permitted_context': json.loads(request.messages[1].content)}
-                        if history and history.citations:
-                            body['retrieved_citations'] = [
-                                {'citation_id': key, 'exact_quote': item.citation.exact_quote}
-                                for key, item in history.citations.items()]
-                        local = self._new_request(bundle, 'FIELD_REPAIR', body,
-                            'Return {"set": {field: value}, "reconfirmed": [indices], "dependent_edits": '
-                            '[{"operation_index": index, "set": {field: value}}]}. Correct each specified field '
-                            'using permitted evidence. Re-evaluate each listed dependent against the corrected '
-                            'premise. Reconfirm it or revise its listed clinical fields. Account for each dependent once. '
-                            'Only if the change also requires revising an unlisted premise, identify its target '
-                            'and explain why using {"unisolated_target": target, "reason": explanation}.',
-                            'PDAC21_OPERATION_FIELD_REPAIR_V1')
-                        local_call = call_model(local)
+                        premise_repair = self.focused_dialogue and current_error.code in PREMISE_ERRORS
+                        quote_repair = self.focused_dialogue and current_error.code in QUOTE_ERRORS
+                        context = json.loads(request.messages[1].content)
+                        feedback = {'attempt': ordinal, 'code': failure['code']} if ordinal else None
+                        if premise_repair:
+                            body = reference_repair_input(effective, repair_scope, current_error, context, feedback)
+                            local = self._new_request(bundle, 'PREMISE_FIELD_REPAIR', body,
+                                                      REFERENCE_REPAIR_PROMPT, REFERENCE_REPAIR_WIRE)
+                        elif quote_repair:
+                            body = quote_repair_input(effective, repair_scope, current_error, context,
+                                                      retrieved_quotes(history), feedback)
+                            local = self._new_request(bundle, 'QUOTE_FIELD_REPAIR', body,
+                                                      QUOTE_REPAIR_PROMPT, QUOTE_REPAIR_WIRE)
+                        else:
+                            body = field_repair_input(effective, repair_scope, current_error, context,
+                                                      retrieved_quotes(history), focused=self.focused_dialogue)
+                            local = self._new_request(bundle, 'FIELD_REPAIR', body, FIELD_REPAIR_PROMPT, FIELD_REPAIR_WIRE)
+                        try:
+                            local_call = call_model(local)
+                        except DevelopmentReplayError as error:
+                            observed = calls[-1] if calls and calls[-1].request_id == local.request_id else None
+                            reject(error, local, observed, None)
+                            raise
                         local_ref = self._raw_output(local_call)
                         reply = local_call.parsed_json
                         if (isinstance(reply, dict) and set(reply) == {'unisolated_target', 'reason'}
@@ -512,7 +581,9 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                                     op['target'] for i, op in enumerate(effective['operations'])
                                     if i not in [repair_scope['operation_index'], *repair_scope['dependent_indices']]}):
                             failure = reject(OperationError('DEPENDENT_JUDGMENT_REQUIRES_REVISION',
-                                                            repair_scope['operation_index']), local, local_call, local_ref)
+                                                            repair_scope['operation_index'],
+                                                            {'premise_target': reply['unisolated_target']}),
+                                             local, local_call, local_ref)
                             code = failure['code']
                             break
                         try:
@@ -523,10 +594,18 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                         except (OperationError, ContractValidationError) as error:
                             failure = reject(error, local, local_call, local_ref)
                             if isinstance(error, OperationError) and ordinal < 2:
+                                if (premise_repair or quote_repair) and error.code == 'FIELD_REPAIR_OUTSIDE_SCOPE':
+                                    continue
                                 repair_scope = operation_repair_scope(effective, error, revisions)
                                 current_error = error
                                 if repair_scope:
                                     continue
+                            if isinstance(error, OperationError) and (
+                                    (premise_repair or quote_repair) and error.code == 'FIELD_REPAIR_OUTSIDE_SCOPE'
+                                    or premise_repair and error.code in PREMISE_ERRORS
+                                    or quote_repair and error.code in QUOTE_ERRORS):
+                                code = error.code
+                                break
                             raise
                         repair = {'mode': 'FIELD_REPAIR', 'patches': repairs, 'effective_proposal': effective}
                         if locator_record:
@@ -544,14 +623,22 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                 self._store({'rejection_ref': attempts[-1]['ref'], 'full_retry_reason': reason},
                             failure['request_id'] + '-full-retry')
                 feedback = {key: failure[key] for key in ('code', 'operation_index', 'contract_fields')}
+                if self.focused_dialogue:
+                    feedback['previous_attempt'] = attempt + 1
                 guidance = {
                     'LATER_B_MUST_USE_EXISTING_DIMENSION_SLOT': 'Use REVISE or REASSESS with the supplied belief_id and revision. Add no B if previous_memory is present.',
-                    'IMMUTABLE_CLINICAL_OBJECT_FIELD': 'Exclude the E observation label, B dimension and U question from changes for existing objects.',
+                    'IMMUTABLE_CLINICAL_OBJECT_FIELD': 'Preserve the clinical identity of the rejected target. '
+                    'For a B marked UNSCOPED, omit clinical_scope. For a distinct scope use a separate ADD '
+                    'if supported. If the identity cannot be verified, leave the existing object unresolved.',
                     'UNKNOWN_OR_WITHHELD_EVIDENCE_REFERENCE': 'Use only visible E or an ADD of a clearly distinct anchored E. Never depend on an uncertain match proposal.',
                     'QUOTE_OCCURRENCE_AMBIGUOUS': 'For the indexed operation, give the correct integer changes.occurrence, or quote a longer unique span.',
                     'QUOTE_NOT_VERBATIM': 'Select a shorter contiguous quote from the specified source span without normalizing punctuation or whitespace.',
+                    'MODEL_CALL_NOT_SUCCESSFUL': 'Complete the task as one JSON object. Use any tool responses already in this conversation.',
                     'CYCLIC_BELIEF_DEPENDENCIES': 'Remove circular dependencies. Reference only independent premises for each judgment.',
                     'UNKNOWN_OR_WITHHELD_BELIEF_REFERENCE': 'Use a visible B or an applied B operation with a permitted basis.',
+                    'DEPENDENT_JUDGMENT_REQUIRES_REVISION': 'Use REVISE or REASSESS for an existing judgment of the same type and scope. '
+                    'Use ADD only for distinct judgments. Link dependent B/U to the existing handle or to a distinct ADD. '
+                    'Keep unaffected judgments and their supporting evidence.',
                 }.get(code, '')
                 prompt = (requests[0].messages[0].content + '\nThe previous proposal was rejected. Submit a complete valid batch. '
                           'Use only the supplied sources and object handles. ' + guidance + ' Structural feedback ' + canonical_json(feedback))
@@ -597,6 +684,10 @@ class CognitiveEpisodeRunner(EpisodeRunner):
                      'not_reassessed': [item.current_object_id for item in memory.update_log if item.update_type == 'NOT_REASSESSED']}
         if applied.binding_moves:
             execution['binding_moves'] = list(applied.binding_moves)
+        if self.quote_layout_policy:
+            execution['quote_layout_policy'] = self.quote_layout_policy
+        if self.withheld_scope_projection:
+            execution['withheld_scope_projection'] = self.withheld_scope_projection
         if locator is not None:
             key = 'field_repair' if locator.get('mode') == 'FIELD_REPAIR' else 'locator_repair'
             execution[key] = locator

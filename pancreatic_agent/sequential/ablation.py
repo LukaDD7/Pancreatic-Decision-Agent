@@ -269,12 +269,20 @@ class AblationTransitionRunner(DevelopmentTransitionRunner):
                 item.update(patches[item['commitment_id']])
         return repaired, repair_request, call
 
+    def _call_decision_wire(self, request, bundle):
+        return [request], [self._call(request)]
+
     def _execute_decision(self, cp_id, bundle, packet, memory, previous):
         request = self._request('DECISION', cp_id, bundle, packet, memory, None)
-        call = self._call(request)
-        requests, calls = [request], [call]
+        requests, calls = self._call_decision_wire(request, bundle)
+        request, call = requests[-1], calls[-1]
         wire = call.parsed_json
         raw_ref = self._raw_output(call)
+        effective = self._project_decision_bindings(wire, bundle)
+        if effective != wire:
+            wire = effective
+            raw_ref = self._store(wire, 'Z-DECISION-CANDIDATE-' + cp_id,
+                                  revision_id='BOUND-' + call.invocation_id)
         try:
             context = self._decision_context(bundle, memory, previous, wire, raw_ref)
         except MemoryUpdateError as exc:
@@ -314,6 +322,9 @@ class AblationTransitionRunner(DevelopmentTransitionRunner):
             raise DevelopmentReplayError('Z_DECISION_INCOMPLETE:' + ','.join(
                 item.code for item in decision.completeness_receipt.issues))
         return decision, context, tuple(requests), tuple(calls)
+
+    def _project_decision_bindings(self, wire, bundle):
+        return wire
 
     def _execute_checkpoint(self, cp_id, previous, transition, delta):
         release, packet, bundle = self._replay(cp_id, previous, transition)

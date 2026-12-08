@@ -41,7 +41,7 @@ EChange = Literal['NEW_OBSERVATION', 'HISTORICAL_OBSERVATION', 'SOURCE_REVISION'
 
 
 class OperationError(MemoryUpdateError):
-    def __init__(self, code: str, index: int | None = None, detail: str | None = None):
+    def __init__(self, code: str, index: int | None = None, detail: str | dict | None = None):
         self.code, self.index, self.detail = code, index, detail
         super().__init__(code)
 
@@ -317,16 +317,25 @@ class WorkingMemory:
     refreshable_beliefs: dict[str, str]
 
 
-def prior_memory_body(memory, revisions, view, *, typed):
+WITHHELD_SCOPE_PROJECTION = 'WITHHELD_BELIEF_SCOPE_V1'
+UNSCOPED_REFRESH_PROJECTION = 'UNSCOPED_BELIEF_REFRESH_V2'
+
+
+def prior_memory_body(memory, revisions, view, *, typed, withheld_scope_projection=None):
     if memory is None:
         return None
     body = {key: list(values) for key, values in view.body.items()}
     objects = model_objects(memory)
     for identity, rev in view.refreshable_beliefs.items():
         value = objects[identity][1]
+        if withheld_scope_projection == UNSCOPED_REFRESH_PROJECTION and value.clinical_scope is not None:
+            # The actor has no permitted way to identify this judgment's clinical scope.
+            continue
         row = {'belief_id': identity, 'revision': rev, 'dimension': value.dimension.value, 'visibility': 'WITHHELD'}
         if typed:
             row['belief_type'] = value.belief_type
+            if withheld_scope_projection in {WITHHELD_SCOPE_PROJECTION, UNSCOPED_REFRESH_PROJECTION}:
+                row['scope_status'] = 'UNSCOPED' if value.clinical_scope is None else 'WITHHELD'
         body['beliefs'].append(row)
     if typed:
         body['uncertainties'].extend({'uncertainty_id': identity, 'revision': revisions[identity].revision_id,
@@ -417,7 +426,19 @@ class AppliedOperations:
     binding_moves: tuple[dict[str, Any], ...] = ()
 
 
-def _payload(operation, old, *, aliases, historical_aliases, scope, typed):
+QUOTE_LAYOUT_POLICY = 'WHOLE_PASSAGE_SENTENCE_BREAK_V1'
+
+
+def restore_quote_layout(passage, quote, occurrence):
+    """Recover the exact whole passage when the only omitted characters are line breaks between sentences."""
+    if occurrence is None and isinstance(quote, str) and quote.strip():
+        flattened = re.sub(r'(?<=[。！？])\n+', '', passage.exact_quote)
+        if flattened == quote:
+            return passage.exact_quote
+    return quote
+
+
+def _payload(operation, old, *, aliases, historical_aliases, scope, typed, quote_layout_policy):
     component = operation.component
     changes = dict(operation.changes)
     if typed and component == 'B' and old is None:
@@ -431,7 +452,10 @@ def _payload(operation, old, *, aliases, historical_aliases, scope, typed):
         alias = changes.pop('citation_id', None)
         quote, occurrence = changes.pop('exact_quote', None), changes.pop('occurrence', None)
         if isinstance(alias, str) and alias in aliases:
-            source = scope.span(aliases[alias], quote, occurrence)
+            passage = aliases[alias]
+            if quote_layout_policy == QUOTE_LAYOUT_POLICY:
+                quote = restore_quote_layout(passage, quote, occurrence)
+            source = scope.span(passage, quote, occurrence)
         elif isinstance(alias, str) and alias in historical_aliases:
             source = historical_aliases[alias].span(scope, quote, occurrence)
         else:
@@ -446,7 +470,7 @@ def _payload(operation, old, *, aliases, historical_aliases, scope, typed):
     if old:
         for field in identity_fields:
             if field in changes and changes.pop(field) != value[field]:
-                raise OperationError('IMMUTABLE_CLINICAL_OBJECT_FIELD')
+                raise OperationError('IMMUTABLE_CLINICAL_OBJECT_FIELD', detail='changes.' + field)
     if component == 'E' and 'permitted_citation_id' in changes and source is None:
         raise OperationError('PROGRAM_OWNED_SOURCE_BINDING')
     if component == 'U' and old:
@@ -471,26 +495,33 @@ def _parse(model, payload, code):
         raise OperationError(code, detail=fields) from exc
 
 
-def _bind_evidence_change(candidate):
-    """Bind the model's explicitly stated E ADD change kind to the operation."""
-    operation_rows = candidate.get('operations') if isinstance(candidate, dict) else None
-    if not isinstance(operation_rows, (list, tuple)):
+def bind_operation_metadata(candidate, fields):
+    """Move explicitly supplied operation metadata out of the object fields."""
+    operations = candidate.get('operations') if isinstance(candidate, dict) else None
+    if not isinstance(operations, (list, tuple)):
         return candidate, ()
-    bound = list(operation_rows)
+    bound = list(operations)
     moves = []
-    for index, row in enumerate(operation_rows):
-        if not isinstance(row, dict) or row.get('component') != 'E' or row.get('operation') != 'ADD':
+    for index, row in enumerate(operations):
+        if not isinstance(row, dict) or not isinstance(row.get('changes'), dict):
             continue
-        changes = row.get('changes')
-        if not isinstance(changes, dict) or 'evidence_change' not in changes:
-            continue
-        if 'evidence_change' in row:
-            raise OperationError('DUPLICATE_EVIDENCE_CHANGE_BINDING', index, 'evidence_change')
-        changes = dict(changes)
-        kind = changes.pop('evidence_change')
-        bound[index] = {**row, 'changes': changes, 'evidence_change': kind}
-        moves.append({'operation_index': index, 'from': 'changes.evidence_change',
-                      'to': 'evidence_change', 'value': kind})
+        component, action = row.get('component'), row.get('operation')
+        permitted = []
+        if component == 'E':
+            permitted.append(('event_assessment', 'DUPLICATE_EVENT_ASSESSMENT_BINDING'))
+            if action == 'ADD':
+                permitted.append(('evidence_change', 'DUPLICATE_EVIDENCE_CHANGE_BINDING'))
+        elif component in ('B', 'U') and action != 'RETAIN':
+            permitted.append(('depends_on_belief_ids', 'DUPLICATE_BELIEF_DEPENDENCY_BINDING'))
+        for field, duplicate in permitted:
+            if field not in fields or field not in row['changes']:
+                continue
+            if field in row:
+                raise OperationError(duplicate, index, field)
+            changes = dict(bound[index]['changes'])
+            value = changes.pop(field)
+            bound[index] = {**bound[index], 'changes': changes, field: value}
+            moves.append({'operation_index': index, 'from': 'changes.' + field, 'to': field, 'value': value})
     return ({**candidate, 'operations': bound} if moves else candidate), tuple(moves)
 
 
@@ -522,16 +553,19 @@ def _validate_belief_graph(revisions):
 
 
 def apply_operations(previous, previous_revisions, candidate, *, scope, aliases, run_id,
-                     policy=OPERATION_POLICY, historical_aliases=None) -> AppliedOperations:
+                     policy=OPERATION_POLICY, historical_aliases=None, quote_layout_policy=None) -> AppliedOperations:
     """Validate the complete batch before the caller persists any accepted revisions."""
     typed = policy == BELIEF_STATE_POLICY
     if policy not in {OPERATION_POLICY, BELIEF_STATE_POLICY} or (previous and previous.memory_policy_version != policy):
         raise OperationError('OPERATION_POLICY_VERSION_MISMATCH')
+    if quote_layout_policy not in {None, QUOTE_LAYOUT_POLICY}:
+        raise OperationError('UNKNOWN_QUOTE_LAYOUT_POLICY')
     if historical_aliases and not typed:
         raise OperationError('HISTORICAL_CITATIONS_REQUIRE_TYPED_OPERATIONS')
     historical_aliases = historical_aliases or {}
     schema = BeliefStateOperations if typed else CognitiveOperations
-    bound, binding_moves = _bind_evidence_change(candidate)
+    fields = ('evidence_change', 'depends_on_belief_ids') if typed else ('evidence_change',)
+    bound, binding_moves = bind_operation_metadata(candidate, fields)
     operations = _parse(schema, bound, 'INVALID_OPERATION_CONTRACT').operations
     old = model_objects(previous)
     if previous is not None and (previous.run_id != run_id or previous.patient_id != scope.release.patient_id):
@@ -557,11 +591,24 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
         return tuple(dict.fromkeys(resolved))
 
     def belief_refs(ids):
-        resolved = tuple(dict.fromkeys(created.get(key, key) for key in ids))
-        if any(key not in revisions or revisions[key].component != 'B' or not (
-                key in view.ids or key in created.values() or key in logs) for key in resolved):
-            raise OperationError('UNKNOWN_OR_WITHHELD_BELIEF_REFERENCE')
-        return tuple(revisions[key].ref() for key in resolved)
+        resolved = {key: created.get(key, key) for key in ids}
+        eligible = view.ids.union(created.values(), logs)
+        missing = [key for key, identity in resolved.items() if identity not in eligible
+                   or identity not in revisions or revisions[identity].component != 'B']
+        if missing:
+            by_target = {row['target']: row for row in rows.values() if row['component'] == 'B'}
+            problems = {}
+            for key in missing:
+                row = by_target.get(key)
+                if row is None:
+                    problems[key] = {'status': 'UNAVAILABLE_BELIEF'}
+                    continue
+                problems[key] = {'status': row['status'], 'reason': row['issue']}
+                candidate = (row['before_ref'] or {}).get('artifact_id')
+                if candidate in view.ids:
+                    problems[key]['visible_prior_candidate'] = candidate
+            raise OperationError('UNKNOWN_OR_WITHHELD_BELIEF_REFERENCE', detail=problems)
+        return tuple(revisions[key].ref() for key in dict.fromkeys(resolved.values()))
 
     def basis_ids_for_log(basis):
         return tuple(dict.fromkeys(span.citation_id for span in basis if span.citation_id in scope.citations
@@ -573,6 +620,8 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                'after_ref': after.ref().model_dump(mode='json') if after else None,
                'basis_citation_ids': list(basis), 'issue': code, 'evidence_change': op.evidence_change,
                'update_id': None}
+        if after and after.source and 'exact_quote' in op.changes and after.source.exact_quote != op.changes['exact_quote']:
+            row['quote_layout_restored'] = True
         if status == 'APPLIED':
             update_id = 'OP-' + canonical_sha256([scope.release.checkpoint_ref.sha256, after.object_id, index])[:24]
             kind = 'ADDED' if before is None else 'KEPT' if before == after else 'MODIFIED'
@@ -629,14 +678,21 @@ def apply_operations(previous, previous_revisions, candidate, *, scope, aliases,
                     raise OperationError('STALE_OBJECT_REVISION')
                 identity, previous_value = target, old[target][1]
                 if target not in view.ids:
-                    belief_fields = (FULL_BELIEF_FIELDS | TYPED_CONTEXT_FIELDS | {'clinical_scope'}
-                                     if typed else FULL_BELIEF_FIELDS)
+                    belief_fields = FULL_BELIEF_FIELDS
+                    if typed and component == 'B':
+                        belief_fields = FULL_BELIEF_FIELDS - {'reason'}
+                        if previous_value.clinical_scope is not None:
+                            belief_fields |= {'clinical_scope'}
                     refresh_b = component == 'B' and operation in {'REVISE', 'REASSESS'} and belief_fields <= op.changes.keys()
                     refresh_u = typed and component == 'U' and operation in {'REVISE', 'REASSESS', 'RESOLVE', 'REOPEN'} and FULL_UNCERTAINTY_FIELDS <= op.changes.keys()
                     if not (refresh_b or refresh_u):
                         raise OperationError('OPERATION_TARGET_OUTSIDE_WORKING_MEMORY')
+                    if typed and refresh_b:
+                        # Optional fields belong to the new assessment. Omission cannot recover prior text.
+                        fresh_context = dict.fromkeys(TYPED_CONTEXT_FIELDS)
+                        op = op.model_copy(update={'changes': {'reason': op.reason, **fresh_context, **op.changes}})
             payload, source, acquisition = _payload(op, previous_value, aliases=aliases,
-                historical_aliases=historical_aliases, scope=scope, typed=typed)
+                historical_aliases=historical_aliases, scope=scope, typed=typed, quote_layout_policy=quote_layout_policy)
             payload[id_field] = identity
             if component == 'B':
                 payload['dictionary_version'] = BELIEF_STATE_DICTIONARY if typed else BELIEF_DICTIONARY
@@ -782,6 +838,8 @@ def operation_repair_scope(proposal, error, previous_revisions=None):
     if not fields or not all(fields):
         return None
     operations = proposal['operations']
+    if fields == ('depends_on_belief_ids',) and 'depends_on_belief_ids' in operations[error.index]['changes']:
+        fields = ('changes.depends_on_belief_ids',)
     affected = {error.index}
     while True:
         targets = {operations[i]['target'] for i in affected}
@@ -789,7 +847,8 @@ def operation_repair_scope(proposal, error, previous_revisions=None):
         for i, op in enumerate(operations):
             changes = op.get('changes', {})
             refs = {op.get('possible_same_as'), op.get('refines')}
-            for values in (op.get('basis_evidence_ids'), op.get('depends_on_belief_ids'),
+            premises = op.get('depends_on_belief_ids', changes.get('depends_on_belief_ids'))
+            for values in (op.get('basis_evidence_ids'), premises,
                            changes.get('support_evidence_ids'), changes.get('conflict_evidence_ids')):
                 if values is None:
                     continue
@@ -798,7 +857,7 @@ def operation_repair_scope(proposal, error, previous_revisions=None):
                 refs.update(values)
             old = (previous_revisions or {}).get(op['target'])
             if old is not None:
-                if op.get('depends_on_belief_ids') is None:
+                if premises is None:
                     refs.update(ref.artifact_id for ref in old.belief_dependency_refs)
                 if not {'support_evidence_ids', 'conflict_evidence_ids'} <= changes.keys():
                     refs.update(ref.artifact_id for ref in old.evidence_revision_refs)
@@ -830,22 +889,38 @@ def bind_operation_repair(proposal, response, scope):
     if (not isinstance(response, dict) or not {'set', 'reconfirmed'} <= response.keys()
             or response.keys() - {'operation_index', 'set', 'reconfirmed', 'dependent_edits'}
             or type(response.get('operation_index', index)) is not int or response.get('operation_index', index) != index
-            or not isinstance(response['set'], dict) or set(response['set']) != set(scope['fields'])
+            or not isinstance(response['set'], dict)
             or not isinstance(response['reconfirmed'], list)
             or any(type(i) is not int for i in response['reconfirmed'])
             or not isinstance(response.get('dependent_edits', []), list)):
         raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
+    def scoped_fields(patch, allowed):
+        result = {}
+        for key, value in patch.items():
+            if key not in allowed:
+                matches = [field for field in allowed if field == 'changes.' + key]
+                if len(matches) != 1:
+                    raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
+                key = matches[0]
+            if key in result:
+                raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
+            result[key] = value
+        return result
+
+    target_fields = scoped_fields(response['set'], scope['fields'])
+    if set(target_fields) != set(scope['fields']):
+        raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
     accounted = list(response['reconfirmed'])
-    edits = [(index, response['set'])]
+    edits = [(index, target_fields)]
     for change in response.get('dependent_edits', ()):
         if not isinstance(change, dict) or set(change) != {'operation_index', 'set'}:
             raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
         position, patch = change['operation_index'], change['set']
         allowed = scope['dependent_editable_fields'].get(str(position), ())
-        if type(position) is not int or not isinstance(patch, dict) or not patch or not set(patch) <= set(allowed):
+        if type(position) is not int or not isinstance(patch, dict) or not patch:
             raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
         accounted.append(position)
-        edits.append((position, patch))
+        edits.append((position, scoped_fields(patch, allowed)))
     if sorted(accounted) != scope['dependent_indices']:
         raise OperationError('FIELD_REPAIR_OUTSIDE_SCOPE', index)
     corrected = deepcopy(proposal)
