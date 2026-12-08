@@ -1,4 +1,4 @@
-"""R0-001 through R0-004 exercise the published Layer 1 → R0 handoff."""
+"""R0-001–004 and R1A-001–002 cover the published Layer 1 → R0 handoff."""
 
 import gzip
 import json
@@ -321,13 +321,18 @@ def test_r0_004_offline_entrypoint_records_actual_tool_results(
 ):
     run, _, _ = layer1
     output = tmp_path / "private-replay.json"
+    history = next(
+        row["source"]
+        for row in Environment(run).full_input("CP06")["history"]
+        if texts(row) == ["历史保持。"]
+    )
     main(
         [
             str(run),
             "--search",
             "历史保持。",
             "--read",
-            "资料 1",
+            history,
             "--output",
             str(output),
         ]
@@ -339,3 +344,172 @@ def test_r0_004_offline_entrypoint_records_actual_tool_results(
         assert row["search_evidence"][0]["result"][0]["text"] == "历史保持。"
         assert texts(row["read_source"][0]["result"]) == ["历史保持。"]
     assert "历史保持。" not in capsys.readouterr().out
+
+
+def test_r1a_001_current_history_matches_replay_and_skips_unneeded_packages(layer1):
+    run, _, episode = layer1
+    environment = Environment(run)
+    expected = {}
+    parent = None
+    for label in environment.order:
+        full = environment.full_input(label)
+        view = environment.checkpoint(label, state_predecessor=parent)
+        row = episode["checkpoints"][label]
+        assert full["decision_time"] == {
+            "original": row["decision_boundary"],
+            "precision": row["decision_boundary_precision"],
+        }
+        assert full["history"] == [
+            view.read_source(r["source"]) for r in full["history"]
+        ]
+        expected[label] = full
+        parent = label
+    assert expected["CP06"]["decision_time"]["precision"] == "DAY"
+    assert expected["CP06"]["decision_time"]["original"] == "2020-01-02"
+    future = next(
+        row["source"]
+        for row in expected["CP05"]["history"]
+        if "未来资料。" in texts(row)
+    )
+    assert future not in {row["source"] for row in expected["CP01"]["history"]}
+    assert not any("未来资料。" in texts(row) for row in expected["CP01"]["history"])
+    for label in reversed(environment.order):
+        assert Environment(run).full_input(label) == expected[label]
+    # A single later request must not require any other CP's released text.
+    for label in environment.order:
+        if label != "CP04":
+            (run / "memory" / f"{label}.json").unlink()
+    assert Environment(run).full_input("CP04") == expected["CP04"]
+    with pytest.raises(EnvironmentError, match="CP_BOUNDARY_UNKNOWN"):
+        Environment(run).full_input("CP02")
+
+
+def test_r1a_002_rejects_disagreement_on_published_decision_precision(layer1):
+    run, _, episode = layer1
+    episode["checkpoints"]["CP06"]["decision_boundary_precision"] = "SECOND"
+    write(run / "research/episode.json", episode)
+    with pytest.raises(
+        EnvironmentError, match="CP package identity, status or digest mismatch"
+    ):
+        Environment(run).full_input("CP06")
+
+
+def test_r1a_003_actual_entrypoint_isolates_cps_and_repairs_only_invalid_fields(
+    layer1, tmp_path, monkeypatch, capsys
+):
+    import httpx
+
+    from scripts import run_pdac_r1a
+    from scripts.cohort_construction.model_api import ModelAPISettings
+
+    run, _, _ = layer1
+    env = Environment(run)
+    snapshots = [env.full_input(cp) for cp in env.order]
+    dropped = next(
+        row["source"]
+        for row in snapshots[0]["history"]
+        if texts(row) == ["离开后返回。"]
+    )
+    retained = snapshots[1]["history"][0]["source"]
+    replies, sent = [], []
+    for index in range(len(snapshots)):
+        replies.append(
+            {
+                "mode": "ADVANCE",
+                "assessment": f"合成判断 {index}",
+                "next_step": "继续准备",
+                "actions": [
+                    {"action": "新评估", "reason": "说明", "sources": []},
+                    {"action": "维持安排", "reason": "独立说明", "sources": []},
+                ],
+                "conditions": ["如条件变化再评估"],
+            }
+        )
+    first_draft = replies[1]
+    first_draft["actions"][0]["sources"] = [retained, dropped]
+    first_draft["conditions"].append(5)
+    patch = {
+        "/actions/0/sources": [retained],
+        "/conditions/1": "如检查提示改变路径则复核",
+        "/assessment": "尝试改写有效判断",
+        "/actions/1": {"action": "尝试改写另一行动"},
+    }
+    replies.insert(2, patch)
+
+    def handle(request):
+        payload = json.loads(request.content)
+        sent.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "model": payload["model"],
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                replies[len(sent) - 1], ensure_ascii=False
+                            )
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 10,
+                    "total_tokens": 30,
+                },
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    monkeypatch.setattr(
+        run_pdac_r1a,
+        "load_boyu_settings",
+        lambda _: ModelAPISettings(
+            "synthetic-key", "https://test.invalid/v1", "irrelevant-model"
+        ),
+    )
+    output = tmp_path / "private" / "r1a"
+    assert run_pdac_r1a.main([str(run), "--output", str(output), "--execute"]) == 0
+    assert len(sent) == len(snapshots) + 1
+    regular = [payload for i, payload in enumerate(sent) if i != 2]
+    prompt = run_pdac_r1a.PROMPT.read_text()
+    for label, payload, snapshot in zip(env.order, regular, snapshots, strict=True):
+        messages = payload["messages"]
+        assert [row["role"] for row in messages] == ["system", "user"]
+        assert messages[0]["content"] == prompt
+        assert json.loads(messages[1]["content"]) == snapshot
+        assert "tools" not in payload and "previous_response_id" not in payload
+        request_path = output / "episode-01" / label / "decision-1.request.json"
+        assert json.loads(request_path.read_bytes())["payload"] == payload
+        assert request_path.stat().st_mode & 0o777 == 0o600
+    repair_messages = sent[2]["messages"]
+    assert repair_messages[:2] == sent[1]["messages"]
+    assert json.loads(repair_messages[2]["content"]) == first_draft
+    assert "/actions/0/sources" in repair_messages[3]["content"]
+    assert "/conditions/1" in repair_messages[3]["content"]
+    assert "合成判断 0" not in json.dumps(repair_messages, ensure_ascii=False)
+    result_dir = output / "episode-01" / env.order[1]
+    result = json.loads((result_dir / "result.json").read_bytes())["output"]
+    assert result == {
+        **first_draft,
+        "actions": [
+            {**first_draft["actions"][0], "sources": [retained]},
+            first_draft["actions"][1],
+        ],
+        "conditions": [first_draft["conditions"][0], patch["/conditions/1"]],
+    }
+    recorded = json.loads((result_dir / "repair-1.response.json").read_bytes())
+    assert recorded["usage"]["total_tokens"] == 30
+    assert (
+        json.loads(
+            json.loads(recorded["response_body"])["choices"][0]["message"]["content"]
+        )
+        == patch
+    )
+    assert "合成判断" not in capsys.readouterr().out

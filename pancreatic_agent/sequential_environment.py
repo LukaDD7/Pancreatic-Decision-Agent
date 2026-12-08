@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import pairwise
+from itertools import chain, pairwise
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -251,7 +251,7 @@ class CheckpointEnvironment:
 
 
 class Environment:
-    """Open one development Episode. The caller supplies the actual state parent."""
+    """Read current or incremental evidence from one Layer 1 development Episode."""
 
     def __init__(self, run: Path, *, archive: Path | None = None):
         self._run = Path(run)
@@ -260,6 +260,7 @@ class Environment:
             manifest = _json(self._run / "run-manifest.json")
             self._checkpoints = episode["checkpoints"]
             self.order = tuple(episode["provisional_order"])
+            self._comparisons = episode["evidence_comparisons"]
             ready = {
                 label
                 for label, row in self._checkpoints.items()
@@ -283,7 +284,7 @@ class Environment:
                 or not ready.issubset(manifest["checkpoints"])
                 or [
                     (comparison["earlier_checkpoint"], comparison["later_checkpoint"])
-                    for comparison in episode["evidence_comparisons"]
+                    for comparison in self._comparisons
                 ]
                 != list(pairwise(self.order))
             ):
@@ -310,7 +311,6 @@ class Environment:
             ValueError,
         ) as exc:
             raise EnvironmentError(f"Cannot open Layer 1 Episode: {exc}") from exc
-        self._handles = {}
         self._packages = {}
 
     @property
@@ -320,6 +320,12 @@ class Environment:
             label: {"status": row["status"], "reason": row.get("reason")}
             for label, row in self._checkpoints.items()
         }
+
+    def _require_runnable(self, label):
+        if label not in self.order:
+            raise EnvironmentError(
+                f"{label} is not runnable: {self.checkpoints.get(label)}"
+            )
 
     def _load(self, label):
         if label not in self._packages:
@@ -339,8 +345,14 @@ class Environment:
                     or memory["clinical_status"] != CLINICAL_STATUS
                     or state["clinical_status"] != CLINICAL_STATUS
                     or state["policy_version"] != memory["policy_version"]
+                    or not isinstance(row["decision_boundary"], str)
+                    or not row["decision_boundary"]
                     or state["decision_boundary"]["original"]
                     != row["decision_boundary"]
+                    or not isinstance(row["decision_boundary_precision"], str)
+                    or not row["decision_boundary_precision"]
+                    or state["decision_boundary"]["precision"]
+                    != row["decision_boundary_precision"]
                     or state["agent"]["status"] != row["visibility_review"]
                     or state["agent"]["status"] in INCOMPLETE_VISIBILITY_REVIEWS
                     or digest(memory) != row["memory_content_sha256"]
@@ -357,11 +369,55 @@ class Environment:
             self._packages[label] = documents
         return self._packages[label]
 
+    def _source_handles(self, label, current):
+        # Walk the published membership changes backwards, using only the
+        # current package and its past. No earlier CP text is needed.
+        changes = self._comparisons[:self.order.index(label)]
+        try:
+            deltas = [
+                (
+                    {row["evidence"] for row in change["added"]},
+                    {row["evidence"] for row in change["withdrawn"]},
+                )
+                for change in changes
+            ]
+        except (KeyError, TypeError):
+            raise EnvironmentError(f"Invalid published evidence changes for {label}") from None
+        first = set(current)
+        for added, withdrawn in reversed(deltas):
+            if not added <= first or withdrawn & first:
+                raise EnvironmentError(f"Inconsistent published evidence changes for {label}")
+            first.difference_update(added)
+            first.update(withdrawn)
+        introduced = dict.fromkeys(chain(sorted(first), *(sorted(a) for a, _ in deltas)))
+        return {key: f"资料 {number}" for number, key in enumerate(introduced, 1)}
+
+    @staticmethod
+    def _readable(current, handles):
+        return {
+            handles[key]: [doc.display() for doc in documents.values()]
+            for key, documents in current.items()
+        }
+
+    def full_input(self, label: str):
+        """Return the published decision time and all current licensed history."""
+        self._require_runnable(label)
+        current = self._load(label)
+        readable = self._readable(current, self._source_handles(label, current))
+        row = self._checkpoints[label]
+        return {
+            "decision_time": {
+                "original": row["decision_boundary"],
+                "precision": row["decision_boundary_precision"],
+            },
+            "history": [
+                {"source": handle, "documents": documents}
+                for handle, documents in readable.items()
+            ],
+        }
+
     def checkpoint(self, label: str, *, state_predecessor: str | None):
-        if label not in self.order:
-            raise EnvironmentError(
-                f"{label} is not runnable: {self.checkpoints.get(label)}"
-            )
+        self._require_runnable(label)
         index = self.order.index(label)
         if (index == 0 and state_predecessor is not None) or (
             index > 0 and state_predecessor not in self.order[:index]
@@ -369,17 +425,14 @@ class Environment:
             raise EnvironmentError(f"Unresolved actual state predecessor for {label}")
         previous = self._load(state_predecessor) if state_predecessor else {}
         current = self._load(label)
-        for key in dict.fromkeys([*previous, *current]):
-            if key not in self._handles:
-                self._handles[key] = f"资料 {len(self._handles) + 1}"
-        readable = {
-            self._handles[key]: [doc.display() for doc in documents.values()]
-            for key, documents in current.items()
-        }
+        handles = self._source_handles(label, current)
+        if not previous.keys() <= handles.keys():
+            raise EnvironmentError(f"Published evidence history omits a source before {label}")
+        readable = self._readable(current, handles)
         changes = {"checkpoint": label, "added": [], "revised": [], "withdrawn": []}
         gained = lost = 0
         for key in dict.fromkeys([*current, *previous]):
-            handle = self._handles[key]
+            handle = handles[key]
             documents, gain, loss = _difference(
                 current.get(key, {}), previous.get(key, {})
             )

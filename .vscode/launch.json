@@ -2,6 +2,21 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "PDAC R1a · Natural Decision 单 CP",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.run_pdac_r1a",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "args": [
+        "${input:pdacR0Run}",
+        "--checkpoint", "${input:pdacR1aCheckpoint}",
+        "--output", "${workspaceFolder}/private/${input:pdacR1aRunName}",
+        "--execute"
+      ]
+    },
+    {
       "name": "PDAC R0 · 许可原文序贯回放",
       "type": "debugpy",
       "request": "launch",
@@ -95,6 +110,18 @@
     }
   ],
   "inputs": [
+    {
+      "id": "pdacR1aCheckpoint",
+      "type": "promptString",
+      "description": "本次独立运行的可运行 CP",
+      "default": "CP01"
+    },
+    {
+      "id": "pdacR1aRunName",
+      "type": "promptString",
+      "description": "一个新的私有运行目录名",
+      "default": "r1a-debug"
+    },
     {
       "id": "pdacR0Run",
       "type": "promptString",

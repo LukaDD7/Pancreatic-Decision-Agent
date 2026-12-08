@@ -7,7 +7,8 @@ R0 从新版 Episode Harness 的已提交基准 `65ff4e5` 建立。运行范围�
 - `Environment(run)` 读取 `research/episode.json` 的 `provisional_order` 和 CP 状态。它用 `evidence_comparisons` 的相邻 CP 对核对已发布顺序。待核 CP 保留状态与原因。运行入口按此顺序将上一实际回放成功的 CP 作为状态前驱。单独运行后续 CP 时由调用方指定实际前驱，程序核对该 CP 可运行且在已声明顺序中更早。
 - 程序读取当前 CP 和状态前驱的 `memory/CPxx.json` 和 `research/CPxx/evidence-state.json`。它核对包 hash、原文许可区段、原文逐字内容，并根据 `run-manifest.json` 绑定归档的 `sources.json`、`handle_bindings.json` 和 `ingress_receipt.json`。支持核对解压后的原始 JSON 字节。复用 Layer 1 的来源身份绑定、规范摘要和区间减法。
 - `model_input()` 返回 `checkpoint`、`added`、`revised`、`withdrawn`。首次返回全部许可原文。后续按实际前驱比较原文坐标，主动输入本次新许可的字符。同一来源部分撤回时，`prior_text_withdrawn` 标明该来源的历史原文需要重新读取。完整撤回只交付来源句柄。重新许可的范围相对于实际前驱重新计入，原文版本替换分别记录新旧范围。
-- `search_evidence(query)` 在当前许可片段内按字面检索，最多返回 10 个来源，每个来源提供首个命中及其原文上下文。`read_source(source)` 返回该来源所有当前许可的原文片段。工具绑定到当前患者及 CP，参数只接收查询或短句柄。句柄在同一个 `Environment` 实例内稳定，完整顺序回放可重现。坐标、归档标识、版本和摘要由程序维护。
+- `search_evidence(query)` 在当前许可片段内按字面检索，最多返回 10 个来源，每个来源提供首个命中及其原文上下文。`read_source(source)` 返回该来源所有当前许可的原文片段。工具绑定到当前患者及 CP，参数只接收查询或短句柄。句柄按已发布的首次许可顺序分配，同批按 Layer 1 证据身份排序。同一冻结 Episode 可从当前包和此前发布的来源增删索引恢复该编号。坐标、归档标识、版本和摘要由程序维护。
+- `full_input(label)` 返回当前 CP 原始决策时间及其发布精度，以及该 CP 的全部许可来源原文。它可独立执行，完整回放和单 CP 执行使用同一套句柄。详见 [R1a Natural Decision](pdac-r1a-natural-decision.md)。
 
 ## 区段对照
 
@@ -24,6 +25,8 @@ Layer 1 的 `evidence_comparisons` 仅记录证据及投影版本集合，单凭
 | CP01 | 首次 | 15 | 10,997 | 15 / 0 / 0 | 10,997 | 0 |
 | CP03 | CP01 | 19 | 16,776 | 4 / 3 / 0 | 5,779 | 0 |
 | CP04 | CP03 | 21 | 18,745 | 4 / 1 / 2 | 3,586 | 1,617 |
+
+下表引用冻结 R0 回执中的来源编号。本版统一编号时，首次许可的同批来源按绑定身份排序。
 
 | 工具对照 | CP01 | CP03 | CP04 |
 | --- | --- | --- | --- |
