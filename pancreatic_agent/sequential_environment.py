@@ -4,7 +4,6 @@ import gzip
 import json
 import re
 from collections import Counter, defaultdict
-from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import chain, pairwise
@@ -12,6 +11,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from .clinical_context import render_document
 from .episode_construction.binding import SourceBinding
 from .episode_construction.episode_materialization import INCOMPLETE_VISIBILITY_REVIEWS
 from .episode_construction.evidence_visibility import CLINICAL_STATUS, subtract_ranges
@@ -100,16 +100,43 @@ class _Document:
     def ranges(self):
         return _union((start, end) for start, end, _, _ in self.excerpts)
 
-    def display(self, previously_permitted=()):
-        excerpts = [
-            {"field": field, "text": text[lo - start : hi - start]}
-            for start, end, field, text in self.excerpts
-            for lo, hi in subtract_ranges(start, end, previously_permitted)
-        ]
+    def without(self, excluded):
+        return _Document(
+            self.kind,
+            self.observed_at,
+            tuple(
+                (lo, hi, field, text[lo - start : hi - start])
+                for start, end, field, text in self.excerpts
+                for lo, hi in subtract_ranges(start, end, excluded)
+            ),
+        )
+
+    def display(self):
+        excerpts = [{"field": field, "text": text} for _, _, field, text in self.excerpts]
         document = {"type": self.kind, "excerpts": excerpts}
         if self.observed_at is not None:
             document["observed_at"] = self.observed_at
         return document
+
+    def passages(self):
+        """Yield exact runs of permitted coordinates, with overlaps included once."""
+        left = right = 0
+        parts = []
+        for start, end, _, text in sorted(self.excerpts):
+            if not parts or start > right:
+                if parts:
+                    yield left, right, "".join(parts)
+                left, right, parts = start, end, [text]
+            elif end > right:
+                parts.append(text[right - start :])
+                right = end
+        if parts:
+            yield left, right, "".join(parts)
+
+    def render(self, source):
+        return render_document(
+            source, self.kind, self.observed_at, (text for _, _, text in self.passages())
+        )
 
 
 def _permission_documents(memory, state, sources):
@@ -186,7 +213,7 @@ def _difference(current, previous):
     old = {key: doc.ranges() for key, doc in previous.items()}
     new = {key: doc.ranges() for key, doc in current.items()}
     if old == new:
-        return [], 0, 0
+        return {}, 0, 0
 
     def characters(left, right):
         return sum(
@@ -196,11 +223,11 @@ def _difference(current, previous):
             for lo, hi in subtract_ranges(start, end, right.get(key, ()))
         )
 
-    documents = [
-        doc
+    documents = {
+        key: doc
         for key, source in current.items()
-        if (doc := source.display(old.get(key, ())))["excerpts"]
-    ]
+        if (doc := source.without(old.get(key, ()))).excerpts
+    }
     return documents, characters(new, old), characters(old, new)
 
 
@@ -209,42 +236,99 @@ class CheckpointEnvironment:
     """Tool methods are bound to the already verified current CP."""
 
     _current: dict
-    _input: dict
+    _added: dict
+    _revised: dict
+    _withdrawn: tuple
+    decision_time: dict
     audit: dict
 
     def model_input(self):
-        return deepcopy(self._input)
+        return {
+            "checkpoint": self.audit["checkpoint"],
+            "added": [
+                {"source": source, "documents": [doc.display() for doc in docs.values()]}
+                for source, docs in self._added.items()
+            ],
+            "revised": [
+                {
+                    "source": source,
+                    "documents": [doc.display() for doc in docs.values()],
+                    "prior_text_withdrawn": loss,
+                }
+                for source, (docs, loss) in self._revised.items()
+            ],
+            "withdrawn": list(self._withdrawn),
+        }
 
-    def read_source(self, source: str):
+    @property
+    def sources(self):
+        return tuple(self._current)
+
+    def documents(self, source):
+        """The verified documents and immutable archive handles for local binding."""
+        return tuple(self._current.get(source, {}).items())
+
+    def render_history(self):
+        return "\n\n".join(
+            doc.render(source)
+            for source, documents in self._current.items()
+            for doc in documents.values()
+        )
+
+    def render_delta(self):
+        added = self._added.items()
+        expanded = ((source, docs) for source, (docs, _) in self._revised.items())
+        sections = [
+            doc.render(source)
+            for source, documents in chain(added, expanded)
+            for doc in documents.values()
+        ]
+        if not sections:
+            sections.append("本次没有新增许可原文。")
+        changed = [source for source, (_, loss) in self._revised.items() if loss]
+        if changed:
+            sections.append("部分原文许可已收回，可读取当前许可区段：" + "、".join(changed))
+        if self._withdrawn:
+            sections.append("当前不可读取的来源：" + "、".join(self._withdrawn))
+        return "\n\n".join(sections)
+
+    def read_source(self, source: str, *, rendered=False):
         if source not in self._current:
-            return {"error": "当前检查点无此可读来源"}
-        return {"source": source, "documents": deepcopy(self._current[source])}
+            error = "当前检查点无此可读来源"
+            return error if rendered else {"error": error}
+        documents = self._current[source].values()
+        if rendered:
+            return "\n\n".join(doc.render(source) for doc in documents)
+        return {"source": source, "documents": [doc.display() for doc in documents]}
 
-    def search_evidence(self, query: str):
-        """Find a literal phrase within the currently permitted original passages."""
+    def search_evidence(self, query: str, *, rendered=False):
+        """Find a literal phrase within currently permitted text."""
         if not query or not query.strip():
             raise ValueError("Provide a nonempty search phrase")
         hits = []
         for source, documents in self._current.items():
             matches = (
-                (doc, part)
-                for doc in documents
-                for part in doc["excerpts"]
-                if query in part["text"]
+                (doc, label, text)
+                for doc in documents.values()
+                for label, text in (
+                    ((None, text) for _, _, text in doc.passages()) if rendered
+                    else ((field, text) for _, _, field, text in doc.excerpts)
+                )
+                if query in text
             )
             match = next(matches, None)
             if match:
-                doc, part = match
-                text = part["text"]
+                doc, field, text = match
                 start = text.index(query)
-                hits.append(
-                    {
+                context = text[max(0, start - 80) : start + len(query) + 80]
+                if rendered:
+                    hit = {
                         "source": source,
-                        "type": doc["type"],
-                        "field": part["field"],
-                        "text": text[max(0, start - 80) : start + len(query) + 80],
+                        "text": render_document(source, doc.kind, doc.observed_at, [context]),
                     }
-                )
+                else:
+                    hit = {"source": source, "type": doc.kind, "field": field, "text": context}
+                hits.append(hit)
                 if len(hits) == 10:
                     break
         return hits
@@ -392,29 +476,30 @@ class Environment:
         introduced = dict.fromkeys(chain(sorted(first), *(sorted(a) for a, _ in deltas)))
         return {key: f"资料 {number}" for number, key in enumerate(introduced, 1)}
 
-    @staticmethod
-    def _readable(current, handles):
+    def _decision_time(self, label):
+        row = self._checkpoints[label]
         return {
-            handles[key]: [doc.display() for doc in documents.values()]
-            for key, documents in current.items()
+            "original": row["decision_boundary"],
+            "precision": row["decision_boundary_precision"],
         }
 
     def full_input(self, label: str):
-        """Return the published decision time and all current licensed history."""
+        """Return the legacy structured input used by the frozen R1a runner."""
         self._require_runnable(label)
         current = self._load(label)
-        readable = self._readable(current, self._source_handles(label, current))
-        row = self._checkpoints[label]
+        handles = self._source_handles(label, current)
         return {
-            "decision_time": {
-                "original": row["decision_boundary"],
-                "precision": row["decision_boundary_precision"],
-            },
+            "decision_time": self._decision_time(label),
             "history": [
-                {"source": handle, "documents": documents}
-                for handle, documents in readable.items()
+                {"source": handles[key], "documents": [doc.display() for doc in docs.values()]}
+                for key, docs in current.items()
             ],
         }
+
+    def snapshot(self, label: str):
+        """Access one CP independently, without reading a predecessor's package."""
+        self._require_runnable(label)
+        return self._checkpoint(label, None)
 
     def checkpoint(self, label: str, *, state_predecessor: str | None):
         self._require_runnable(label)
@@ -423,13 +508,16 @@ class Environment:
             index > 0 and state_predecessor not in self.order[:index]
         ):
             raise EnvironmentError(f"Unresolved actual state predecessor for {label}")
+        return self._checkpoint(label, state_predecessor)
+
+    def _checkpoint(self, label, state_predecessor):
         previous = self._load(state_predecessor) if state_predecessor else {}
         current = self._load(label)
         handles = self._source_handles(label, current)
         if not previous.keys() <= handles.keys():
             raise EnvironmentError(f"Published evidence history omits a source before {label}")
-        readable = self._readable(current, handles)
-        changes = {"checkpoint": label, "added": [], "revised": [], "withdrawn": []}
+        readable = {handles[key]: docs for key, docs in current.items()}
+        added, revised, withdrawn = {}, {}, []
         gained = lost = 0
         for key in dict.fromkeys([*current, *previous]):
             handle = handles[key]
@@ -439,17 +527,11 @@ class Environment:
             gained += gain
             lost += loss
             if key not in current:
-                changes["withdrawn"].append(handle)
+                withdrawn.append(handle)
             elif key not in previous:
-                changes["added"].append({"source": handle, "documents": documents})
+                added[handle] = documents
             elif gain or loss:
-                changes["revised"].append(
-                    {
-                        "source": handle,
-                        "documents": documents,
-                        "prior_text_withdrawn": bool(loss),
-                    }
-                )
+                revised[handle] = (documents, bool(loss))
         audit = {
             "checkpoint": label,
             "state_predecessor": state_predecessor,
@@ -464,6 +546,10 @@ class Environment:
             ),
             "new_characters": gained,
             "withdrawn_characters": lost,
-            **{k: len(changes[k]) for k in ("added", "revised", "withdrawn")},
+            "added": len(added),
+            "revised": len(revised),
+            "withdrawn": len(withdrawn),
         }
-        return CheckpointEnvironment(readable, changes, audit)
+        return CheckpointEnvironment(
+            readable, added, revised, tuple(withdrawn), self._decision_time(label), audit
+        )

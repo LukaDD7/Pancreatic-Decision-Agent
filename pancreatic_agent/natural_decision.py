@@ -189,12 +189,18 @@ def _merge_repair(candidate, repair, problems, licensed):
     return result
 
 
-def decide(current, system_prompt, send, directory: Path):
+def decide(current, system_prompt, send, directory: Path, *, user_content=None):
     """Send the current snapshot and, if necessary, repair only invalid positions."""
     licensed = {row["source"] for row in current["history"]}
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": json.dumps(current, ensure_ascii=False, indent=2)},
+        {
+            "role": "user",
+            "content": (
+                json.dumps(current, ensure_ascii=False, indent=2)
+                if user_content is None else user_content
+            ),
+        },
     ]
     content, error = _completion(send, messages, directory, "decision")
     if error:

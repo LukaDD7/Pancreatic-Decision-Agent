@@ -6,6 +6,7 @@ from hashlib import sha256
 
 import pytest
 
+from pancreatic_agent.clinical_context import GAP
 from pancreatic_agent.episode_construction.binding import SourceBinding
 from pancreatic_agent.episode_construction.episode_materialization import (
     ObservationScope,
@@ -168,6 +169,33 @@ def layer1(tmp_path):
 
 def texts(result):
     return [part["text"] for doc in result["documents"] for part in doc["excerpts"]]
+
+
+def test_r1a1_001_render_full_delta_and_tools_share_exact_allowed_passages(layer1):
+    run, _, _ = layer1
+    environment = Environment(run)
+    first = environment.snapshot("CP06")
+    assert first.decision_time == environment.full_input("CP06")["decision_time"]
+    source = first.search_evidence("稳定段")[0]["source"]
+    assert "稳定段。" in first.render_history()
+    assert "遮蔽段" not in first.render_history()
+    assert "临床观察时间：未知" in first.read_source(source, rendered=True)
+
+    expanded = environment.checkpoint("CP01", state_predecessor="CP06")
+    assert "扩大段。" in expanded.render_delta()
+    assert "稳定段。" not in expanded.render_delta()
+    assert "稳定段。扩大段。" in expanded.read_source(source, rendered=True)
+    assert expanded.search_evidence("段。扩大", rendered=True)[0]["source"] == source
+
+    adjacent = environment.snapshot("CP07")
+    assert "稳定段。新版段。" in adjacent.read_source(source, rendered=True)
+    assert adjacent.search_evidence("段。新版", rendered=True)[0]["source"] == source
+
+    split = environment.snapshot("CP08")
+    assert "稳定段。" + GAP + "新版段。" in split.read_source(source, rendered=True)
+    assert not split.search_evidence("段。新版", rendered=True)
+    assert "遮蔽段" not in split.render_history()
+    assert "新版段。" in split.search_evidence("新版段", rendered=True)[0]["text"]
 
 
 def test_r0_001_real_layer1_projection_deltas_and_scoped_tools(layer1):
