@@ -7,7 +7,7 @@ from itertools import count
 import json
 import os
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -22,9 +22,9 @@ from .evidence import NeedsReview, checked_json, compare
 from .ledger import PRIVATE, ROOT
 
 
-R1A_PROMPT_SHA256 = "aed7df439ab73fe68006c4a1a93218c5edb0c9cfaf274a8e2abb395bb972e46f"
 PROBE = PRIVATE / "natural_decision_probe"
 MODES = {"ADVANCE", "HOLD_FOR_EVIDENCE", "REDIRECT"}
+ACTION_IDS = {*(f"A{i:02}" for i in range(1, 15)), "OTHER"}
 PARAMETERS = {
     "temperature": 0,
     "max_tokens": 4096,
@@ -38,6 +38,7 @@ FIRST_TURN = (
     "在 assessment 中简述临床依据、判断的保持或修订及仍有影响的未知问题。"
     "行动引用请照录所给来源短句柄。"
 )
+R1A_PROMPT_SHA256 = "aed7df439ab73fe68006c4a1a93218c5edb0c9cfaf274a8e2abb395bb972e46f"
 
 
 def now():
@@ -166,7 +167,7 @@ def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def decision_issues(raw, sources):
+def decision_issues(raw, sources, *, action_ids=False):
     """Inspect the existing R1a output contract without editing the raw answer."""
     if not _text(raw):
         return None, ["/"]
@@ -198,6 +199,14 @@ def decision_issues(raw, sources):
                 issues.append(prefix)
                 continue
             issues.extend(f"{prefix}/{key}" for key in ("action", "reason") if not _text(row.get(key)))
+            if action_ids:
+                identifier = row.get("action_id")
+                if not isinstance(identifier, str) or identifier not in ACTION_IDS:
+                    issues.append(f"{prefix}/action_id")
+                elif identifier == "OTHER" and _text(row.get("action")) and (
+                    row["action"].strip(" 。：:").casefold() in {"other", "其他", "其他临床行动"}
+                ):
+                    issues.append(f"{prefix}/action")
             cited = row.get("sources")
             if not isinstance(cited, list):
                 issues.append(f"{prefix}/sources")
@@ -261,6 +270,28 @@ def bind_development_run(scope, route, purpose):
     return digest({"scope": scope, "route": route, "purpose": purpose})
 
 
+def crossed_completion(directory, key, route, messages, send):
+    """Repeat an interrupted CP with the same payload and retain physical attempts."""
+    receipts = []
+    for index in range(1, 3):
+        attempt = directory / f"attempt-{index:02}"
+        response = completion(attempt, key, route, messages, send)
+        receipts.append({"directory": attempt.name, "status": response["status"],
+                         "http_status": response.get("http_status"),
+                         "finish_reason": response.get("finish_reason"),
+                         "transport_exception": response.get("transport_exception")})
+        retryable = (response["status"] == "TRANSPORT_OUTCOME_UNKNOWN"
+                     or response.get("http_status") in {429, 502, 503, 504, 524}
+                     or response.get("finish_reason") == "length")
+        if not retryable or index == 2:
+            break
+        sleep(3)
+    for filename in ("request.json", "response.json"):
+        os.link(attempt / filename, directory / filename)
+    save(directory / "attempts.json", {"attempts": receipts, "selected": attempt.name})
+    return response
+
+
 def boyu_client(route, *, read_timeout=180, connection_retries=0):
     settings = load_boyu_settings(ROOT)
     if route["provider"] != "boyu" or route["endpoint"] != settings.chat_completions_url:
@@ -290,7 +321,7 @@ def _verify_original(parent, turns, prompt, inherited=()):
     if (
         parent["status"] != "COMPLETE"
         or parent["parent_run_key"] is not None
-        or parent["prompt_sha256"] != R1A_PROMPT_SHA256
+        or parent["prompt_sha256"] != sha256(prompt.encode()).hexdigest()
         or len(parent["checkpoints"]) != len(turns)
     ):
         raise NeedsReview("ORIGINAL_TRAJECTORY_INCOMPLETE_OR_UNBOUND")
@@ -418,11 +449,21 @@ def intervention_text(intervention, turns):
 
 
 def run_trajectory(turns, scope, route, prompt, output, send, *,
-                   parent_path=None, start_cp=None, intervention=None, branch=None, resume_path=None):
+                   parent_path=None, start_cp=None, intervention=None, branch=None, resume_path=None,
+                   decision_contract="r1a"):
     purpose = "controlled-rerun" if parent_path else "natural-sequential-decision"
     release_hash = bind_development_run(scope, route, purpose)
     _check_turns(turns, scope)
-    if sha256(prompt.encode()).hexdigest() != R1A_PROMPT_SHA256:
+    expected_prompt = R1A_PROMPT_SHA256
+    if decision_contract == "v2":
+        from .decision_contract import revised_prompt
+
+        if parent_path is not None:
+            raise NeedsReview("V2_CONTROLLED_BRANCH_UNSUPPORTED")
+        expected_prompt = sha256(revised_prompt(read_prompt()).encode()).hexdigest()
+    elif decision_contract != "r1a":
+        raise NeedsReview("UNKNOWN_DECISION_CONTRACT")
+    if sha256(prompt.encode()).hexdigest() != expected_prompt:
         raise NeedsReview("DECISION_PROMPT_SHA256_MISMATCH")
     init = [{"role": "system", "content": prompt}]
     messages, records = init.copy(), []
@@ -468,13 +509,15 @@ def run_trajectory(turns, scope, route, prompt, output, send, *,
         raise NeedsReview("UNBOUND_INTERVENTION")
     private_path(output).mkdir(parents=True, mode=0o700, exist_ok=False)
     begin = {
-        "run_key": key, "scope": scope, "route": route, "prompt_sha256": R1A_PROMPT_SHA256,
+        "run_key": key, "scope": scope, "route": route, "prompt_sha256": expected_prompt,
         "started_at_utc": now(), "turns_sha256": scope["turns_sha256"],
         "parent_run_key": parent["run_key"] if parent else None, "replay_from": start_cp,
         "parent_trajectory_sha256": parent_hash, "branch": branch or "ORIGINAL",
         "intervention": intervention, "purpose": purpose,
         "release_sha256": release_hash,
     }
+    if decision_contract == "v2":
+        begin["decision_contract"] = decision_contract
     if resume is not None:
         begin["transport_resume"] = resume
     save(output / "run.json", begin)
@@ -487,9 +530,10 @@ def run_trajectory(turns, scope, route, prompt, output, send, *,
             user += "\n\n本轮实验中的一项复核提示\n" + intervention_prompt
         messages = messages + [{"role": "user", "content": user}]
         request_key = f"{key}/{cp}"
-        response = completion(output / cp, request_key, route, messages, send)
+        complete_cp = crossed_completion if decision_contract == "v2" else completion
+        response = complete_cp(output / cp, request_key, route, messages, send)
         raw = response.get("raw_assistant_text")
-        decision, issues = decision_issues(raw, turn["source_index"])
+        decision, issues = decision_issues(raw, turn["source_index"], action_ids=decision_contract == "v2")
         if response["status"] == "COMPLETE":
             messages = messages + [{"role": "assistant", "content": raw}]
         record = {

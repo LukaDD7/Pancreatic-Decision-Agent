@@ -23,3 +23,28 @@ SCALE-06 的 `reissue_scale06` 按 `R1B-006` 已核对的删除区间生成新�
 `narrower_projection_resets` 根据后续可见性回执核对实质原文的撤回。后续回执明确扣留该来源时，`freeze_turns` 按当前许可重开对话。未找到对应扣留依据的原文差异保留待核。核验台账中的 `context_reset_checkpoints` 标记分段回放位置。
 
 三来源补跑的计划、核验台账、模型请求及响应保存在 `private/natural_decision_probe/`。研究者可按 `crossed-harness-a1/verification.json` 中的 `source_run_key`、计划摘要和轨迹路径复核各组合。涉及病例原文的回放材料和个案时间核验脚本随私有交付保存。
+
+## Batch 001 决策契约配对复现
+
+在仓库根目录使用既有 Python 环境、Boyu 配置和私有 Batch 001 材料。默认历史 ZIP 为 `private/natural_decision_probe/exports/BATCH_001_CROSSED_A1_RESULTS_AND_INPUTS.zip`。如已从该 ZIP 提取原始运行回执到新的私有目录，用 `--baseline-material` 指定该目录。历史系统提示从原有 PI 审阅包读取并校验固定摘要。
+
+```bash
+# R1a 旧契约。输出到独立目录，再现原请求设计
+python -m scripts.cohort_construction.natural_decision_probe.crossed_replay \
+  --contract r1a --output private/natural_decision_probe/reproduce-r1a --execute
+
+# PI 修订契约
+python -m scripts.cohort_construction.natural_decision_probe.crossed_replay \
+  --contract v2 --output private/natural_decision_probe/reproduce-v2 --execute --workers 18
+
+# 将 PI 包中的 scope-review.json 用作预先核对的研究适用性记录
+python -m scripts.cohort_construction.natural_decision_probe.crossed_analysis \
+  --output private/natural_decision_probe/reproduce-v2 \
+  --scope private/natural_decision_probe/reproduce-v2/scope-review.json
+```
+
+省略 `--execute` 时只校验旧轨迹，并冻结派发输入、请求配置、系统提示和 Schema diff。复现固定的是请求设计。供应商再次生成的模型响应可能不同。R1a 原响应仍在历史 ZIP 内。旧 Schema 文件依据原始 Prompt 的字段要求整理，用于比较结构。真实请求一直使用原有供应商 JSON 输出设置。
+
+新版保留原始回复进入同一 Episode 的后续历史。在分析视图中，程序仅对可以按当前许可证据唯一确定的引用做局部修复，完整记录引用原值、修复结果和不可核实项。原始请求、响应、轨迹和分析更正各有独立记录。跨模型分析在同一患者、Episode Harness、CP 和证据版本内配对。上下文重置点在行动变化表中标记，且有独立适用性记录。
+
+`crossed_package` 可将已完成的私有运行及历史 ZIP 生成 PI 讨论包，并逐文件复验 SHA-256。病例资料、原始模型响应、适用性逐点记录和包含这些内容的分析一并保存在私有目录。

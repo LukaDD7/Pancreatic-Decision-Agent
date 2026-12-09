@@ -349,3 +349,57 @@ def test_truncated_investigator_turn_stays_in_review(tmp_path, transport):
         receipt, _ = checked_json(output / stage["stage"] / "response.json")
         assert receipt["raw_assistant_text"] == "{"
     assert not (output / "D2_DIAGNOSIS").exists()
+
+
+def test_revised_contract_preserves_history_and_validates_action_fields(tmp_path, transport, monkeypatch):
+    from scripts.cohort_construction.natural_decision_probe.decision_contract import (
+        MODE_START, decision_schema, revised_prompt,
+    )
+
+    old = f"虚构任务。\n\n{MODE_START}\n旧契约"
+    monkeypatch.setattr(runner, "read_prompt", lambda: old)
+    prompt = revised_prompt(old)
+    assert prompt.startswith("虚构任务。")
+    assert "旧契约" not in prompt
+    turns, scope = synthetic_inputs()
+    send, requests = transport
+    action = {"action_id": "A02", "action": "虚构增强影像", "reason": "虚构风险", "sources": []}
+    value = json.loads(RAW)
+    value["actions"] = [action, {**action, "action": "虚构胸部影像"}]
+
+    def reply(payload):
+        response = send(payload).json()
+        response["choices"][0]["message"]["content"] = json.dumps(value, ensure_ascii=False)
+        return httpx.Response(200, json=response)
+
+    output = tmp_path / "v2"
+    trajectory = runner.run_trajectory(turns, scope, ROUTE, prompt, output, reply, decision_contract="v2")
+    assert trajectory["status"] == "COMPLETE"
+    assert trajectory["checkpoints"][0]["decision"] == value
+    assert not trajectory["contract_review_checkpoints"]
+    assert requests[1]["messages"][-2]["content"] == trajectory["checkpoints"][0]["raw_output"]
+    assert all(r["messages"][-1]["content"] == t["user"] for r, t in zip(requests, turns, strict=True))
+    runner.read_original(output / "trajectory.json", turns, prompt)
+    value["actions"][0] = {**action, "action_id": "OTHER", "action": "其他"}
+    value["actions"][1]["action_id"] = "A15"
+    _, issues = runner.decision_issues(json.dumps(value), {}, action_ids=True)
+    assert issues == ["/actions/0/action", "/actions/1/action_id"]
+    ids = decision_schema(action_ids=True)["properties"]["actions"]["items"]["properties"]["action_id"]["enum"]
+    assert set(ids) == runner.ACTION_IDS and len(ids) == 15
+
+
+def test_crossed_local_citation_repair_preserves_decision():
+    from scripts.cohort_construction.natural_decision_probe.crossed_analysis import local_action_repairs
+
+    original = {"mode": "ADVANCE", "actions": [{"action_id": "A04", "action": "虚构复评", "reason": "虚构",
+                "sources": ["资料 1", "单一可回溯引文", "多份文书记载", "资料2：不一致", "资料 3"]}]}
+    available = {"资料 1": ["单一可回溯引文", "多份文书记载"], "资料 2": ["多份文书记载"]}
+    _, problems = runner.decision_issues(json.dumps(original), available, action_ids=True)
+    repaired, audit = local_action_repairs(original, problems, available)
+    assert original["actions"][0]["sources"][-1] == "资料 3"
+    assert repaired["actions"][0]["sources"] == ["资料 1", "资料 1"]
+    assert repaired["mode"] == original["mode"]
+    assert repaired["actions"][0]["action"] == original["actions"][0]["action"]
+    assert [a["status"] for a in audit] == [
+        "UNIQUE_LICENSED_QUOTE", "AMBIGUOUS_QUOTE", "QUOTE_NOT_VERIFIED_AT_HANDLE", "HANDLE_UNLICENSED",
+    ]
