@@ -176,6 +176,18 @@ def test_ingress_filters_standalone_consent_by_metadata_and_keeps_clinical_note(
         "clinical_source_type": "临床文书 · 病程记录", "source_title": "患者拒绝知情同意并暂缓手术",
         "channel": "ORIGINAL",
     })
+    titled_form = "施行手术知情同意书\n拟行手术及麻醉方式。"
+    document["sources"].append({
+        "key": "procedure-form-heading", "version": "1", "text": titled_form,
+        "text_sha256": hashlib.sha256(titled_form.encode()).hexdigest(),
+        "clinical_source_type": "临床文书 · 胰十二指肠切除术", "channel": "ORIGINAL",
+    })
+    clinical_preference = "术前讨论\n患者拒绝手术，并表示尚未签署手术知情同意书。"
+    document["sources"].append({
+        "key": "clinical-preference-heading", "version": "1", "text": clinical_preference,
+        "text_sha256": hashlib.sha256(clinical_preference.encode()).hexdigest(),
+        "clinical_source_type": "临床文书 · 术前讨论", "channel": "ORIGINAL",
+    })
     delivery.write_text(json.dumps(document, ensure_ascii=False))
     manifest_path = delivery.parents[2] / "packaging" / "delivery_file_index.json"
     manifest = json.loads(manifest_path.read_text())
@@ -190,14 +202,17 @@ def test_ingress_filters_standalone_consent_by_metadata_and_keeps_clinical_note(
         delivery, output, authorization_basis="TEST", expected_alias=ALIAS,
     )
 
-    assert len(sources) == 4
+    assert len(sources) == 5
     assert any("患者拒绝治疗并表示不同意手术。" in source.text for source in sources)
     assert any(source.source_id == '["preference-title","1"]' for source in sources)
+    assert any(source.source_id == '["clinical-preference-heading","1"]' for source in sources)
+    assert not any(source.source_id == '["procedure-form-heading","1"]' for source in sources)
     assert any("病理结果" in source.text for source in sources)
-    assert receipt["delivery_source_count"] == 8
-    assert receipt["research_input_source_count"] == 4
+    assert receipt["delivery_source_count"] == 10
+    assert receipt["research_input_source_count"] == 5
     filtered = json.loads((output / "source-filter.json").read_text())
-    assert filtered["body_scanned"] is False
+    assert filtered["policy_version"] == "research-source-filter-v2"
+    assert filtered["body_scanned"] == "FIRST_NONEMPTY_LINE_ONLY_FOR_EXPLICIT_TITLE"
     statuses = {row["clinical_source_type"]: row for row in filtered["sources"]}
     assert statuses["临床文书 · 汇总：术前知情同意书"]["reason"] == "INDEPENDENT_CONSENT_FORM"
     assert statuses["临床文书 · 样本库知情同意书"]["reason"] == "UNRELATED_BIOSPECIMEN_CONSENT"
@@ -205,6 +220,15 @@ def test_ingress_filters_standalone_consent_by_metadata_and_keeps_clinical_note(
     assert statuses["临床文书 · 住院医师病程记录"]["status"] == "RETAINED"
     assert statuses["临床文书 · 汇总"]["source_title"] == "开腹胰腺术前知情同意书"
     assert statuses["临床文书 · 汇总"]["reason"] == "INDEPENDENT_CONSENT_FORM"
+    form = next(row for row in filtered["sources"] if row["source_ref"] == hashlib.sha256(
+        live.canonical(["procedure-form-heading", "1"]).encode()
+    ).hexdigest())
+    assert form["status"] == "EXCLUDED"
+    assert form["reason"] == "INDEPENDENT_CONSENT_FORM_EXPLICIT_DOCUMENT_HEADING"
+    course_note = next(row for row in filtered["sources"] if row["source_ref"] == hashlib.sha256(
+        live.canonical(["clinical-preference-heading", "1"]).encode()
+    ).hexdigest())
+    assert course_note["status"] == "RETAINED"
 
 
 def test_ev015_construction_skill_question_examples():

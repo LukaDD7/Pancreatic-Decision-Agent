@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 import unicodedata
 from collections import Counter
@@ -82,7 +83,7 @@ def append_json(path, value):
 
 
 def source_exclusion_reason(row):
-    """Exclude standalone consent and administrative forms using metadata only."""
+    """Exclude consent forms by metadata or a clear standalone document heading."""
     document_type = row.get("clinical_source_type") or row.get("type")
     document_type = document_type if isinstance(document_type, str) else ""
     title = row.get("source_title") or row.get("title")
@@ -100,6 +101,19 @@ def source_exclusion_reason(row):
         return "UNRELATED_ADMINISTRATIVE_CONSENT"
     if any(term in metadata for term in ("授权委托书", "授权书")):
         return "UNRELATED_ADMINISTRATIVE_AUTHORIZATION"
+    text = row.get("text")
+    if isinstance(text, str):
+        heading = next((line for line in text.splitlines() if line.strip()), "")
+        heading = unicodedata.normalize("NFKC", heading).casefold()
+        heading = re.sub(r"[\s\W_]+", "", heading)
+        heading = re.sub(r"(?:续上页|续页)$", "", heading)
+        narrative_markers = ("患者", "家属", "本人", "病程", "记录", "讨论", "查房", "拒绝", "不同意", "今日")
+        if (
+            len(heading) <= 40
+            and heading.endswith("知情同意书")
+            and not any(marker in heading for marker in narrative_markers)
+        ):
+            return "INDEPENDENT_CONSENT_FORM_EXPLICIT_DOCUMENT_HEADING"
     return None
 
 
@@ -108,7 +122,8 @@ def prepare_sources(path, output, *, authorization_basis, expected_alias=None):
 
     The bridge is a delivery-source adaptation, not a claim that an original
     hospital FHIR bundle was available. Original clocks remain unverified.
-    Consent filtering uses imported document metadata and never scans bodies.
+    Consent filtering uses imported metadata and inspects only an explicit first-line
+    consent-form heading when generic metadata does not identify the document.
     """
     path, output = Path(path), Path(output)
     raw = path.read_bytes(); delivery = json.loads(raw)
@@ -192,9 +207,9 @@ def prepare_sources(path, output, *, authorization_basis, expected_alias=None):
             clocks=originals[sid].get("clocks", []), file_handle=str(path), **safe_metadata,
         ))
     filter_manifest = {
-        "policy_version": "research-source-filter-v1",
-        "basis": ["clinical_source_type", "source_title"],
-        "body_scanned": False,
+        "policy_version": "research-source-filter-v2",
+        "basis": ["clinical_source_type", "source_title", "explicit_first_line_document_heading"],
+        "body_scanned": "FIRST_NONEMPTY_LINE_ONLY_FOR_EXPLICIT_TITLE",
         "delivery_source_count": len(delivery["sources"]),
         "research_input_source_count": len(sources),
         "excluded_source_count": len(excluded),

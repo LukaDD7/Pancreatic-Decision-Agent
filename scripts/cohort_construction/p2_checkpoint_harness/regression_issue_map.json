@@ -9,11 +9,11 @@
       "problem": "Independent consent forms and unrelated administrative consent documents entered the research source pool because no deterministic metadata filter existed before Discovery.",
       "first_observed_stage": "authorized_delivery_ingress",
       "root_cause_layer": "pre_discovery_research_source_selection",
-      "implementation": "Filter only on imported clinical_source_type and source_title metadata before source binding. Preserve the authorized delivery and write a privacy-safe source-level exclusion manifest without scanning clinical bodies.",
-      "positive_control": "Standalone consent summary, operative consent form, biospecimen consent, and unrelated administrative consent are excluded with per-source reasons.",
-      "negative_control": "Clinical progress notes mentioning consent, patient preference or treatment refusal, imaging, laboratory and pathology sources remain available to Discovery.",
+  "implementation": "Filter on imported clinical_source_type and source_title before source binding. When those fields are generic, inspect only the first nonempty line for an explicit standalone consent-form title. Preserve the authorized delivery and record the applied basis in a privacy-safe source-level manifest.",
+  "positive_control": "Standalone consent summaries, a consent form explicitly titled in the first source line despite a generic procedure type, biospecimen consent, and unrelated administrative consent are excluded with per-source reasons.",
+  "negative_control": "Clinical progress, discussion and imaging records that mention consent or treatment refusal after their own document heading remain available with the recorded patient preference intact.",
       "required_tests": [
-        "tests/episode_construction/test_development_live.py::test_ingress_filters_standalone_consent_by_metadata_and_keeps_clinical_note"
+    "tests/episode_construction/test_development_live.py::test_ingress_filters_standalone_consent_by_metadata_and_keeps_clinical_note"
       ]
     },
     {
