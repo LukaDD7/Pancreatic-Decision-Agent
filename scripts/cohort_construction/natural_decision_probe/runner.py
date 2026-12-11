@@ -377,10 +377,10 @@ def boyu_client(route, *, read_timeout=180, connection_retries=0):
     )
 
 
-def _check_turns(turns, scope, *, sequential=False):
+def _check_turns(turns, scope, *, sequential=False, require_review_clear=True):
     if not turns or len({turn["cp"] for turn in turns}) != len(turns):
         raise NeedsReview("INVALID_TURN_ORDER")
-    if any(turn["review_required"] for turn in turns):
+    if require_review_clear and any(turn["review_required"] for turn in turns):
         raise NeedsReview("EVIDENCE_DELTA_REVIEW_REQUIRED")
     if (
         {turn["cp"]: turn["checkpoint_receipt"]["permission_sha256"] for turn in turns}

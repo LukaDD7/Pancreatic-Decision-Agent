@@ -17,6 +17,9 @@ from pancreatic_agent.sequential.model_gateway import ProviderObservation
 from scripts.cohort_construction.natural_decision_probe import runner
 from scripts.cohort_construction.natural_decision_probe.batch import continuous_inputs
 from scripts.cohort_construction.natural_decision_probe.evidence import NeedsReview
+from scripts.cohort_construction.p2_checkpoint_harness.run_episode_live import (
+    GENERAL_QUESTION, freeze_general_user_inputs,
+)
 
 from test_development_live import FixtureAdapter
 from test_evidence_visibility import PATIENT, clock, record
@@ -96,10 +99,12 @@ def test_ep12_v6_archive_rechecks_citations_and_keeps_only_primary_trajectory(tm
     assert archive.checkpoints["CP01"].decision_question == item["decision_question"]
 
 
-def execute_visibility(tmp_path, monkeypatch, source, *args, assertions=(), item_fields=None):
+def execute_visibility(
+    tmp_path, monkeypatch, source, *args, assertions=(), item_fields=None, responses=None,
+):
     archive = visibility_archive(tmp_path, source, item_fields=item_fields)
     reply = json.dumps({"final": {"assertions": list(assertions)}}, ensure_ascii=False)
-    adapter = FixtureAdapter([ProviderObservation(status="SUCCESS", raw_content=reply)])
+    adapter = FixtureAdapter(responses or [ProviderObservation(status="SUCCESS", raw_content=reply)])
     settings = SimpleNamespace(api_key="SYNTHETIC", thinking=None, model="synthetic",
                                chat_completions_url="https://example.invalid/v1/chat/completions")
     monkeypatch.setattr(visibility_live, "OpenAISDKAdapter", lambda **kwargs: adapter)
@@ -107,9 +112,9 @@ def execute_visibility(tmp_path, monkeypatch, source, *args, assertions=(), item
     output = tmp_path / "visibility"
     status = visibility_live.main(["--archive", str(archive), "--output", str(output), "--execute", *args])
     out, = output.iterdir()
-    request, = adapter.calls
+    request = adapter.calls[0]
     payload = next(json.loads(m.content) for m in request.messages if m.role == "user")
-    return status, out, request, payload
+    return status, out, request, payload, adapter
 
 
 @pytest.mark.parametrize(("role", "recorded_at", "mask", "requires_mask"), [
@@ -129,11 +134,24 @@ def test_ev014_current_reconstruction_note_requires_answer_mask(
         "release": [{"quote": known if mask else source.text, "reason": "记录所见。"}],
         "withhold": [{"quote": answer, "reason": "记录了本次检查安排。"}] if mask else [],
     }
-    status, out, _, payload = execute_visibility(
+    repaired_choice = {
+        **choice,
+        "release": [{"quote": known, "reason": "记录了此前影像所见。"}],
+        "withhold": [{"quote": answer, "reason": "记录了本次检查安排。"}],
+    }
+    responses = [ProviderObservation(status="SUCCESS", raw_content=json.dumps(
+        {"final": {"assertions": [choice]}}, ensure_ascii=False,
+    ))]
+    if requires_mask and not mask:
+        responses.append(ProviderObservation(status="SUCCESS", raw_content=json.dumps(
+            {"final": {"assertions": [repaired_choice]}}, ensure_ascii=False,
+        )))
+    status, out, _, payload, _ = execute_visibility(
         tmp_path, monkeypatch, source, assertions=[choice], item_fields={
             "decision_window_end": "2020-01-02T09:02:00",
             "new_citations": [{"source_handle": "S0001", "quote": known, "role": "reconstruction"}],
         },
+        responses=responses,
     )
     assert status == 0
     assert payload["construction_anchors"][0]["role"] == "reconstruction"
@@ -145,8 +163,11 @@ def test_ev014_current_reconstruction_note_requires_answer_mask(
         for spans in state["memory_projection"]["provenance"].values() for span in spans
     ]
     if requires_mask and not mask:
-        assert receipt["reason"] == "CURRENT_NOTE_REQUIRES_PAIRED_ANSWER_MASK"
-        assert not released
+        repair = json.loads((out / "research/CP01/automatic-repair.json").read_text())
+        assert repair["status"] == "REPAIRED"
+        assert receipt["application"] == "APPLIED"
+        assert known in "".join(released)
+        assert answer not in "".join(released)
     else:
         assert receipt["application"] == "APPLIED"
         assert known in "".join(released)
@@ -156,7 +177,7 @@ def test_ev014_current_reconstruction_note_requires_answer_mask(
 def test_ep12_profile_005_archive_limits_do_not_override_live_visibility(tmp_path, monkeypatch):
     source = record("lab", "检验 · 合成", "[检验结果值]\n18\n[合成附注]\n完整原文。",
                     clock("REPORTED", "2020-01-01 10:01:00"))
-    status, out, request, payload = execute_visibility(tmp_path, monkeypatch, source)
+    status, out, request, payload, _ = execute_visibility(tmp_path, monkeypatch, source)
     assert status == 0
     assert payload["sources"] == []
     assert payload["source_coverage"] == "SCOPED_BODIES_WITH_DIRECTORY_TOOL"
@@ -169,6 +190,7 @@ def test_ep12_profile_005_archive_limits_do_not_override_live_visibility(tmp_pat
     assert config["budget"]["effective_request_tokens"] == 1_048_576
     assert config["budget"]["max_output_tokens"] == request.max_output_tokens == 393_216
     assert config["timeout_seconds"] == request.timeout_seconds == 1_800
+    assert config["temperature"] == request.temperature == 0.7
 
 
 def test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete(tmp_path, monkeypatch):
@@ -177,7 +199,13 @@ def test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete(tmp_path,
         clock("EXAMINED", "2020-01-01 10:01:00"),
         clock("REPORTED", "2020-01-03 10:01:00"),
     )
-    status, out, _, payload = execute_visibility(tmp_path, monkeypatch, source, "--context-window", "12000")
+    responses = [
+        ProviderObservation(status="SUCCESS", raw_content='{"final":{"assertions":[]}}'),
+        ProviderObservation(status="SUCCESS", raw_content='{"final":{"assertions":[]}}'),
+    ]
+    status, out, _, payload, adapter = execute_visibility(
+        tmp_path, monkeypatch, source, "--context-window", "12000", responses=responses,
+    )
     assert status == 1
     assert payload["review_tasks"]["delayed_objective_report_candidates"] == ["S0001"]
     row, = payload["sources"]
@@ -186,7 +214,14 @@ def test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete(tmp_path,
     assert "text" not in row
     summary = json.loads((out / "run-summary.json").read_text())
     assert summary["checkpoints"]["CP01"]["agent"] == "FAILED_DEFAULTS_RETAINED"
-    assert not (out / "research/CP01/agent-assertions.json").exists()
+    assert (out / "research/CP01/agent-assertions-01.json").exists()
+    repair = json.loads((out / "research/CP01/automatic-repair.json").read_text())
+    assert repair["status"] == "ISSUES_REMAIN"
+    assert repair["remaining_issues"] == [{
+        "operation": "READ_SOURCE", "source_handle": "S0001",
+        "reason": "VISIBILITY_REQUIRED_SOURCE_PAGES_UNREAD",
+    }]
+    assert len(adapter.calls) == 2
     assert visibility_live.unread_required_sources(payload, [
         {"source_handle": "S0001", "start": 1, "end": len(source.text), "channel": "TOOL_READ"},
     ]) == ["S0001"]
@@ -196,13 +231,111 @@ def test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete(tmp_path,
     ]) == []
 
 
+def test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan():
+    assert "术前讨论中“需手术治疗”" in visibility_live.SYSTEM_PROMPT
+    assert "属于当前管理答案，应 withhold" in visibility_live.SYSTEM_PROMPT
+    assert "此前已形成的条件性计划" in visibility_live.SYSTEM_PROMPT
+    assert "不要把“手术计划”一概扣留" in visibility_live.SYSTEM_PROMPT
+
+
+def test_visibility_local_validation_feedback_repairs_with_same_agent_session(tmp_path, monkeypatch):
+    source = record("lab", "检验 · 合成", "[检验结果值]\n18",
+                    clock("SAMPLED", "2020-01-01 10:00:00"),
+                    clock("REPORTED", "2020-01-01 10:01:00"))
+    invalid = {
+        "operation": "AVAILABLE", "evidence": "E9999", "supported_by": ["E9998"],
+        "reason": "合成的局部校验反例。",
+    }
+    answers = [
+        ProviderObservation(status="SUCCESS", raw_content=json.dumps(
+            {"final": {"assertions": [invalid]}}, ensure_ascii=False,
+        )),
+        ProviderObservation(status="SUCCESS", raw_content=json.dumps(
+            {"final": {"assertions": []}}, ensure_ascii=False,
+        )),
+    ]
+    adapter = FixtureAdapter(answers)
+    settings = SimpleNamespace(
+        api_key="SYNTHETIC", thinking=None, model="synthetic",
+        chat_completions_url="https://example.invalid/v1/chat/completions",
+    )
+    monkeypatch.setattr(visibility_live, "OpenAISDKAdapter", lambda **kwargs: adapter)
+    monkeypatch.setattr(visibility_live, "load_boyu_settings", lambda *args, **kwargs: settings)
+    output = tmp_path / "visibility"
+    archive = visibility_archive(tmp_path, source)
+    assert visibility_live.main([
+        "--archive", str(archive), "--output", str(output), "--execute",
+    ]) == 0
+    run, = output.iterdir()
+    repair = json.loads((run / "research/CP01/automatic-repair.json").read_text())
+    assert repair["status"] == "REPAIRED"
+    assert repair["initial_validation"][0]["reason"] == "UNKNOWN_EVIDENCE_HANDLE"
+    assert len(adapter.calls) == 2
+    session = (run / "sessions/CP01.jsonl").read_text()
+    assert "程序对本次提交进行了局部核验" in session
+    summary = json.loads((run / "run-summary.json").read_text())
+    assert summary["checkpoints"]["CP01"]["agent"] == "COMPLETED"
+
+
+def test_visibility_unread_required_pages_get_specific_feedback_and_retains_failed_repair(tmp_path, monkeypatch):
+    text = "[original_findings]\n" + "合成。" * 4_000
+    source = record(
+        "delayed-report", "影像 · 合成", text,
+        clock("EXAMINED", "2020-01-01 10:01:00"),
+        clock("REPORTED", "2020-01-03 10:01:00"),
+    )
+    selection = {
+        "operation": "SELECT_SOURCE", "source_handle": "S0001",
+        "release": [{"quote": text, "reason": "合成报告全文作为既有客观证据。"}],
+        "withhold": [], "reason": "报告内容与当前研究问题的时序关系。",
+    }
+
+    def tool_call(start):
+        return ProviderObservation(status="SUCCESS", raw_content=json.dumps({"tool_calls": [{
+            "name": "read_source",
+            "arguments": {"source_handle": "S0001", "start": start, "length": 6_000},
+        }]}))
+
+    adapter = FixtureAdapter([
+        ProviderObservation(status="SUCCESS", raw_content='{"final":{"assertions":[]}}'),
+        tool_call(0), tool_call(6_000), tool_call(12_000),
+        ProviderObservation(status="SUCCESS", raw_content=json.dumps(
+            {"final": {"assertions": [selection]}}, ensure_ascii=False,
+        )),
+    ])
+    settings = SimpleNamespace(
+        api_key="SYNTHETIC", thinking=None, model="synthetic",
+        chat_completions_url="https://example.invalid/v1/chat/completions",
+    )
+    monkeypatch.setattr(visibility_live, "OpenAISDKAdapter", lambda **kwargs: adapter)
+    monkeypatch.setattr(visibility_live, "load_boyu_settings", lambda *args, **kwargs: settings)
+    output = tmp_path / "visibility"
+    archive = visibility_archive(tmp_path, source)
+    assert visibility_live.main([
+        "--archive", str(archive), "--output", str(output), "--execute",
+        "--context-window", "16000",
+    ]) == 1
+    run, = output.iterdir()
+    repair = json.loads((run / "research/CP01/automatic-repair.json").read_text())
+    assert repair["status"] == "REPAIR_FAILED"
+    assert repair["initial_validation"] == [{
+        "operation": "READ_SOURCE", "source_handle": "S0001",
+        "reason": "VISIBILITY_REQUIRED_SOURCE_PAGES_UNREAD",
+    }]
+    assert repair["error"] == "FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH"
+    assert len(adapter.calls) >= 2
+    assert "程序对本次提交进行了局部核验" in (run / "sessions/CP01.jsonl").read_text()
+    summary = json.loads((run / "run-summary.json").read_text())
+    assert summary["checkpoints"]["CP01"]["agent"] == "FAILED_DEFAULTS_RETAINED"
+
+
 def test_nsd_ingress_bound_question_reaches_decision_without_management_answer(tmp_path, monkeypatch):
     source = record("lab", "检验 · 合成", "[检验结果值]\n18",
                     clock("SAMPLED", "2020-01-01 10:00:00"),
                     clock("REPORTED", "2020-01-01 10:01:00"))
     scope = tmp_path / "observation.json"
     save_json(scope, {"observation_id": "fictional", "start": "2020-01-01", "end": "2020-01-04"})
-    status, out, _, _ = execute_visibility(tmp_path, monkeypatch, source, "--observation-scope", str(scope))
+    status, out, _, _, _ = execute_visibility(tmp_path, monkeypatch, source, "--observation-scope", str(scope))
     assert status == 0
     turns, scope = continuous_inputs(out / "research/episode.json", tmp_path / "archive")
     prompt = "已冻结的模拟决策提示"
@@ -225,6 +358,40 @@ def test_nsd_ingress_bound_question_reaches_decision_without_management_answer(t
     assert task["decision_question"] == "是否需要补充评估？"
     assert task["history"]
     assert "合成历史管理答案" not in json.dumps(request, ensure_ascii=False)
+
+
+def test_freeze_general_user_inputs_uses_unified_question_without_decision_call(
+    semantic_episode, tmp_path,
+):
+    episode_path, archive_path, _ = semantic_episode
+    output = tmp_path / "frozen-user-inputs.json"
+    raw_episode = episode_path.read_bytes()
+    turns, scope = freeze_general_user_inputs(
+        episode_path, archive_path, output, __import__("hashlib").sha256(raw_episode).hexdigest(),
+    )
+    frozen = json.loads(output.read_text())
+    assert frozen["classification"] == "FROZEN_DOWNSTREAM_USER_INPUT_NOT_EXECUTED"
+    assert frozen["decision_model_called"] is False
+    assert frozen["scope"] == scope
+    assert [turn["cp"] for turn in frozen["turns"]] == [turn["cp"] for turn in turns]
+    assert all(
+        json.loads(turn["user"])["decision_question"] == GENERAL_QUESTION
+        for turn in turns
+    )
+
+
+def test_nsd_general_question_replaces_checkpoint_questions_only_in_frozen_user(
+    semantic_episode,
+):
+    episode_path, archive_path, items = semantic_episode
+    raw_episode = episode_path.read_bytes()
+    turns, _ = continuous_inputs(
+        episode_path, archive_path,
+        expected=__import__("hashlib").sha256(raw_episode).hexdigest(),
+        general_question=GENERAL_QUESTION,
+    )
+    assert {item["decision_question"] for item in items[:3]} != {GENERAL_QUESTION}
+    assert all(json.loads(turn["user"])["decision_question"] == GENERAL_QUESTION for turn in turns)
 
 
 @pytest.fixture

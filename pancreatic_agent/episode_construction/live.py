@@ -12,6 +12,7 @@ import json
 import math
 import os
 import time
+import unicodedata
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
@@ -80,11 +81,34 @@ def append_json(path, value):
         stream.write(canonical(value)+"\n"); stream.flush(); os.fsync(stream.fileno())
 
 
+def source_exclusion_reason(row):
+    """Exclude standalone consent and administrative forms using metadata only."""
+    document_type = row.get("clinical_source_type") or row.get("type")
+    document_type = document_type if isinstance(document_type, str) else ""
+    title = row.get("source_title") or row.get("title")
+    title = title if isinstance(title, str) else ""
+    metadata = unicodedata.normalize("NFKC", f"{document_type} {title}").casefold()
+    if "样本库" in metadata and any(term in metadata for term in ("同意", "知情")):
+        return "UNRELATED_BIOSPECIMEN_CONSENT"
+    if any(term in metadata for term in (
+        "同意书", "知情同意表", "知情同意单", "知情同意汇总",
+        "同意表", "同意单", "同意汇总",
+    )) or ("知情同意" in metadata and "汇总" in metadata):
+        return "INDEPENDENT_CONSENT_FORM"
+    administrative_terms = ("行政", "伦理", "科研", "数据使用", "隐私", "授权")
+    if "同意" in metadata and any(term in metadata for term in administrative_terms):
+        return "UNRELATED_ADMINISTRATIVE_CONSENT"
+    if any(term in metadata for term in ("授权委托书", "授权书")):
+        return "UNRELATED_ADMINISTRATIVE_AUTHORIZATION"
+    return None
+
+
 def prepare_sources(path, output, *, authorization_basis, expected_alias=None):
-    """Preserve every delivered body; reuse the existing pre-Discovery ingress.
+    """Prepare the filtered research source set before Discovery.
 
     The bridge is a delivery-source adaptation, not a claim that an original
     hospital FHIR bundle was available. Original clocks remain unverified.
+    Consent filtering uses imported document metadata and never scans bodies.
     """
     path, output = Path(path), Path(output)
     raw = path.read_bytes(); delivery = json.loads(raw)
@@ -99,7 +123,7 @@ def prepare_sources(path, output, *, authorization_basis, expected_alias=None):
     expected=next((f for f in manifest["files"] if f["file"]==relative),None)
     if not expected or expected["sha256"]!=hashlib.sha256(raw).hexdigest() or expected["byte_size"]!=len(raw):
         raise ValueError("DELIVERY_FILE_MANIFEST_MISMATCH")
-    adapted, originals, hash_domains = [], {}, []
+    adapted_all, originals, hash_domains = [], {}, []
     for row in delivery["sources"]:
         delivered_sha=hashlib.sha256(row["text"].encode()).hexdigest()
         hash_domains.append({"source_id":row["key"],"source_version":row["version"],
@@ -108,14 +132,20 @@ def prepare_sources(path, output, *, authorization_basis, expected_alias=None):
         sid = canonical([row["key"], row["version"]])
         if sid in originals: raise ValueError("DELIVERY_SOURCE_IDENTITY_DUPLICATE")
         originals[sid] = row
-        adapted.append(dict(source_id=sid, patient_uid=alias, text=row["text"],
+        adapted_all.append(dict(source_id=sid, patient_uid=alias, text=row["text"],
             title="Delivered clinical source", source_sha256=delivered_sha,
             original_fields={}, provenance={"adaptation":"AUTHORIZED_ALIASED_DELIVERY"}, flags=[]))
+    excluded = {
+        canonical([row["key"], row["version"]]): source_exclusion_reason(row)
+        for row in delivery["sources"]
+        if source_exclusion_reason(row) is not None
+    }
+    adapted = [source for source in adapted_all if source["source_id"] not in excluded]
     from scripts.cohort_construction.p2_checkpoint_harness.stages.privacy import collect_identifier_values, deidentify_text
     metadata = {
         sid: {
             "source_channel": row.get("channel"),
-            "clinical_source_type": row.get("type"),
+            "clinical_source_type": row.get("clinical_source_type") or row.get("type"),
             "source_title": row.get("source_title") or row.get("title"),
         }
         for sid, row in originals.items()
@@ -127,7 +157,9 @@ def prepare_sources(path, output, *, authorization_basis, expected_alias=None):
         for fields in metadata.values() for value in fields.values()
         if isinstance(value, str) and value.strip()
     ]
-    identifiers = collect_identifier_values([*adapted, *metadata_labels])
+    # Use the authorized delivery locally for consistent de-identification,
+    # while importing only the filtered research sources into the Agent set.
+    identifiers = collect_identifier_values([*adapted_all, *metadata_labels])
     bridge = {"entry":[{"resource":{"resourceType":"Patient","id":alias}}]}
     imported, deid = _deidentify_imported_sources(bridge, adapted, alias, 0)
     # The same established detector is checked again after redaction. No
@@ -135,25 +167,61 @@ def prepare_sources(path, output, *, authorization_basis, expected_alias=None):
     detected = collect_identifier_values(imported)
     unstable = [s["source_id"] for s in imported if deidentify_text(s["text"], detected) != s["text"]]
     if unstable: raise ValueError("DEIDENTIFICATION_NOT_IDEMPOTENT")
+    safe_metadata_by_id = {
+        sid: {
+            name: deidentify_text(value, identifiers).strip()
+            if isinstance(value, str) and value.strip() else None
+            for name, value in fields.items()
+        }
+        for sid, fields in metadata.items()
+    }
+    if any(
+        value and deidentify_text(value, identifiers) != value
+        for fields in safe_metadata_by_id.values()
+        for value in fields.values()
+    ):
+        raise ValueError("SOURCE_METADATA_DEIDENTIFICATION_NOT_IDEMPOTENT")
     sources = []
     for source in imported:
         sid = source["source_id"]
-        safe_metadata = {
-            name: deidentify_text(value, identifiers).strip()
-            if isinstance(value, str) and value.strip() else None
-            for name, value in metadata[sid].items()
-        }
-        if any(value and deidentify_text(value, identifiers) != value for value in safe_metadata.values()):
-            raise ValueError("SOURCE_METADATA_DEIDENTIFICATION_NOT_IDEMPOTENT")
+        safe_metadata = safe_metadata_by_id[sid]
         sources.append(SourceRecord(
             patient_id=alias, source_id=sid, source_version=originals[sid]["version"],
             text=source["text"], text_sha256=source["source_sha256"],
             authorized=True, authorization_basis=authorization_basis,
             clocks=originals[sid].get("clocks", []), file_handle=str(path), **safe_metadata,
         ))
+    filter_manifest = {
+        "policy_version": "research-source-filter-v1",
+        "basis": ["clinical_source_type", "source_title"],
+        "body_scanned": False,
+        "delivery_source_count": len(delivery["sources"]),
+        "research_input_source_count": len(sources),
+        "excluded_source_count": len(excluded),
+        "sources": [
+            {
+                "source_ref": hashlib.sha256(canonical([row["key"], row["version"]]).encode()).hexdigest(),
+                "source_version": row["version"],
+                "clinical_source_type": safe_metadata_by_id[
+                    canonical([row["key"], row["version"]])
+                ]["clinical_source_type"],
+                "source_title": safe_metadata_by_id[
+                    canonical([row["key"], row["version"]])
+                ]["source_title"],
+                "status": "EXCLUDED" if canonical([row["key"], row["version"]]) in excluded else "RETAINED",
+                "reason": excluded.get(canonical([row["key"], row["version"]]))
+                or "RETAINED_BY_METADATA_FILTER",
+            }
+            for row in delivery["sources"]
+        ],
+    }
+    save_json(output / "source-filter.json", filter_manifest, immutable=True)
     receipt = {"classification":"ENGINEERING", "patient_alias":alias,
         "authorization_basis":authorization_basis, "delivery_file_sha256":hashlib.sha256(raw).hexdigest(),
-        "delivery_source_count":len(sources), "source_coverage":"ALL_DELIVERED_BODIES",
+        "delivery_source_count":len(delivery["sources"]),
+        "research_input_source_count":len(sources),
+        "source_filter_sha256":digest(filter_manifest),
+        "source_coverage":"FILTERED_RESEARCH_INPUT",
         "old_projection_used_as_input":False, "deidentification":deid,
         "redaction_idempotence":"PASS", "changed_bodies":sum(s.text != originals[s.source_id]["text"] for s in sources),
         "clock_qualification":"UNVERIFIED_NO_AVAILABILITY_INFERENCE",
@@ -173,7 +241,9 @@ def matches_prepared_sources(alias, sources, ingress, basis):
     return (bool(sources) and bool(ingress.get("delivery_file_sha256"))
             and ingress.get("patient_alias") == alias
             and ingress.get("redaction_idempotence") == "PASS"
-            and ingress.get("deidentification", {}).get("resources_imported") == len(sources)
+            and ingress.get("deidentification", {}).get("resources_imported") == ingress.get(
+                "research_input_source_count", ingress.get("delivery_source_count", len(sources))
+            ) == len(sources)
             and ingress.get("new_body_manifest") == source_manifest(sources)
             and all(s.authorized and s.authorization_basis == basis for s in sources))
 
@@ -363,12 +433,9 @@ class GatewayTransport:
                         estimated = estimate_with_prefix
             if calibration is None:
                 raise PilotBudgetStop("FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
-        temperature = self.execution.temperature
-        if self.stage == "discovery" and self.execution.discovery_temperature is not None:
-            temperature = self.execution.discovery_temperature
         rid=digest([self.context.run_id,self.stage,self.unit,task,wire_messages])
         request=ModelRequest.model_validate_json(canonical(dict(request_id=self.request_prefix+"-"+rid,
-            messages=wire_messages, model=self.model, temperature=temperature,
+            messages=wire_messages, model=self.model, temperature=self.execution.temperature,
             max_output_tokens=self.execution.output_tokens_for(estimated),timeout_seconds=self.execution.timeout_seconds,
             output_contract=self.contract_prefix+"_"+self.stage.replace("-","_").upper(),response_mode="JSON_OBJECT")),strict=True)
         self.gateway.bind_source_request(request,self.context,self.scope,self.config_hash)
@@ -699,6 +766,7 @@ class LiveCase:
                 data_origin=data_origin,
                 unknown_outcome_policy="ONE_RETRY_WITH_POSSIBLE_DUPLICATE_EXECUTION_OR_BILLING",
                 source_delivery_sha256=ingress.get("delivery_file_sha256"),
+                source_filter_sha256=ingress.get("source_filter_sha256"),
             )
             dev_sources = [
                 *sorted((self.root / "pancreatic_agent/episode_construction").glob("*.py")),

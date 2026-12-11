@@ -482,7 +482,7 @@ def test_ev009_failed_narrative_review_keeps_default_evidence_out_of_episode(tmp
                               candidate_statuses=dict.fromkeys(checkpoints, "verified"))
     scope = ObservationScope.parse({"observation_id": "test", "start": "2020-01-01", "end": "2020-01-08"})
 
-    def run_agent(archive, state, *args):
+    def run_agent(archive, state, *args, **kwargs):
         if state.cp.checkpoint_id == checkpoints["CP01"].checkpoint_id:
             raise RuntimeError("synthetic incomplete review")
         return [], {}
@@ -520,7 +520,7 @@ def test_ev010_fixed_predecessor_is_in_agent_and_materialization_scope(tmp_path,
         [accepted], required_selection_handles=["S1"],
     )
 
-    def run_agent(archive, state, transport, out, limits, focus, options, prior_review):
+    def run_agent(archive, state, transport, out, limits, focus, options, prior_review, **kwargs):
         tools = visibility_live.VisibilitySourceTools(pool, None)
         payload = visibility_live.model_input(archive, state, tools, lambda _: True,
                                               prior_review=prior_review)
@@ -574,7 +574,7 @@ def test_ev011_boundary_report_selection_requires_a_bound_report_trigger(tmp_pat
     )
     expected = control == "bound_report"
 
-    def run_agent(archive, visibility, *_):
+    def run_agent(archive, visibility, *_, **kwargs):
         tools = visibility_live.VisibilitySourceTools(pool, None)
         payload = visibility_live.model_input(archive, visibility, tools, lambda _: True)
         assert payload["review_tasks"].get("report_anchor_selection_sources", []) == (["S1"] if expected else [])

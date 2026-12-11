@@ -146,6 +146,78 @@ def test_independent_development_ignores_historical_unknown(development_cli, tmp
     assert len(adapter.calls) == 2
 
 
+def test_ingress_filters_standalone_consent_by_metadata_and_keeps_clinical_note(tmp_path, development_cli):
+    _, delivery, _ = development_cli
+    document = json.loads(delivery.read_text())
+    additions = [
+        ("consent-summary", "临床文书 · 汇总：术前知情同意书", "签署手术同意。"),
+        ("biospecimen-consent", "临床文书 · 样本库知情同意书", "同意样本入库。"),
+        ("admin-consent", "行政文书 · 数据使用同意书", "同意数据用途。"),
+        ("clinical-note", "临床文书 · 住院医师病程记录", "患者拒绝治疗并表示不同意手术。"),
+        ("pathology", "病理 · 原始病理报告", "肿瘤组织病理结果。"),
+    ]
+    for key, document_type, text in additions:
+        document["sources"].append({
+            "key": key, "version": "1", "text": text,
+            "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "type": document_type, "channel": "ORIGINAL",
+        })
+    title_only_text = "独立知情同意书内容。"
+    document["sources"].append({
+        "key": "consent-title-only", "version": "1", "text": title_only_text,
+        "text_sha256": hashlib.sha256(title_only_text.encode()).hexdigest(),
+        "clinical_source_type": "临床文书 · 汇总", "source_title": "开腹胰腺术前知情同意书",
+        "channel": "ORIGINAL",
+    })
+    preference_text = "患者拒绝知情同意并暂缓手术。"
+    document["sources"].append({
+        "key": "preference-title", "version": "1", "text": preference_text,
+        "text_sha256": hashlib.sha256(preference_text.encode()).hexdigest(),
+        "clinical_source_type": "临床文书 · 病程记录", "source_title": "患者拒绝知情同意并暂缓手术",
+        "channel": "ORIGINAL",
+    })
+    delivery.write_text(json.dumps(document, ensure_ascii=False))
+    manifest_path = delivery.parents[2] / "packaging" / "delivery_file_index.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"][0].update(
+        byte_size=delivery.stat().st_size,
+        sha256=hashlib.sha256(delivery.read_bytes()).hexdigest(),
+    )
+    manifest_path.write_text(json.dumps(manifest))
+
+    output = tmp_path / "ingress"
+    _, sources, receipt = live.prepare_sources(
+        delivery, output, authorization_basis="TEST", expected_alias=ALIAS,
+    )
+
+    assert len(sources) == 4
+    assert any("患者拒绝治疗并表示不同意手术。" in source.text for source in sources)
+    assert any(source.source_id == '["preference-title","1"]' for source in sources)
+    assert any("病理结果" in source.text for source in sources)
+    assert receipt["delivery_source_count"] == 8
+    assert receipt["research_input_source_count"] == 4
+    filtered = json.loads((output / "source-filter.json").read_text())
+    assert filtered["body_scanned"] is False
+    statuses = {row["clinical_source_type"]: row for row in filtered["sources"]}
+    assert statuses["临床文书 · 汇总：术前知情同意书"]["reason"] == "INDEPENDENT_CONSENT_FORM"
+    assert statuses["临床文书 · 样本库知情同意书"]["reason"] == "UNRELATED_BIOSPECIMEN_CONSENT"
+    assert statuses["行政文书 · 数据使用同意书"]["reason"] == "INDEPENDENT_CONSENT_FORM"
+    assert statuses["临床文书 · 住院医师病程记录"]["status"] == "RETAINED"
+    assert statuses["临床文书 · 汇总"]["source_title"] == "开腹胰腺术前知情同意书"
+    assert statuses["临床文书 · 汇总"]["reason"] == "INDEPENDENT_CONSENT_FORM"
+
+
+def test_ev015_construction_skill_question_examples():
+    skill = (
+        cli.REPO_ROOT
+        / "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.2.1"
+        / "cp-adjudication/SEMANTIC_RECONSTRUCTION.md"
+    ).read_text(encoding="utf-8")
+    assert "是否确定次日全麻下实施胰体癌根治术" in skill
+    assert "当前证据是否支持形成根治性切除的正式实施计划" in skill
+    assert "不能据此把当前尚待判断的“是否正式安排手术”写成已经决定" in skill
+
+
 @pytest.mark.parametrize("named_sibling", [False, True])
 def test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request(development_cli, named_sibling):
     run, _, _ = development_cli
@@ -165,9 +237,9 @@ def test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request(develop
 
 
 @pytest.mark.parametrize("model, temperature, context, output_limit, discovery_temperature", [
-    ("deepseek-v4-pro-0813", 0.0, 1_000_000, 393_216, None),
-    ("deepseek-v4-pro-0813", 0.0, 1_000_000, 393_216, 0.6),
-    ("kimi-k3.1-pro", 0.6, 351_897, 131_072, None),
+    ("deepseek-v4-pro-0813", 0.7, 1_000_000, 393_216, None),
+    ("deepseek-v4-pro-0813", 0.7, 1_000_000, 393_216, 0.7),
+    ("kimi-k3.1-pro", 0.7, 351_897, 131_072, None),
 ])
 def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     development_cli, monkeypatch, retry_delays, tmp_path, model, temperature, context, output_limit,
@@ -203,8 +275,8 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     async def respond(request):
         loops.append(asyncio.get_running_loop())
         bodies.append(json.loads(request.content))
-        if model == "kimi-k3.1-pro" and bodies[-1]["temperature"] != 0.6:
-            return httpx.Response(400, json={"error": {"message": "only 0.6 is allowed"}})
+        if bodies[-1]["temperature"] != 0.7:
+            return httpx.Response(400, json={"error": {"message": "only 0.7 is allowed"}})
         if len(bodies) == 1:
             raise httpx.ConnectError("synthetic TLS failure")
         if len(bodies) == 2:
@@ -249,11 +321,10 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     assert config["model"] == config["provider_capacity"]["model"] == model
     assert {body["model"] for body in bodies} == {config["model"]}
     assert {body["temperature"] for body in bodies[:4]} == {
-        temperature if discovery_temperature is None else discovery_temperature
+        temperature
     }
     assert {body["temperature"] for body in bodies[4:]} == {temperature}
-    assert config.get("discovery_temperature") == discovery_temperature
-    assert config.get("temperature", 0) == temperature
+    assert config["temperature"] == temperature == 0.7
     assert config["budget"]["effective_request_tokens"] == context
     assert config["request_input_token_limit"] == context - 2_001
     assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == output_limit

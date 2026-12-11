@@ -79,6 +79,8 @@ SYSTEM_PROMPT = """# Evidence Visibility Reconstruction
 
 必须相对于本次 decision_question 判断目标答案。若当前问题涉及确认手术指征或无禁忌、确定术式、手术日期、麻醉方式或正式实施承诺，用 SELECT_SOURCE 的 withhold 扣留同期文书中已经作出的相应决定，包括记录该决定的签字同意和同一决定的重复表述。用 release 保留当时已经获得的客观证据、症状、检查结果及合理的前置管理状态。同一段中混有临床依据和管理决定时，按原文连续区段分别提交。此前临床决策时点已形成的管理计划和既往知情同意，在后续问题中可作为合法历史，须核对其回答的是哪一次临床问题。
 
+例如，当前 decision_question 询问是否应形成根治性切除实施计划时，同期术前讨论中“需手术治疗”“术中根据探查情况决定具体手术方式”属于当前管理答案，应 withhold；该讨论里支持判断的影像所见、症状和检查结果仍可 release。若后续时点的问题是新证据出现后是否维持此前已形成的条件性计划，且该计划在当前时点之前已合法记录，可将该既往计划作为历史背景 release。不要把“手术计划”一概扣留，也不要把当前讨论中的新决定当成既往计划释放。
+
 核对结构化签字状态、讨论纪要和术前小结中的重复文字。对「检查未见明显异常」等客观所见和「已排除手术禁忌」等当前管理结论逐段判断。对 prior_narrative_excerpts 中仍适用的既往原文，用 release 承接默认投影未覆盖的区段。若其中有已经不适用或属于当前目标答案的内容，引用相应原文并解释 withhold 的依据。
 
 判断手术记录时以当前临床问题为准。术中是否实施某术式的决策前，可以看到此前的探查事实。若当前问题是已完成手术后的 ICU 管理，已实施术式、探查和已经完成的术中过程均可成为前置事实。分别解释哪些内容在 ICU 时点有依据，以及记录中哪些具体细节只能确认到晚发文书。扣留本次 ICU 管理答案和后续病程。
@@ -115,9 +117,32 @@ class Archive:
         self.expected_hashes = expected_hashes
         self.hashes = {}
         self.ingress = self.read("ingress_receipt")
+        self.source_filter = None
+        filter_path = self.path / "source-filter.json"
+        if self.ingress.get("source_filter_sha256") and not filter_path.is_file():
+            raise ValueError("ARCHIVE_SOURCE_FILTER_MISSING")
+        if filter_path.is_file():
+            raw_filter = filter_path.read_bytes()
+            self.source_filter = json.loads(raw_filter)
+            if self.ingress.get("source_filter_sha256") != digest(self.source_filter):
+                raise ValueError("ARCHIVE_SOURCE_FILTER_HASH_MISMATCH")
+            self.hashes["source-filter.json"] = hashlib.sha256(raw_filter).hexdigest()
         self.alias = self.ingress["patient_alias"]
         self.config = self.read("run_config")
         sources = [SourceRecord.model_validate(row) for row in self.read("sources")]
+        if self.source_filter is not None:
+            retained_refs = {
+                hashlib.sha256(source.source_id.encode()).hexdigest()
+                for source in sources
+            }
+            declared_refs = {
+                row["source_ref"] for row in self.source_filter["sources"]
+                if row.get("status") == "RETAINED"
+            }
+            if (retained_refs != declared_refs
+                    or len(self.source_filter["sources"]) != self.source_filter["delivery_source_count"]
+                    or self.source_filter["research_input_source_count"] != len(sources)):
+                raise ValueError("ARCHIVE_SOURCE_FILTER_SCOPE_MISMATCH")
         if not matches_prepared_sources(
             self.alias, sources, self.ingress, DEVELOPMENT_SCOPE
         ):
@@ -561,9 +586,19 @@ def _final_assertions(result):
     return assertions if isinstance(assertions, list) else None
 
 
+class VisibilityLocalValidationError(ValueError):
+    """Retain a complete response when deterministic local checks find a repairable issue."""
+
+    def __init__(self, issues, assertions, receipt):
+        super().__init__("VISIBILITY_LOCAL_VALIDATION_FAILED")
+        self.issues = issues
+        self.assertions = assertions
+        self.receipt = receipt
+
+
 def run_agent(
     archive, visibility, transport, out, limits, focus=None, review_options=None, prior_review=(),
-    *, review_feedback=None, review_sources=(),
+    *, review_feedback=None, review_sources=(), prior_explicit_reads=(),
 ):
     label = visibility.cp.label
     profile = transport.execution
@@ -571,13 +606,16 @@ def run_agent(
     tools = VisibilitySourceTools(archive.pool, limits)
     tools.install(registry)
     transport.unit = label
+    session_path = out / "sessions" / f"{label}.jsonl"
     with Session(
-        out / "sessions" / f"{label}.jsonl",
+        session_path,
         session_id=visibility.cp.checkpoint_id,
         metadata={
             "scope": "RETROSPECTIVE_FULL_COURSE",
             "policy_version": POLICY_VERSION,
+            "source_deidentification": "FHIR_SOURCE_IMPORT_BEFORE_EPISODE_DISCOVERY",
         },
+        resume=session_path.is_file(),
     ) as session:
         agent = Agent(
             session=session,
@@ -614,16 +652,31 @@ def run_agent(
     if assertions is None:
         raise ValueError("VISIBILITY_AGENT_INCOMPLETE_FINAL:" + result.stop)
 
-    missing = unread_required_sources(payload, tools.coverage)
-    if missing:
-        raise ValueError("VISIBILITY_REQUIRED_SOURCE_PAGES_UNREAD:" + ",".join(missing))
-    return assertions, {
+    effective_reads = [*prior_explicit_reads, *tools.coverage]
+    receipt = {
         "source_coverage": payload["source_coverage"],
         "explicit_reads": tools.coverage,
+        "prior_explicit_reads": list(prior_explicit_reads),
+        "effective_explicit_reads": effective_reads,
         "input_sha256": digest(payload),
         "stop": result.stop,
         **({"final_explanatory_note_present": True} if "note" in result.final else {}),
     }
+    missing = unread_required_sources(payload, effective_reads)
+    if missing:
+        raise VisibilityLocalValidationError(
+            [
+                {
+                    "operation": "READ_SOURCE",
+                    "source_handle": handle,
+                    "reason": "VISIBILITY_REQUIRED_SOURCE_PAGES_UNREAD",
+                }
+                for handle in missing
+            ],
+            assertions,
+            {**receipt, "missing_required_sources": missing},
+        )
+    return assertions, receipt
 
 
 def run_case(
@@ -695,6 +748,11 @@ def run_case(
         elif transport is not None:
             print(label, "Boyu visibility", flush=True)
 
+            repair_failed = False
+            run_succeeded = False
+            local_issues = []
+            assertions = None
+            run_receipt = None
             try:
                 assertions, run_receipt = run_agent(
                     archive,
@@ -708,7 +766,35 @@ def run_case(
                     **({"review_feedback": review_feedback} if review_feedback else {}),
                     **({"review_sources": review_sources} if review_sources else {}),
                 )
-
+                state, memory = visibility.materialize(
+                    assertions,
+                    allowed_target_refs=review_options,
+                    required_selection_handles=required_selections,
+                    supplemental_selection_handles=supplemental,
+                )
+                local_issues = [
+                    {**row, "operation": "SELECT_SOURCE"}
+                    for row in state.get("source_selection_issues", [])
+                ] + [
+                    {
+                        "assertion_index": row.get("assertion_index"),
+                        "operation": (row.get("assertion") or {}).get("operation"),
+                        "source_handle": (row.get("assertion") or {}).get("source_handle"),
+                        "evidence": row.get("evidence"),
+                        "reason": row.get("reason"),
+                    }
+                    for row in state["assertions"]
+                    if row.get("application") in {"REJECTED", "CONFLICT"}
+                ]
+                run_succeeded = True
+            except VisibilityLocalValidationError as exc:
+                assertions, run_receipt, local_issues = exc.assertions, exc.receipt, exc.issues
+                state, memory = visibility.materialize(
+                    [],
+                    required_selection_handles=required_selections,
+                    supplemental_selection_handles=supplemental,
+                )
+                run_succeeded = True
             except (RuntimeError, ValueError) as exc:
                 agent_receipt = {
                     "status": "FAILED_DEFAULTS_RETAINED",
@@ -726,23 +812,108 @@ def run_case(
                     agent_receipt["status"] = (
                         "FAILED_REVIEW_CANDIDATES_HELD"
                     )
+            if run_succeeded:
+                save_json(research / label / "agent-assertions-01.json", {
+                    "assertions": assertions,
+                    "receipt": run_receipt,
+                }, immutable=True)
 
-            else:
-                state, memory = visibility.materialize(
-                    assertions,
-                    allowed_target_refs=review_options,
-                    required_selection_handles=required_selections,
-                    supplemental_selection_handles=supplemental,
+            if local_issues:
+                feedback = (
+                    "程序对本次提交进行了局部核验，以下条目被拒绝、存在冲突或尚未完成必读来源页。"
+                    "只修复列出的条目，保持其余有效判断和原文范围不变。依据许可原文与核验原因修正"
+                    "逐字引文、范围、支持关系、来源读取或提交结构；若原文不支持，撤回该条目。"
+                    "不要扩大范围或新增临床判断。请返回本 CP 完整的 final.assertions。\n"
+                    + json.dumps(local_issues, ensure_ascii=False, indent=2)
                 )
-
-                agent_receipt = {
-                    "status": (
-                        "COMPLETED_WITH_SELECTION_ISSUES"
-                        if state["source_selection_issues"]
-                        else "COMPLETED"
-                    ),
-                    **run_receipt,
+                repair_record = {
+                    "status": "STARTED",
+                    "feedback": feedback,
+                    "initial_validation": local_issues,
+                    "initial_assertions_sha256": digest(assertions),
                 }
+                try:
+                    repaired_assertions, repair_receipt = run_agent(
+                        archive, visibility, transport, out, limits,
+                        focus, review_options, prior_review,
+                        review_feedback=feedback,
+                        prior_explicit_reads=run_receipt.get(
+                            "effective_explicit_reads", run_receipt.get("explicit_reads", []),
+                        ),
+                    )
+                    save_json(research / label / "agent-assertions-02.json", {
+                        "assertions": repaired_assertions,
+                        "receipt": repair_receipt,
+                    }, immutable=True)
+                    repaired_state, repaired_memory = visibility.materialize(
+                        repaired_assertions,
+                        allowed_target_refs=review_options,
+                        required_selection_handles=required_selections,
+                        supplemental_selection_handles=supplemental,
+                    )
+                    repaired_issues = [
+                        {**row, "operation": "SELECT_SOURCE"}
+                        for row in repaired_state.get("source_selection_issues", [])
+                    ] + [
+                        {
+                            "assertion_index": row.get("assertion_index"),
+                            "operation": (row.get("assertion") or {}).get("operation"),
+                            "source_handle": (row.get("assertion") or {}).get("source_handle"),
+                            "evidence": row.get("evidence"),
+                            "reason": row.get("reason"),
+                        }
+                        for row in repaired_state["assertions"]
+                        if row.get("application") in {"REJECTED", "CONFLICT"}
+                    ]
+                    repair_record.update(
+                        status="REPAIRED" if not repaired_issues else "ISSUES_REMAIN",
+                        response_receipt=repair_receipt,
+                        repaired_assertions_sha256=digest(repaired_assertions),
+                        remaining_issues=repaired_issues,
+                    )
+                    assertions, run_receipt = repaired_assertions, repair_receipt
+                    state, memory = repaired_state, repaired_memory
+                except VisibilityLocalValidationError as exc:
+                    save_json(research / label / "agent-assertions-02.json", {
+                        "assertions": exc.assertions,
+                        "receipt": exc.receipt,
+                    }, immutable=True)
+                    repair_failed = True
+                    repair_record.update(
+                        status="ISSUES_REMAIN",
+                        response_receipt=exc.receipt,
+                        repaired_assertions_sha256=digest(exc.assertions),
+                        remaining_issues=exc.issues,
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    repair_failed = True
+                    repair_record.update(
+                        status="REPAIR_FAILED",
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                        traceback=traceback.format_exc(),
+                    )
+                save_json(research / label / "automatic-repair.json", repair_record, immutable=True)
+
+            if run_succeeded:
+                if repair_failed:
+                    agent_receipt = {
+                        "status": "FAILED_REVIEW_CANDIDATES_HELD"
+                        if required_selections else "FAILED_DEFAULTS_RETAINED",
+                        "automatic_repair": "FAILED",
+                    }
+                else:
+                    remaining_issues = [
+                        *state.get("source_selection_issues", []),
+                        *[
+                            row for row in state.get("assertions", [])
+                            if row.get("application") in {"REJECTED", "CONFLICT"}
+                        ],
+                    ]
+                    agent_receipt = {
+                        "status": "COMPLETED_WITH_SELECTION_ISSUES" if remaining_issues else "COMPLETED",
+                        **run_receipt,
+                    }
 
         state["agent"] = {
             "review_mode": review_mode,

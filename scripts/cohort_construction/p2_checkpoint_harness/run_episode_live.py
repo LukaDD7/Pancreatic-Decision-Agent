@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+from datetime import timedelta
 from tempfile import mkdtemp
 import traceback
 
@@ -22,12 +24,103 @@ from pancreatic_agent.episode_construction.live import (
     prepare_sources, save_json, usage_totals,
 )
 from pancreatic_agent.episode_construction.binding import SourceBinding
+from pancreatic_agent.episode_construction.evidence_visibility import clock_window
 from pancreatic_agent.episode_construction.registry import REPO_ROOT
+from pancreatic_agent.episode_construction.runtime import digest
 from pancreatic_agent.sequential.model_gateway import OpenAISDKAdapter,UnifiedModelGateway
 from pancreatic_agent.sequential.persistence import RunRepository,ArtifactRepository
 from scripts.cohort_construction.model_api import load_boyu_settings, read_env_file
 
 ALIASES=['SCALE-08','SCALE-07','SCALE-02']
+GENERAL_QUESTION = (
+    "围绕患者的根治性切除管理目标，根据截至当前时点已获得的临床信息及此前决策历史，"
+    "重新评估患者当前状态，并确定现阶段合理的管理方向、行动及后续条件。"
+)
+
+
+def observation_scope(sources, alias):
+    dates = []
+    for source in sources:
+        for clock in source.clocks:
+            value = clock.get("original_value_as_permitted") or clock.get("parsed_value")
+            if window := clock_window(value):
+                dates.extend((window.start.date(), window.end.date()))
+    if not dates:
+        return None
+    return {
+        "observation_id": f"{alias}-delivery-span",
+        "start": (min(dates) - timedelta(days=1)).isoformat(),
+        "end": (max(dates) + timedelta(days=1)).isoformat(),
+    }
+
+
+def freeze_general_user_inputs(episode_path, construction_path, output_path, episode_sha256):
+    from scripts.cohort_construction.natural_decision_probe.batch import continuous_inputs
+    from scripts.cohort_construction.natural_decision_probe.runner import _check_turns
+
+    turns, scope = continuous_inputs(
+        episode_path,
+        construction_path,
+        expected=episode_sha256,
+        general_question=GENERAL_QUESTION,
+    )
+    _check_turns(turns, scope, sequential=True, require_review_clear=False)
+    if not turns or any(
+        json.loads(turn["user"]).get("decision_question") != GENERAL_QUESTION
+        for turn in turns
+    ):
+        raise ValueError("FROZEN_USER_GENERAL_QUESTION_MISMATCH")
+    save_json(output_path, {
+        "classification": "FROZEN_DOWNSTREAM_USER_INPUT_NOT_EXECUTED",
+        "decision_model_called": False,
+        "general_question": GENERAL_QUESTION,
+        "episode": str(episode_path),
+        "episode_sha256": episode_sha256,
+        "turns": turns,
+        "scope": scope,
+    }, immutable=True)
+    return turns, scope
+
+
+def write_pre_run_freeze(output, case, profile, model):
+    from pancreatic_agent.episode_construction.live import LIVE_SYSTEM_PROMPT
+    from pancreatic_agent.episode_construction.visibility_live import SYSTEM_PROMPT
+
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True,
+    ).strip()
+    tree = subprocess.check_output(
+        ["git", "ls-tree", "-r", "-z", "HEAD"], cwd=REPO_ROOT,
+    )
+    status = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
+        cwd=REPO_ROOT, text=True,
+    )
+    if status:
+        raise ValueError("E2E_CODE_WORKTREE_NOT_FROZEN")
+    run_config = json.loads((output / "run_configs" / f"{case.config_hash}.json").read_text())
+    save_json(output / "pre-run-freeze.json", {
+        "execution_commit": commit,
+        "git_tree_sha256": hashlib.sha256(tree).hexdigest(),
+        "patient_alias": case.alias,
+        "model": model,
+        "provider_profile": case.gateway.provider_profile,
+        "temperature": 0.7,
+        "delivery_file_sha256": case.ingress["delivery_file_sha256"],
+        "source_filter_sha256": case.ingress["source_filter_sha256"],
+        "run_config_sha256": digest(run_config),
+        "skills": {
+            name: {
+                "skill_sha256": item["skill_sha256"],
+                "prompt_sha256": item["prompt_sha256"],
+            }
+            for name, item in case.configured_skills.items()
+        },
+        "construction_system_prompt_sha256": digest(LIVE_SYSTEM_PROMPT),
+        "visibility_system_prompt_sha256": digest(SYSTEM_PROMPT),
+        "visibility_execution": profile.run_config(wait_for_provider_after_send=True),
+        "decision_model_called": False,
+    }, immutable=True)
 
 
 def selection_basis(output: Path, selection_file: Path | None = None):
@@ -116,18 +209,85 @@ def run_development(args):
                 reuse_from=args.reuse_from, rerun_from=args.rerun_from, runner=runner,
             )
             stack.callback(case.harness.close)
+            if args.e2e:
+                scope = observation_scope(sources, alias)
+                if scope is None:
+                    raise ValueError("E2E_OBSERVATION_SCOPE_UNAVAILABLE_FROM_DELIVERED_CLOCKS")
+                save_json(output / "observation-scope.json", scope, immutable=True)
+                write_pre_run_freeze(output, case, profile, model)
             result = case.run(
-                stop_after=args.stop_after, semantic_construction=args.semantic_construction,
+                stop_after=args.stop_after,
+                semantic_construction=args.semantic_construction or args.e2e,
                 frozen_discovery_from=args.frozen_discovery_from,
             )
+            if args.e2e:
+                from pancreatic_agent.episode_construction import visibility_live
+
+                visibility_output = output / "visibility"
+                visibility_args = [
+                    "--archive", str(output), "--output", str(visibility_output),
+                    "--observation-scope", str(output / "observation-scope.json"),
+                    "--execute", "--model", model,
+                ]
+                for flag, value in (
+                    ("--context-window", args.context_window),
+                    ("--max-output-tokens", args.max_output_tokens),
+                    ("--timeout-seconds", args.timeout_seconds),
+                    ("--http-max-attempts", args.http_max_attempts),
+                    ("--max-steps-per-turn", args.max_steps_per_turn),
+                    ("--warn-case-requests", args.case_request_cap),
+                    ("--warn-case-tokens", args.case_token_cap),
+                    ("--budget-config", args.budget_config),
+                ):
+                    if value is not None:
+                        visibility_args.extend((flag, str(value)))
+                print(alias, "visibility started", flush=True)
+                visibility_status = visibility_live.main(visibility_args)
+                visibility_runs = tuple(visibility_output.iterdir()) if visibility_output.exists() else ()
+                visibility_run = visibility_runs[0] if len(visibility_runs) == 1 else None
+                episode_path = visibility_run / "research" / "episode.json" if visibility_run else None
+                frozen_input_path = output / "frozen-user-inputs.json"
+                freeze_error = None
+                turns = []
+                if episode_path is not None and episode_path.is_file():
+                    episode_sha = hashlib.sha256(episode_path.read_bytes()).hexdigest()
+                    try:
+                        turns, _ = freeze_general_user_inputs(
+                            episode_path, output, frozen_input_path, episode_sha,
+                        )
+                    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                        freeze_error = {"error_type": type(exc).__name__, "error": str(exc)}
+                complete = bool(
+                    visibility_status == 0 and episode_path is not None and episode_path.is_file()
+                    and frozen_input_path.is_file()
+                )
+                save_json(output / "e2e-result.json", {
+                    "status": "COMPLETED" if complete else "INCOMPLETE",
+                    "patient_alias": alias,
+                    "model": model,
+                    "construction_run": str(output),
+                    "visibility_run": str(visibility_run) if visibility_run else None,
+                    "visibility_exit_code": visibility_status,
+                    "episode": str(episode_path) if episode_path and episode_path.is_file() else None,
+                    "frozen_user_inputs": str(frozen_input_path) if frozen_input_path.is_file() else None,
+                    "frozen_user_turn_count": len(turns),
+                    "freeze_error": freeze_error,
+                    "decision_model_called": False,
+                }, immutable=True)
             print(alias, "COMPLETED", result["completed_through"], flush=True)
-            return 0
+            return 0 if not args.e2e or complete else 2
         except (Exception, KeyboardInterrupt) as exc:
             usage = case.usage(include_cost=True) if case else usage_totals(repository, include_cost=True)
             save_json(output / "failure.json", {
                 "run_id": case.run_id if case else None, "error_type": type(exc).__name__,
                 "error": str(exc), "traceback": traceback.format_exc(), "usage": usage,
             })
+            if args.e2e and not (output / "e2e-result.json").exists():
+                save_json(output / "e2e-result.json", {
+                    "status": "FAILED", "patient_alias": alias, "model": model,
+                    "error_type": type(exc).__name__, "error": str(exc),
+                    "decision_model_called": False,
+                })
             if case and case.result:
                 save_json(output / "partial_result.json", {
                     key: value for key, value in case.result.items() if key != "model_inputs"
@@ -150,6 +310,8 @@ def main(argv=None):
     parser.add_argument("--enable-transition", action="store_true", help="Include Transition analysis")
     parser.add_argument("--semantic-construction", action="store_true",
                         help="Build and review decision opportunities directly from Discovery")
+    parser.add_argument("--e2e", action="store_true",
+                        help="Run Discovery through frozen general-question User inputs autonomously")
     parser.add_argument("--reuse-from", type=Path, help="Read compatible completed stages from this development experiment")
     parser.add_argument("--frozen-discovery-from", type=Path,
                         help="Bind a completed Discovery archive as input to --semantic-construction")
@@ -182,6 +344,11 @@ def main(argv=None):
             or args.stop_after not in {None, "discovery"}
         ):
             parser.error("--frozen-discovery-from requires --semantic-construction and a standalone experiment")
+        if args.e2e and (
+            args.stop_after or args.reuse_from or args.rerun_from or args.frozen_discovery_from
+            or args.resume or args.selection_file or args.pilot_authorization_file
+        ):
+            parser.error("--e2e requires a fresh single-case run without reuse, replay, or stop points")
         if args.package is None:
             package = os.environ.get("PDAC_EPISODE_PACKAGE") or read_env_file(
                 REPO_ROOT / ".env.local"
@@ -196,7 +363,7 @@ def main(argv=None):
         parser.error("--package is required for the historical Pilot")
     if args.stop_after is not None and args.stop_after not in PILOT_STOP_STAGES:
         parser.error("Unsupported historical Pilot stop stage")
-    if args.enable_transition or args.semantic_construction or any(value is not None for value in (
+    if args.enable_transition or args.semantic_construction or args.e2e or any(value is not None for value in (
         args.model, args.context_window, args.max_output_tokens, args.timeout_seconds,
         args.max_steps_per_turn, args.http_max_attempts, args.case_token_cap, args.case_request_cap,
         args.reuse_from, args.rerun_from, args.frozen_discovery_from,

@@ -2,6 +2,43 @@
 
 当前开发路径是 Clinical Event Discovery → CP Construction V6 → Evidence Visibility Reconstruction → Runtime Episode Materialization。已完成的 V6 归档从证据可见性阶段接续。临床时点和释出的证据是 `DEVELOPMENT_PROVISIONAL`。独立临床审核、正式历史回放及医生 Reference 仍由研究方案处理。[验证协议](../../EPISODE_HARNESS_VALIDATION_PROTOCOL.md)
 
+## 自主 E2E 正式开发入口
+
+新单例通过同一入口从授权交付资料运行来源过滤、Discovery、Construction V6、其原有自动 Repair、Visibility、Episode 物化及冻结下游 User 输入。运行前入口在本地记录提交、代码树、交付包、过滤清单、Skill、Prompt 和配置摘要。每个 E2E 命令创建新目录，不读取旧模型阶段结果；运行结束后可另行开展只读开发核对。该入口不调用 Decision Model。
+
+```bash
+PYTHONPATH="$PWD" .venv/bin/python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_live \
+  --patient SCALE-01 --model kimi-k3.1-pro \
+  --output "$PWD/private/episode-harness-e2e" --e2e
+```
+
+输出根目录下的患者运行目录包含 `source-filter.json`、`pre-run-freeze.json`、Construction 原始请求与回复、Construction Repair 记录、Visibility 子目录、`research/episode.json` 和 `frozen-user-inputs.json`。冻结的每条 User 使用统一 General Question。运行期间若发现局部 Visibility 断言或来源选择校验问题，原 Visibility Agent 会收到具体程序反馈并在同一会话中修复，初始和修复提交均保留。
+
+VS Code 可将以下配置放入 `.vscode/launch.json` 后从 Run and Debug 启动。断点可设在 `run_development`、`LiveCase.run_semantic_construction`、`visibility_live.run_agent` 或 `episode_materialization.materialize_episode`。
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "PDAC Episode Harness E2E",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.cohort_construction.p2_checkpoint_harness.run_episode_live",
+      "args": [
+        "--patient", "SCALE-01",
+        "--model", "kimi-k3.1-pro",
+        "--output", "${workspaceFolder}/private/episode-harness-e2e",
+        "--e2e"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env.local",
+      "console": "integratedTerminal"
+    }
+  ]
+}
+```
+
 ## Evidence Visibility v0.3 与 Episode 物化
 
 `visibility_live` 读取已完成的 V6 归档，核对患者身份、来源清单、脱敏回执、引文绑定和归档版本。对每个 CP 的完整原始来源池计算 `AVAILABLE`、`UNAVAILABLE`、`UNRESOLVED`。Agent 围绕 CP 锚点、同期混合决策文书和晚报客观检查复核候选证据。程序按独立观察时间范围物化可排序 CP 的环境，每次运行写入新目录。[临床工作流程先验](../../docs/episode-v1.2/evidence-visibility-clinical-prior.md)

@@ -5,6 +5,50 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "EP12-INGRESS-001",
+      "problem": "Independent consent forms and unrelated administrative consent documents entered the research source pool because no deterministic metadata filter existed before Discovery.",
+      "first_observed_stage": "authorized_delivery_ingress",
+      "root_cause_layer": "pre_discovery_research_source_selection",
+      "implementation": "Filter only on imported clinical_source_type and source_title metadata before source binding. Preserve the authorized delivery and write a privacy-safe source-level exclusion manifest without scanning clinical bodies.",
+      "positive_control": "Standalone consent summary, operative consent form, biospecimen consent, and unrelated administrative consent are excluded with per-source reasons.",
+      "negative_control": "Clinical progress notes mentioning consent, patient preference or treatment refusal, imaging, laboratory and pathology sources remain available to Discovery.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ingress_filters_standalone_consent_by_metadata_and_keeps_clinical_note"
+      ]
+    },
+    {
+      "id": "EV-015",
+      "problem": "The current surgical decision recorded in a contemporaneous preoperative discussion was released as evidence when the Construction question embedded the planned operation, and Visibility did not contrast that current answer with an earlier conditional plan.",
+      "first_observed_stage": "SCALE-01_clean_run_visibility_review",
+      "root_cause_layer": "construction_question_semantics_and_question_relative_source_selection",
+      "real_counterexample": {
+        "case": "SCALE-01",
+        "source": "S0018",
+        "historical_artifact": "release-review-c62204ac8874.json",
+        "construction_questions": ["CP03 includes the formal operation arrangement and patient acceptance of risk", "CP04 presupposes scheduled surgery and no contraindication"]
+      },
+      "implementation": "Add bounded positive and negative question examples to the retained V6 Skill and Visibility Prompt. Keep same-time objective evidence releasable, withhold only the current target decision, and allow a plan established at an earlier decision point as history when the later question evaluates that plan.",
+      "positive_control": "A current preoperative discussion can retain objective findings while withholding its current operation decision. An already documented earlier conditional plan remains eligible as historical context at a later reassessment.",
+      "negative_control": "Do not withhold every source that mentions a surgical plan, and do not present the current discussion's new decision as an earlier plan.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan",
+        "tests/episode_construction/test_development_live.py::test_ev015_construction_skill_question_examples"
+      ]
+    },
+    {
+      "id": "EP12-E2E-001",
+      "problem": "The formal new-construction entry stopped after Construction and required private orchestration scripts, independent review files and a sealing step before producing final Episode and downstream User inputs.",
+      "first_observed_stage": "formal_episode_execution_entry",
+      "root_cause_layer": "missing_deterministic_stage_orchestration_in_existing_entry",
+      "implementation": "Connect fresh source import, Discovery, semantic Construction with its existing repair, autonomous Visibility, Episode materialization and frozen General Question inputs through the existing command entry. Independent post-run review is read-only and outside execution.",
+      "positive_control": "A fresh single-case `--e2e` run produces the source filter, complete stage artifacts, Episode and frozen User inputs without reading historical model results or invoking a Decision model.",
+      "negative_control": "No reviewer status, PI signoff or Codex release file is needed to continue the run.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_freeze_general_user_inputs_uses_unified_question_without_decision_call",
+        "tests/episode_construction/test_development_visibility_profile.py::test_nsd_general_question_replaces_checkpoint_questions_only_in_frozen_user"
+      ]
+    },
+    {
       "id": "EP12-DISCOVERY-001",
       "problem": "Changing the Construction output budget invalidated the task cache and triggered Discovery again when the experiment required frozen propositions.",
       "first_observed_stage": "development_construction_archive_selection",

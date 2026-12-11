@@ -107,8 +107,7 @@ class ProviderCapacity:
 
     @property
     def temperature(self):
-        # Boyu's verified Kimi route rejects the shared zero-temperature setting.
-        return 0.6 if self.model == "kimi-k3.1-pro" and self.thinking == "disabled" else 0.0
+        return 0.7
 
     @classmethod
     def for_route(cls, adapter, model):
@@ -131,7 +130,6 @@ class EpisodeExecutionProfile:
     max_steps_per_turn: int | None
     provider_capacity: ProviderCapacity | None = None
     usage_warning_thresholds: dict[str, int | None] = field(default_factory=dict)
-    discovery_temperature: float | None = None
     max_turns_per_agent = 12
     max_tool_calls_per_step = 16
 
@@ -147,11 +145,6 @@ class EpisodeExecutionProfile:
             type(self.max_steps_per_turn) is not int or self.max_steps_per_turn < 1
         ):
             raise ValueError("INVALID_AGENT_STEP_CAP")
-        if self.discovery_temperature is not None and (
-            not self.development or type(self.discovery_temperature) not in {int, float}
-            or not 0 <= self.discovery_temperature <= 2
-        ):
-            raise ValueError("INVALID_DEVELOPMENT_DISCOVERY_TEMPERATURE")
         if self.development:
             if any(getattr(self.budget, key) is not None for key in CUMULATIVE_BUDGET_FIELDS):
                 raise ValueError("DEVELOPMENT_CUMULATIVE_CAPS_MUST_BE_UNSET")
@@ -183,7 +176,12 @@ class EpisodeExecutionProfile:
         timeout = overrides.pop("timeout_seconds", 1_800.0)
         attempts = overrides.pop("http_max_attempts", 4)
         steps = overrides.pop("max_steps_per_turn", None)
-        discovery_temperature = overrides.pop("discovery_temperature", None)
+        requested_temperature = overrides.pop("temperature", None)
+        legacy_discovery_temperature = overrides.pop("discovery_temperature", None)
+        if any(value is not None and value != 0.7 for value in (
+            requested_temperature, legacy_discovery_temperature,
+        )):
+            raise ValueError("EPISODE_HARNESS_TEMPERATURE_FIXED_AT_0_7")
         effective = overrides.pop("effective_request_tokens", capacity.context_tokens)
         output = overrides.pop("max_output_tokens", capacity.output_tokens)
         budget = EpisodeBudget(
@@ -191,7 +189,7 @@ class EpisodeExecutionProfile:
             effective_request_tokens=effective, max_output_tokens=output,
             development=True, **overrides,
         )
-        return cls("development", budget, timeout, attempts, steps, capacity, warnings, discovery_temperature)
+        return cls("development", budget, timeout, attempts, steps, capacity, warnings)
 
     @classmethod
     def for_production(cls, budget=DEFAULT_EPISODE_BUDGET, *, http_max_attempts=1):
@@ -212,7 +210,7 @@ class EpisodeExecutionProfile:
 
     @property
     def temperature(self):
-        return self.provider_capacity.temperature if self.provider_capacity else 0.0
+        return 0.7
 
     def validate_gateway(self, gateway, model):
         self.budget.validate_provider(gateway.provider_profile, model)
@@ -232,9 +230,7 @@ class EpisodeExecutionProfile:
             "request_input_token_limit": self.request_input_tokens,
             "request_output_policy": ("REMAINING_CONTEXT_UP_TO_CONFIGURED_MAX" if self.development
                                       else "FIXED_OUTPUT_RESERVATION"),
-            **({"temperature": self.temperature} if self.temperature else {}),
-            **({"discovery_temperature": self.discovery_temperature}
-               if self.discovery_temperature is not None else {}),
+            "temperature": self.temperature,
             "provider_capacity": asdict(self.provider_capacity) if self.provider_capacity else None,
             "timeout_seconds": self.timeout_seconds,
             "timeout_policy": ("CONNECT_ONLY_NO_LOCAL_READ_OR_ATTEMPT_DEADLINE"

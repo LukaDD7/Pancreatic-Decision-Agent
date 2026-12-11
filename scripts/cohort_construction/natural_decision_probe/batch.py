@@ -16,6 +16,10 @@ from .synthetic import controls
 
 MANIFEST = PROBE / "manifests" / "batch_manifest.json"
 DEPLOYMENTS = ("deepseek-v4-pro-0813", "z-ai/glm-5.3")
+GENERAL_QUESTION = (
+    "围绕患者的根治性切除管理目标，根据截至当前时点已获得的临床信息及此前决策历史，"
+    "重新评估患者当前状态，并确定现阶段合理的管理方向、行动及后续条件。"
+)
 CANDIDATES = {
     "gpt_handoff/A1/wide/SCALE-07/gpt-6.1-terra": (
         "PRIMARY", "原文有实质新增，所有候选 CP 入序，原文选择问题为零。", (),
@@ -45,6 +49,7 @@ def make_scope(origin, binding, turns):
 
 def continuous_inputs(
     episode_path, construction, *, expected=None, through_cp=None, corrections=None, split_runs=None,
+    general_question=None,
 ):
     """Freeze the licensed Episode dialogue, optionally through a single endpoint."""
     episode, snapshots, binding = load_episode(
@@ -87,8 +92,10 @@ def continuous_inputs(
             raise NeedsReview("CORRECTION_OUTSIDE_EPISODE")
         if any(entry["kind"] != "CLINICAL_CORRECTION" for entries in corrections.values() for entry in entries):
             raise NeedsReview("INVALID_CLINICAL_CORRECTION")
+    question = general_question or None
     turns = freeze_turns(snapshots, rulings=corrections,
-                         questions={snapshot.cp: snapshot.decision_question for snapshot in snapshots})
+                         questions={snapshot.cp: question or snapshot.decision_question
+                                    for snapshot in snapshots})
     scope = make_scope("REAL_DEVELOPMENT_REPLAY", {
         **binding, "authorization_basis": DEVELOPMENT_SCOPE, "append_only": True,
     }, turns)
