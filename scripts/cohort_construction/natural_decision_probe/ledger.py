@@ -18,6 +18,12 @@ RESULTS = PRIVATE / "episode-harness-results-20261209"
 GPT_ARCHIVE = PRIVATE / "GPT_A1_交接结果_20261209.zip"
 
 
+def _same_artifact(left, right):
+    if isinstance(left, Member) and isinstance(right, Member):
+        return left.root is right.root and left.at == right.at
+    return isinstance(left, Path) and isinstance(right, Path) and left.resolve() == right.resolve()
+
+
 def _table(name, verification):
     raw = (RESULTS / name).read_bytes()
     receipt = verification["totals"]["by_table"][name]
@@ -60,7 +66,7 @@ class Ledger:
     def path(self, locator):
         path, separator, member = locator.partition("!")
         if separator:
-            if (ROOT / path) != GPT_ARCHIVE or member not in self.archive_hashes:
+            if (ROOT / path).resolve() != GPT_ARCHIVE.resolve() or member not in self.archive_hashes:
                 raise NeedsReview("ZIP_MEMBER_NOT_IN_VERIFIED_INVENTORY")
             return Member(self.archive, member)
         return ROOT / path
@@ -140,8 +146,10 @@ class Ledger:
             if (
                 ledger_cp["episode_status"] != "PROVISIONAL_READY"
                 or int(ledger_cp["episode_order"]) != i
-                or str(self.path(ledger_cp["memory_receipt"])) != str(run / "memory" / f"{cp}.json")
-                or str(self.path(ledger_cp["visibility_state"])) != str(run / "research" / cp / "evidence-state.json")
+                or not _same_artifact(self.path(ledger_cp["memory_receipt"]), run / "memory" / f"{cp}.json")
+                or not _same_artifact(
+                    self.path(ledger_cp["visibility_state"]), run / "research" / cp / "evidence-state.json"
+                )
             ):
                 raise NeedsReview("CHECKPOINT_ARTIFACT_DISAGREES_WITH_LEDGER")
         expected_comparisons = {

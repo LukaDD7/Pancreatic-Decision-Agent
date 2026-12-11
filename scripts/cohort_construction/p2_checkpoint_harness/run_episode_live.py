@@ -116,7 +116,10 @@ def run_development(args):
                 reuse_from=args.reuse_from, rerun_from=args.rerun_from, runner=runner,
             )
             stack.callback(case.harness.close)
-            result = case.run(stop_after=args.stop_after)
+            result = case.run(
+                stop_after=args.stop_after, semantic_construction=args.semantic_construction,
+                frozen_discovery_from=args.frozen_discovery_from,
+            )
             print(alias, "COMPLETED", result["completed_through"], flush=True)
             return 0
         except (Exception, KeyboardInterrupt) as exc:
@@ -145,7 +148,11 @@ def main(argv=None):
                         help="Development by default. Production runs the historical Pilot.")
     add_development_options(parser)
     parser.add_argument("--enable-transition", action="store_true", help="Include Transition analysis")
+    parser.add_argument("--semantic-construction", action="store_true",
+                        help="Build and review decision opportunities directly from Discovery")
     parser.add_argument("--reuse-from", type=Path, help="Read compatible completed stages from this development experiment")
+    parser.add_argument("--frozen-discovery-from", type=Path,
+                        help="Bind a completed Discovery archive as input to --semantic-construction")
     stages = (*DEVELOPMENT_STAGES, "normalization")
     parser.add_argument("--rerun-from", choices=stages, help="Run this stage and all following stages afresh")
     parser.add_argument("--stop-after", choices=stages, help="Finish after this stage")
@@ -170,6 +177,11 @@ def main(argv=None):
             parser.error("--patient is required for Development")
         if args.resume or args.pilot_authorization_file or args.selection_file or args.protocol == "1.1":
             parser.error("Historical Pilot options cannot be combined with --patient")
+        if args.frozen_discovery_from is not None and (
+            not args.semantic_construction or args.reuse_from or args.rerun_from
+            or args.stop_after not in {None, "discovery"}
+        ):
+            parser.error("--frozen-discovery-from requires --semantic-construction and a standalone experiment")
         if args.package is None:
             package = os.environ.get("PDAC_EPISODE_PACKAGE") or read_env_file(
                 REPO_ROOT / ".env.local"
@@ -184,10 +196,10 @@ def main(argv=None):
         parser.error("--package is required for the historical Pilot")
     if args.stop_after is not None and args.stop_after not in PILOT_STOP_STAGES:
         parser.error("Unsupported historical Pilot stop stage")
-    if args.enable_transition or any(value is not None for value in (
+    if args.enable_transition or args.semantic_construction or any(value is not None for value in (
         args.model, args.context_window, args.max_output_tokens, args.timeout_seconds,
         args.max_steps_per_turn, args.http_max_attempts, args.case_token_cap, args.case_request_cap,
-        args.reuse_from, args.rerun_from,
+        args.reuse_from, args.rerun_from, args.frozen_discovery_from,
     )):
         parser.error("Development options require --patient")
     return run_pilot(args)

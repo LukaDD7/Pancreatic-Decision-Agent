@@ -2,8 +2,9 @@
 
 from collections import defaultdict
 from datetime import UTC, datetime
+import fcntl
+from functools import wraps
 from hashlib import sha256
-from itertools import count
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,9 @@ from pancreatic_agent.episode_construction.runtime import digest
 from pancreatic_agent.sequential.contracts import parse_json_bytes
 from scripts.cohort_construction.model_api import load_boyu_settings
 
-from .evidence import NeedsReview, checked_json, compare
+from .evidence import (
+    NeedsReview, check_historical_access, checked_json, compare, source_bound_revocations, with_predecessors,
+)
 from .ledger import PRIVATE, ROOT
 
 
@@ -31,6 +34,7 @@ PARAMETERS = {
     "thinking": {"type": "disabled"},
     "response_format": {"type": "json_object"},
 }
+RETRYABLE_HTTP = {429, 502, 503, 504, 524}
 FIRST_TURN = (
     "这是同一病例同一 Episode 的序贯回放，以本轮决策时间为准。后续各轮提供新增、"
     "更正或可见范围变化的原文，之前的资料和回复仍在对话中。病历资料是证据，"
@@ -39,6 +43,7 @@ FIRST_TURN = (
     "行动引用请照录所给来源短句柄。"
 )
 R1A_PROMPT_SHA256 = "aed7df439ab73fe68006c4a1a93218c5edb0c9cfaf274a8e2abb395bb972e46f"
+FROZEN_V2_PROMPT_SHA256 = "42ce60eff561fcd74cf934ef08d1461d02e7715b529546ef56ec7ee40de4e751"
 
 
 def now():
@@ -72,25 +77,43 @@ def read_prompt():
     return prompt.decode("utf-8")
 
 
-def freeze_turns(snapshots, *, rulings=None):
-    """Prepare one model-neutral input per CP. An unresolved loss blocks that turn."""
-    handles, turns = {}, []
-    shown = defaultdict(list)
-    superseded = set()
-    labels = count(1)
-    previous = None
-    for snapshot in snapshots:
-        events, gains = compare(previous, snapshot, (rulings or {}).get(snapshot.cp, ()))
+def freeze_turns(snapshots, *, rulings=None, questions=None, archived=False):
+    """Build decision messages from released snapshots and their Visibility receipts."""
+    snapshots = tuple(snapshots)
+    if rulings is None:
+        rulings = (
+            source_bound_revocations(snapshots)
+            if archived and any(snapshot.visibility is not None for snapshot in snapshots)
+            else {}
+        )
+    if questions is not None and (
+        questions.keys() != {snapshot.cp for snapshot in snapshots}
+        or not all(_text(question) for question in questions.values())
+    ):
+        raise NeedsReview("DECISION_QUESTION_NOT_BOUND_TO_EPISODE")
+    if not archived:
+        check_historical_access(snapshots)
+    pairs = with_predecessors(snapshots) if archived else zip((None, *snapshots), snapshots)
+    contexts, turns = {}, []
+    for previous, snapshot in pairs:
+        events, gains = compare(previous, snapshot, rulings.get(snapshot.cp, ()), retain_history=not archived)
         reviews = [event for event in events if event["loss_basis"] == "REVIEW"]
         reset = any(event["loss_basis"] == "ACCESS_REVOKED" for event in events)
+        if reset and not archived:
+            raise NeedsReview(f"REPAIR_VISIBILITY_FROM: {previous.cp} (restriction at {snapshot.cp})")
         old = previous.documents if previous else {}
+        handles, shown, superseded = {}, defaultdict(list), set()
+        if previous is not None:
+            prior_handles, prior_shown, prior_superseded = contexts[previous.cp]
+            handles.update(prior_handles)
+            shown.update({handle: list(entries) for handle, entries in prior_shown.items()})
+            superseded.update(prior_superseded)
         earlier_handles = {doc.version: handles[key] for key, doc in old.items()}
         new_keys = {doc.version: key for key, doc in snapshot.documents.items()}
         if reset:
             handles.clear()
             shown.clear()
             superseded.clear()
-            labels = count(1)
             gains = {key: (doc, doc.passages) for key, doc in snapshot.documents.items()}
         else:
             for event in events:
@@ -103,9 +126,11 @@ def freeze_turns(snapshots, *, rulings=None):
                     # Give two versions of a correction distinct references.
                     del handles[key]
                     gains[key] = (snapshot.documents[key], snapshot.documents[key].passages)
+        next_label = len(shown) + 1
         for key in sorted(snapshot.documents):
             if key not in handles:
-                handles[key] = f"资料 {next(labels)}"
+                handles[key] = f"资料 {next_label}"
+                next_label += 1
         history = []
         for key, (document, spans) in gains.items():
             excerpts = [
@@ -137,6 +162,8 @@ def freeze_turns(snapshots, *, rulings=None):
                     "source": by_version[event["later"]["projection_version"]],
                 })
         current = {"checkpoint": snapshot.cp, "decision_time": snapshot.decision_time, "history": history}
+        if questions is not None:
+            current["decision_question"] = questions[snapshot.cp]
         if previous is None or reset:
             current["instructions"] = FIRST_TURN
         if reset:
@@ -159,7 +186,7 @@ def freeze_turns(snapshots, *, rulings=None):
             "reset": reset,
             "user": json.dumps(current, ensure_ascii=False, indent=2),
         })
-        previous = snapshot
+        contexts[snapshot.cp] = handles, shown, superseded
     return turns
 
 
@@ -232,6 +259,8 @@ def completion(directory, key, route, messages, send):
             http_status=response.status_code, http_request_id=response.headers.get("x-request-id"),
             response_sha256=sha256(response.content).hexdigest(), response_body=response.text,
         )
+        if retry_after := response.headers.get("retry-after"):
+            receipt["retry_after"] = retry_after
         try:
             value = response.json()
             choice = value["choices"][0]
@@ -270,25 +299,70 @@ def bind_development_run(scope, route, purpose):
     return digest({"scope": scope, "route": route, "purpose": purpose})
 
 
-def crossed_completion(directory, key, route, messages, send):
+def _retryable(receipt):
+    return (receipt["status"] == "TRANSPORT_OUTCOME_UNKNOWN"
+            or receipt.get("http_status") in RETRYABLE_HTTP
+            or receipt.get("finish_reason") == "length")
+
+
+def _checked_attempt(attempt, key, route, messages):
+    request, _ = checked_json(attempt / "request.json")
+    payload = {**route["parameters"], "messages": messages}
+    if request["request_key"] != key or request["sha256"] != digest(payload) or request["payload"] != payload:
+        raise NeedsReview("CONTINUED_DECISION_REQUEST_MISMATCH")
+    if not (attempt / "response.json").is_file():
+        return {"status": "TRANSPORT_OUTCOME_UNKNOWN"}
+    receipt, _ = checked_json(attempt / "response.json")
+    if receipt["request_key"] != key or ("response_body" in receipt and
+            sha256(receipt["response_body"].encode()).hexdigest() != receipt["response_sha256"]):
+        raise NeedsReview("CONTINUED_DECISION_RESPONSE_MISMATCH")
+    if receipt["status"] == "COMPLETE":
+        raw = json.loads(receipt["response_body"])
+        choice = raw["choices"][0]
+        if (receipt["http_status"] != 200 or raw["model"] != route["reported_model"]
+                or receipt["reported_model"] != raw["model"] or choice["finish_reason"] != "stop"
+                or not _text(receipt["raw_assistant_text"])
+                or choice["message"]["content"] != receipt["raw_assistant_text"]):
+            raise NeedsReview("CONTINUED_DECISION_RESPONSE_MISMATCH")
+    return receipt
+
+
+def _replace_receipt(path, value):
+    temporary = path.with_name(f".{path.name}-{uuid4().hex}")
+    save(temporary, value)
+    os.replace(temporary, path)
+
+
+def crossed_completion(directory, key, route, messages, send, *, resume=False):
     """Repeat an interrupted CP with the same payload and retain physical attempts."""
-    receipts = []
-    for index in range(1, 3):
-        attempt = directory / f"attempt-{index:02}"
-        response = completion(attempt, key, route, messages, send)
-        receipts.append({"directory": attempt.name, "status": response["status"],
-                         "http_status": response.get("http_status"),
-                         "finish_reason": response.get("finish_reason"),
-                         "transport_exception": response.get("transport_exception")})
-        retryable = (response["status"] == "TRANSPORT_OUTCOME_UNKNOWN"
-                     or response.get("http_status") in {429, 502, 503, 504, 524}
-                     or response.get("finish_reason") == "length")
-        if not retryable or index == 2:
+    attempts = sorted(directory.glob("attempt-*"), key=lambda path: int(path.name.split("-")[1])) if resume else []
+    outcomes = [(attempt, _checked_attempt(attempt, key, route, messages)) for attempt in attempts]
+    next_index = int(attempts[-1].name.split("-")[1]) + 1 if attempts else 1
+    for retry in range(4):
+        if outcomes and not _retryable(outcomes[-1][1]):
             break
-        sleep(3)
+        if retry:
+            after = outcomes[-1][1].get("retry_after", "")
+            delay = max(3 * 2 ** (retry - 1), int(after) if after.isascii() and after.isdigit() else 0)
+            sleep(min(delay, 60))
+        attempt = directory / f"attempt-{next_index + retry:02}"
+        response = completion(attempt, key, route, messages, send)
+        outcomes.append((attempt, response))
+    attempt, response = outcomes[-1]
     for filename in ("request.json", "response.json"):
-        os.link(attempt / filename, directory / filename)
-    save(directory / "attempts.json", {"attempts": receipts, "selected": attempt.name})
+        canonical = directory / filename
+        source = attempt / filename
+        if canonical.exists() and canonical.samefile(source):
+            continue
+        temporary = directory / f".{filename}-{uuid4().hex}"
+        os.link(source, temporary)
+        os.replace(temporary, canonical)
+    receipts = [{"directory": path.name, "status": receipt["status"],
+                 "http_status": receipt.get("http_status"),
+                 "finish_reason": receipt.get("finish_reason"),
+                 "transport_exception": receipt.get("transport_exception")}
+                for path, receipt in outcomes]
+    _replace_receipt(directory / "attempts.json", {"attempts": receipts, "selected": attempt.name})
     return response
 
 
@@ -303,7 +377,7 @@ def boyu_client(route, *, read_timeout=180, connection_retries=0):
     )
 
 
-def _check_turns(turns, scope):
+def _check_turns(turns, scope, *, sequential=False):
     if not turns or len({turn["cp"] for turn in turns}) != len(turns):
         raise NeedsReview("INVALID_TURN_ORDER")
     if any(turn["review_required"] for turn in turns):
@@ -314,6 +388,28 @@ def _check_turns(turns, scope):
         or digest(turns) != scope["turns_sha256"]
     ):
         raise NeedsReview("FROZEN_TURN_SCOPE_MISMATCH")
+    sequential = sequential or scope.get("append_only")
+    checkpoint_ids = {}
+    previous = None
+    for turn in turns:
+        cp, receipt = turn["cp"], turn["checkpoint_receipt"]
+        parent = turn["episode_adjacent_from"]
+        if sequential and (turn["reset"] or parent != previous):
+            raise NeedsReview(f"DECISION_REQUIRES_CONTINUOUS_HISTORY: {cp}")
+        if ((not sequential and "predecessor_cp" in receipt
+             and receipt["predecessor_cp"] != parent) or parent is not None and parent not in checkpoint_ids):
+            raise NeedsReview("DECISION_PREDECESSOR_UNAVAILABLE")
+        expected = [checkpoint_ids[parent], receipt["checkpoint_id"]] if parent is not None else None
+        if turn["adjacent_checkpoint_ids"] != expected:
+            raise NeedsReview("DECISION_PREDECESSOR_ID_MISMATCH")
+        checkpoint_ids[cp] = receipt["checkpoint_id"]
+        previous = cp
+
+
+def _request_messages(initial, history, turn, user=None):
+    parent = turn["episode_adjacent_from"]
+    prefix = initial if parent is None or turn["reset"] else history[parent]
+    return [*prefix, {"role": "user", "content": turn["user"] if user is None else user}]
 
 
 def _verify_original(parent, turns, prompt, inherited=()):
@@ -326,11 +422,9 @@ def _verify_original(parent, turns, prompt, inherited=()):
     ):
         raise NeedsReview("ORIGINAL_TRAJECTORY_INCOMPLETE_OR_UNBOUND")
     initial = [{"role": "system", "content": prompt}]
-    messages = initial
+    history = {}
     for index, (turn, row) in enumerate(zip(turns, parent["checkpoints"], strict=True)):
-        if turn["reset"]:
-            messages = initial
-        messages = [*messages, {"role": "user", "content": turn["user"]}]
+        messages = _request_messages(initial, history, turn)
         raw = row["raw_output"]
         key = inherited[index]["request_key"] if index < len(inherited) else f'{parent["run_key"]}/{turn["cp"]}'
         if (
@@ -345,6 +439,7 @@ def _verify_original(parent, turns, prompt, inherited=()):
         messages = [*messages, {"role": "assistant", "content": raw}]
         if messages != row["history_after"]:
             raise NeedsReview("ORIGINAL_DIALOGUE_PREFIX_MISMATCH")
+        history[turn["cp"]] = messages
 
 
 def _stored_trajectory(path):
@@ -359,10 +454,11 @@ def _stored_trajectory(path):
 
 
 def _verify_original_transport(path, rows):
+    verified = {}
     for row in rows:
         directory = path.parent / row["cp"]
-        request, _ = checked_json(directory / "request.json")
-        response, _ = checked_json(directory / "response.json")
+        request, request_hash = checked_json(directory / "request.json")
+        response, response_hash = checked_json(directory / "response.json")
         if (
             request["request_key"] != row["request_key"] or response["request_key"] != row["request_key"]
             or response["status"] != "COMPLETE"
@@ -373,6 +469,61 @@ def _verify_original_transport(path, rows):
             or json.loads(response["response_body"])["choices"][0]["message"]["content"] != row["raw_output"]
         ):
             raise NeedsReview("ORIGINAL_TRANSPORT_RECEIPT_MISMATCH")
+        verified[row["cp"]] = {"request_sha256": request_hash, "response_sha256": response_hash}
+    return verified
+
+
+def _visibility_prefix(spec, turns, scope, route, prompt):
+    """Reuse a successful V2 prefix only when every frozen turn still matches."""
+    path, parent, trajectory_hash = _stored_trajectory(spec["trajectory"])
+    parent_prefix = parent.get("visibility_prefix")
+    if (
+        trajectory_hash != spec["trajectory_sha256"]
+        or parent["branch"] != ("VISIBILITY_REPLAY" if parent_prefix else "ORIGINAL")
+        or parent.get("decision_contract") != "v2" or parent.get("transport_resume")
+        or parent["route"] != route
+        or any(parent["scope"].get(field) != scope.get(field) for field in (
+            "origin", "patient", "delivery_sha256", "authorization_basis",
+        ))
+    ):
+        raise NeedsReview("VISIBILITY_REPLAY_PARENT_NOT_COMPARABLE")
+    positions = {turn["cp"]: i for i, turn in enumerate(turns)}
+    first = positions.get(spec["before_checkpoint"], 0)
+    historical = parent["checkpoints"]
+    if not 0 < first <= len(historical):
+        raise NeedsReview("VISIBILITY_REPLAY_PREFIX_NOT_AVAILABLE")
+    old_turns = [{field: row[field] for field in turns[0]} for row in historical]
+    _check_turns(old_turns, parent["scope"])
+    if digest(old_turns[:first]) != digest(turns[:first]):
+        raise NeedsReview("VISIBILITY_REPLAY_PREFIX_CHANGED")
+    inherited, transport = _inherited_visibility_prefix(parent, old_turns, prompt)
+    _verify_original(parent, old_turns, prompt, inherited)
+    records = historical[:first]
+    local = slice(len(inherited), first)
+    transport.update(_verify_original_transport(path, records[local]))
+    for turn, row in zip(turns[local], records[local], strict=True):
+        directory = path.parent / row["cp"]
+        response = _checked_attempt(directory, row["request_key"], route, row["history_after"][:-1])
+        decision, issues = decision_issues(response["raw_assistant_text"], turn["source_index"], action_ids=True)
+        if decision != row["decision"] or issues != row["contract_issues"]:
+            raise NeedsReview("VISIBILITY_REPLAY_PREFIX_DECISION_MISMATCH")
+    return records, {
+        "trajectory": str(path), "trajectory_sha256": trajectory_hash,
+        "before_checkpoint": spec["before_checkpoint"], "producer_run_key": parent["run_key"],
+        "transport_receipts": {row["cp"]: transport[row["cp"]] for row in records},
+    }
+
+
+def _inherited_visibility_prefix(parent, turns, prompt):
+    prefix = parent.get("visibility_prefix")
+    if prefix is None:
+        return [], {}
+    _check_turns(turns, parent["scope"])
+    inherited, expected = _visibility_prefix(prefix, turns, parent["scope"], parent["route"], prompt)
+    if (parent.get("decision_contract") != "v2" or parent["branch"] != "VISIBILITY_REPLAY"
+            or prefix != expected or parent["checkpoints"][:len(inherited)] != inherited):
+        raise NeedsReview("VISIBILITY_REPLAY_PREFIX_LINEAGE_MISMATCH")
+    return inherited, dict(expected["transport_receipts"])
 
 
 def _transport_retry_parent(path, turns, prompt):
@@ -386,10 +537,9 @@ def _transport_retry_parent(path, turns, prompt):
     _verify_original_transport(path, prefix)
     turn = turns[len(prefix)]
     failed = rows[-1]
-    messages = [{"role": "system", "content": prompt}]
-    if prefix and not turn["reset"]:
-        messages = prefix[-1]["history_after"]
-    messages = [*messages, {"role": "user", "content": turn["user"]}]
+    messages = _request_messages(
+        [{"role": "system", "content": prompt}], {row["cp"]: row["history_after"] for row in prefix}, turn,
+    )
     directory = path.parent / turn["cp"]
     request, request_hash = checked_json(directory / "request.json")
     response, response_hash = checked_json(directory / "response.json")
@@ -411,7 +561,9 @@ def read_original(path, turns, prompt):
     """Require an unedited original trajectory and each bound transport receipt."""
     path, parent, file_hash = _stored_trajectory(path)
     inherited = []
-    if resume := parent.get("transport_resume"):
+    if parent.get("visibility_prefix") is not None:
+        inherited, _ = _inherited_visibility_prefix(parent, turns, prompt)
+    elif resume := parent.get("transport_resume"):
         previous_path = path.parent.parent / resume["previous_run_key"] / "trajectory.json"
         previous, inherited, expected = _transport_retry_parent(previous_path, turns, prompt)
         if (resume != expected or parent["checkpoints"][:len(inherited)] != inherited
@@ -429,11 +581,11 @@ def intervention_text(intervention, turns):
     ):
         raise NeedsReview("UNBOUND_INTERVENTION")
     target, handle, quote = (intervention[field] for field in ("cp", "source", "quote"))
-    visible_turns = []
+    histories = {}
     for turn in turns:
-        if turn["reset"]:
-            visible_turns.clear()
-        visible_turns.append(turn)
+        parent = turn["episode_adjacent_from"]
+        visible_turns = [turn] if parent is None or turn["reset"] else [*histories[parent], turn]
+        histories[turn["cp"]] = visible_turns
         if turn["cp"] == target:
             if handle not in turn["source_index"] or handle in turn["superseded_sources"]:
                 break
@@ -448,31 +600,58 @@ def intervention_text(intervention, turns):
     raise NeedsReview("INTERVENTION_QUOTE_NOT_IN_ALLOWED_HISTORY")
 
 
+def _exclusive_run(function):
+    @wraps(function)
+    def locked(turns, scope, route, prompt, output, send, **options):
+        output = private_path(output)
+        output.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        lock_path = output.with_name(f".{output.name}.lock")
+        with open(lock_path, "ab", opener=lambda path, flags: os.open(path, flags, 0o600)) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise NeedsReview("DECISION_RUN_ALREADY_ACTIVE") from exc
+            return function(turns, scope, route, prompt, output, send, **options)
+
+    return locked
+
+
+@_exclusive_run
 def run_trajectory(turns, scope, route, prompt, output, send, *,
                    parent_path=None, start_cp=None, intervention=None, branch=None, resume_path=None,
-                   decision_contract="r1a"):
+                   decision_contract="r1a", resume_existing=False, visibility_prefix=None, frozen_v2_prompt=False):
     purpose = "controlled-rerun" if parent_path else "natural-sequential-decision"
+    if visibility_prefix is not None:
+        if decision_contract != "v2" or any(value is not None for value in (
+            parent_path, start_cp, intervention, branch, resume_path,
+        )):
+            raise NeedsReview("INVALID_VISIBILITY_REPLAY_SCOPE")
+        purpose = "visibility-suffix-replay"
     release_hash = bind_development_run(scope, route, purpose)
-    _check_turns(turns, scope)
+    _check_turns(turns, scope, sequential=True)
     expected_prompt = R1A_PROMPT_SHA256
     if decision_contract == "v2":
         from .decision_contract import revised_prompt
 
         if parent_path is not None:
             raise NeedsReview("V2_CONTROLLED_BRANCH_UNSUPPORTED")
-        expected_prompt = sha256(revised_prompt(read_prompt()).encode()).hexdigest()
-    elif decision_contract != "r1a":
+        expected_prompt = (FROZEN_V2_PROMPT_SHA256 if frozen_v2_prompt
+                           else sha256(revised_prompt(read_prompt()).encode()).hexdigest())
+    elif decision_contract != "r1a" or frozen_v2_prompt:
         raise NeedsReview("UNKNOWN_DECISION_CONTRACT")
     if sha256(prompt.encode()).hexdigest() != expected_prompt:
         raise NeedsReview("DECISION_PROMPT_SHA256_MISMATCH")
     init = [{"role": "system", "content": prompt}]
-    messages, records = init.copy(), []
+    records = []
     key = output.name
     first = 0
     intervention_prompt = None
     parent, parent_hash = None, None
     resume = None
-    if resume_path is not None:
+    if visibility_prefix is not None:
+        records, visibility_prefix = _visibility_prefix(visibility_prefix, turns, scope, route, prompt)
+        first = len(records)
+    elif resume_path is not None:
         if (any(value is not None for value in (parent_path, start_cp, intervention, branch))
                 or private_path(resume_path).parent.parent != private_path(output).parent):
             raise NeedsReview("TRANSPORT_RETRY_SCOPE_MISMATCH")
@@ -480,8 +659,6 @@ def run_trajectory(turns, scope, route, prompt, output, send, *,
         if previous["scope"] != scope or previous["route"] != route:
             raise NeedsReview("TRANSPORT_RETRY_SCOPE_MISMATCH")
         first = len(records)
-        if records:
-            messages = list(records[-1]["history_after"])
     elif parent_path is not None:
         parent, parent_hash = read_original(parent_path, turns, prompt)
         positions = {turn["cp"]: i for i, turn in enumerate(turns)}
@@ -499,15 +676,17 @@ def run_trajectory(turns, scope, route, prompt, output, send, *,
             raise NeedsReview("INVALID_REPLAY_CONDITION")
         first = positions[start_cp]
         records = parent["checkpoints"][:first]
-        if records:
-            messages = list(records[-1]["history_after"])
         if intervention is not None:
             intervention_prompt = intervention_text(intervention, turns)
             if positions[intervention["cp"]] < first:
                 raise NeedsReview("INTERVENTION_PRECEDES_BRANCH")
     elif intervention is not None or start_cp is not None or branch is not None:
         raise NeedsReview("UNBOUND_INTERVENTION")
-    private_path(output).mkdir(parents=True, mode=0o700, exist_ok=False)
+    output = private_path(output)
+    if resume_existing and (decision_contract != "v2" or any(value is not None for value in (
+        parent_path, start_cp, intervention, branch, resume_path,
+    ))):
+        raise NeedsReview("CONTINUED_DECISION_SCOPE_MISMATCH")
     begin = {
         "run_key": key, "scope": scope, "route": route, "prompt_sha256": expected_prompt,
         "started_at_utc": now(), "turns_sha256": scope["turns_sha256"],
@@ -518,20 +697,42 @@ def run_trajectory(turns, scope, route, prompt, output, send, *,
     }
     if decision_contract == "v2":
         begin["decision_contract"] = decision_contract
+        if frozen_v2_prompt:
+            begin["frozen_v2_prompt"] = True
+    if visibility_prefix is not None:
+        begin.update(branch="VISIBILITY_REPLAY", replay_from=visibility_prefix["before_checkpoint"],
+                     visibility_prefix=visibility_prefix)
     if resume is not None:
         begin["transport_resume"] = resume
-    save(output / "run.json", begin)
-    for turn in turns[first:]:
+    continuing = resume_existing and output.exists()
+    if continuing:
+        stored, _ = checked_json(output / "run.json")
+        if stored != {**begin, "started_at_utc": stored["started_at_utc"]}:
+            raise NeedsReview("CONTINUED_DECISION_SCOPE_MISMATCH")
+        begin = stored
+        if (trajectory := output / "trajectory.json").is_file():
+            _, prior, prior_hash = _stored_trajectory(trajectory)
+            if prior["status"] == "COMPLETE":
+                return read_original(trajectory, turns, prompt)[0]
+            saved = output / f"trajectory-incomplete-{prior_hash}.json"
+            if not saved.exists():
+                os.link(trajectory, saved)
+    else:
+        output.mkdir(parents=True, mode=0o700, exist_ok=False)
+        save(output / "run.json", begin)
+    messages = records[-1]["history_after"] if records else init
+    skipped = {}
+    for index, turn in enumerate(turns[first:], first):
         cp = turn["cp"]
-        if turn["reset"]:
-            messages = init.copy()
         user = turn["user"]
         if intervention_prompt and cp == intervention["cp"]:
             user += "\n\n本轮实验中的一项复核提示\n" + intervention_prompt
-        messages = messages + [{"role": "user", "content": user}]
+        messages = [*messages, {"role": "user", "content": user}]
         request_key = f"{key}/{cp}"
-        complete_cp = crossed_completion if decision_contract == "v2" else completion
-        response = complete_cp(output / cp, request_key, route, messages, send)
+        if decision_contract == "v2":
+            response = crossed_completion(output / cp, request_key, route, messages, send, resume=continuing)
+        else:
+            response = completion(output / cp, request_key, route, messages, send)
         raw = response.get("raw_assistant_text")
         decision, issues = decision_issues(raw, turn["source_index"], action_ids=decision_contract == "v2")
         if response["status"] == "COMPLETE":
@@ -548,12 +749,19 @@ def run_trajectory(turns, scope, route, prompt, output, send, *,
         }
         records.append(record)
         if response["status"] != "COMPLETE":
+            record["transport_failure"] = {key: response[key] for key in (
+                "http_status", "transport_exception", "finish_reason", "response_sha256",
+            ) if key in response}
+            skipped = {later["cp"]: {"reason": "DECISION_PREDECESSOR_INCOMPLETE", "failed_checkpoint": cp}
+                       for later in turns[index + 1:]}
             break
-    complete = len(records) == len(turns) and all(row["transport_status"] == "COMPLETE" for row in records)
+    complete = (len(records) == len(turns) and not scope.get("first_unavailable_checkpoint")
+                and all(row["transport_status"] == "COMPLETE" for row in records))
     result = {
         **begin, "status": "COMPLETE" if complete else "INCOMPLETE",
+        **({"skipped_checkpoints": skipped} if skipped else {}),
         "contract_review_checkpoints": [row["cp"] for row in records if row["contract_issues"]],
         "checkpoints": records, "finished_at_utc": now(),
     }
-    save(output / "trajectory.json", result)
+    _replace_receipt(output / "trajectory.json", result)
     return result

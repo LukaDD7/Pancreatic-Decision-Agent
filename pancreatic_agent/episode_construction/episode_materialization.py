@@ -2,8 +2,10 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from graphlib import TopologicalSorter
 from itertools import pairwise
 
+from .construction_review import SEMANTIC_CONSTRUCTION
 from .evidence_visibility import CLINICAL_STATUS, Checkpoint, ClockWindow, clock_window
 from .runtime import digest
 
@@ -54,6 +56,11 @@ def decision_interval(checkpoint: Checkpoint):
     boundary = checkpoint.boundary
     if boundary is None:
         return None
+    if checkpoint.anchor_type is not None:
+        start = clock_window(checkpoint.window_start)
+        if start and start.relative_to(boundary) in {"BEFORE", "OVERLAP"}:
+            return ClockWindow(min(start.start, boundary.start), boundary.end, boundary.precision)
+        return boundary
     # A coarse V6 upper bound can follow the documentation of the decision by
     # a day or more. Expand the ordering envelope without assigning an instant.
     start = min(
@@ -96,15 +103,12 @@ def evidence_changes(earlier, later):
     }
 
 
-def materialize_episode(
-    scope, checkpoints, candidate_statuses, material, review_statuses
-):
-    """Index CP packages and compute only mechanical, time-ordered differences."""
+def episode_candidates(scope, checkpoints, candidate_statuses, *, semantic=None):
+    """Find candidates with a verified, comparable window before reviewing evidence."""
     intervals = {label: decision_interval(cp) for label, cp in checkpoints.items()}
-    rows, ready = {}, []
+    rows, eligible = {}, []
     for label, cp in checkpoints.items():
         interval = intervals[label]
-        memory = material.get(label)
         row = {
             "checkpoint_id": cp.checkpoint_id,
             "construction_status": candidate_statuses[label],
@@ -117,10 +121,25 @@ def materialize_episode(
                 if interval
                 else None
             ),
-            "visibility_review": review_statuses.get(label),
+            "visibility_review": None,
             "status": "HELD",
         }
         rows[label] = row
+        if semantic is not None:
+            row.update(semantic[label])
+            row["observation_relation"] = interval.relative_to(scope.window) if interval else "UNKNOWN"
+            if row.get("study_scope") == "POSTOPERATIVE_CONTEXT":
+                row.update(status="OUTSIDE_STUDY_SCOPE", reason="POSTOPERATIVE_CONTEXT")
+            elif row.get("study_scope") == "INDEPENDENT_INTRAOPERATIVE":
+                row.update(status="INDEPENDENT_STUDY_LAYER", reason="INTRAOPERATIVE_OUTSIDE_PRIMARY_TRAJECTORY")
+            elif candidate_statuses[label] == "rejected":
+                row.update(status="UNPASS", reason="CONSTRUCTION_UNPASS")
+            elif candidate_statuses[label] != "verified" or interval is None:
+                row.update(status="CONSTRUCTION_REVIEW_REQUIRED",
+                           reason="CP_BOUNDARY_UNKNOWN" if interval is None else "CONSTRUCTION_CANDIDATE_UNRESOLVED")
+            else:
+                row["status"] = "NOT_MATERIALIZED"
+            continue
         if interval is None:
             row["reason"] = "CP_BOUNDARY_UNKNOWN"
             continue
@@ -152,13 +171,49 @@ def materialize_episode(
             or candidate_statuses[label] != "verified"
         ):
             row["reason"] = "CONSTRUCTION_CANDIDATE_UNRESOLVED"
-        elif memory is None:
-            row["reason"] = "CP_NOT_MATERIALIZED_IN_RUN"
-        elif memory["checkpoint_id"] != cp.checkpoint_id:
-            raise ValueError("EPISODE_MEMORY_CHECKPOINT_MISMATCH")
+        else:
+            eligible.append(label)
+    if semantic is None:
+        return rows, sorted(eligible, key=lambda label: intervals[label].start)
+
+    # The agent adjudicates the edges. The sort only schedules dependencies.
+    graph = TopologicalSorter({
+        label: (row["predecessor_cp"],) if row["predecessor_cp"] else ()
+        for label, row in rows.items() if row["status"] == "NOT_MATERIALIZED"
+    })
+    for label in graph.static_order():
+        row = rows[label]
+        if row["status"] != "NOT_MATERIALIZED":
+            continue
+        if row["predecessor_cp"] is None or row["predecessor_cp"] in eligible:
+            eligible.append(label)
+        else:
+            row.update(status="DEPENDENCY_UNAVAILABLE", reason="CONSTRUCTION_PREDECESSOR_UNAVAILABLE")
+    return rows, eligible
+
+
+def materialize_episode(
+    scope, checkpoints, candidate_statuses, material, review_statuses, *, semantic=None,
+):
+    """Index CP packages and compare only the material for declared predecessors."""
+    rows, eligible = episode_candidates(scope, checkpoints, candidate_statuses, semantic=semantic)
+    for label, row in rows.items():
+        row["visibility_review"] = review_statuses.get(label)
+    ordered = []
+    for label in eligible:
+        row = rows[label]
+        memory = material.get(label)
+        if semantic is not None and row["predecessor_cp"] and row["predecessor_cp"] not in ordered:
+            row.update(status="DEPENDENCY_UNAVAILABLE", reason="VISIBILITY_PREDECESSOR_UNAVAILABLE")
         elif review_statuses.get(label) in INCOMPLETE_VISIBILITY_REVIEWS:
-            row["reason"] = "VISIBILITY_REVIEW_INCOMPLETE"
-        elif not memory["evidence"]:
+            row.update(reason="VISIBILITY_REVIEW_INCOMPLETE")
+            if semantic is not None:
+                row["status"] = "TECHNICAL_FAILURE"
+        elif memory is None or (semantic is not None and review_statuses.get(label) == "DEFAULT_ONLY"):
+            row["reason"] = "CP_NOT_MATERIALIZED_IN_RUN"
+        elif memory["checkpoint_id"] != row["checkpoint_id"]:
+            raise ValueError("EPISODE_MEMORY_CHECKPOINT_MISMATCH")
+        elif semantic is None and not memory["evidence"]:
             row["reason"] = "NO_VISIBLE_EVIDENCE"
         else:
             row.update(
@@ -166,12 +221,13 @@ def materialize_episode(
                 memory_path=f"memory/{label}.json",
                 memory_content_sha256=digest(memory),
             )
-            ready.append(label)
+            ordered.append(label)
 
-    ordered = sorted(ready, key=lambda label: intervals[label].start)
     comparisons = []
-    for previous, current in pairwise(ordered):
-        assert intervals[previous].relative_to(intervals[current]) == "BEFORE"
+    adjacency = pairwise(ordered) if semantic is None else (
+        (rows[label]["predecessor_cp"], label) for label in ordered if rows[label]["predecessor_cp"]
+    )
+    for previous, current in adjacency:
         comparisons.append(
             {
                 "earlier_checkpoint": previous,
@@ -180,6 +236,7 @@ def materialize_episode(
             }
         )
     return {
+        **({"construction_version": SEMANTIC_CONSTRUCTION} if semantic is not None else {}),
         "clinical_status": CLINICAL_STATUS,
         "observation_scope": scope.declaration(),
         "checkpoints": rows,

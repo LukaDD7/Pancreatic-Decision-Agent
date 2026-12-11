@@ -1,16 +1,18 @@
 """Check published Episode and Visibility receipts and compare licensed spans."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from gzip import decompress
 from hashlib import sha256
 from itertools import pairwise
 import json
 
 from pancreatic_agent.episode_construction.binding import SourceBinding
+from pancreatic_agent.episode_construction.construction_review import SEMANTIC_CONSTRUCTION
 from pancreatic_agent.episode_construction.episode_materialization import (
     INCOMPLETE_VISIBILITY_REVIEWS,
     ObservationScope,
+    episode_candidates,
     evidence_changes,
 )
 from pancreatic_agent.episode_construction.evidence_visibility import (
@@ -22,7 +24,8 @@ from pancreatic_agent.episode_construction.live import (
     DEVELOPMENT_SCOPE,
     matches_prepared_sources,
 )
-from pancreatic_agent.episode_construction.runtime import SourceRecord, digest
+from pancreatic_agent.episode_construction.runtime import SourceRecord, digest, identity
+from pancreatic_agent.episode_construction.visibility_live import Archive
 
 
 class NeedsReview(ValueError):
@@ -63,7 +66,10 @@ def _archive(construction, manifest):
     handles = {labels[key]: source for key, source in binding.sources.items()}
     if len(handles) != len(sources):
         raise NeedsReview("SOURCE_LABEL_AMBIGUITY")
-    return handles, ingress["delivery_file_sha256"]
+    result = files["cp-construction-experiment.json"]
+    if result.get("construction_version") == SEMANTIC_CONSTRUCTION:
+        raise NeedsReview("EPISODE_CONSTRUCTION_VERSION_MISMATCH")
+    return handles, ingress["delivery_file_sha256"], result["final"]["items"]
 
 
 @dataclass(frozen=True)
@@ -110,6 +116,35 @@ class Snapshot:
     decision_time: dict
     documents: dict
     receipt: dict
+    visibility: dict | None = field(default=None, repr=False, compare=False)
+    decision_question: str | None = None
+
+
+def with_predecessors(snapshots):
+    """Read the original Visibility dependencies for frozen historical artifacts."""
+    seen = {}
+    previous = None
+    for current in snapshots:
+        parent = current.receipt.get("predecessor_cp", previous.cp if previous else None)
+        if parent is not None and parent not in seen:
+            raise NeedsReview("DECISION_PREDECESSOR_UNAVAILABLE")
+        yield seen.get(parent), current
+        seen[current.cp] = current
+        previous = current
+
+
+def dialogue_order(snapshots):
+    """Order the released CPs by their frozen times, retaining published order for ties."""
+    def time(snapshot):
+        window = clock_window(snapshot.decision_time["original"], snapshot.decision_time["precision"])
+        if window is None:
+            raise NeedsReview(f"DECISION_TIME_UNVERIFIED: {snapshot.cp}")
+        return window.start
+
+    try:
+        return sorted(snapshots, key=time)
+    except TypeError as exc:
+        raise NeedsReview("DECISION_TIMES_INCOMPARABLE") from exc
 
 
 def _passages(excerpts):
@@ -149,6 +184,7 @@ def _documents(memory, state, sources):
             index, start, end = (pos[key] for key in ("excerpt", "start", "end"))
             if (
                 record is None
+                or not record.authorized
                 or (record.source_id, record.source_version) != (pos["source_id"], pos["source_version"])
                 or record.clinical_source_type != row["type"]
                 or any(type(value) is not int for value in (index, start, end))
@@ -188,33 +224,110 @@ def _documents(memory, state, sources):
     return documents
 
 
-def load_episode(episode_path, construction, *, expected=None, split_runs=None):
+def _verify_continuity_receipt(state, manifest, previous, documents, sources):
+    agent = state["agent"]
+    expected = previous.receipt["checkpoint_id"] if previous else None
+    if (
+        manifest["review_mode"] != "AUTONOMOUS"
+        or agent["review_mode"] != "AUTONOMOUS"
+        or agent.get("predecessor_checkpoint_id") != expected
+    ):
+        raise NeedsReview("VISIBILITY_PREDECESSOR_MISMATCH")
+    released = {
+        handle: doc.ranges() for doc in documents.values() for handle, _, _ in doc.sources
+    }
+    for row in state["unavailable"]:
+        if not (anchor := row.get("anchor")):
+            continue
+        handle = row["source_handle"]
+        source = sources.get(handle)
+        start, end = anchor["start"], anchor["end"]
+        if (
+            source is None
+            or (source.source_id, source.source_version) != (anchor["source_id"], anchor["source_version"])
+            or type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= len(source.text)
+            or source.text[start:end] != anchor["exact_quote"]
+        ):
+            raise NeedsReview("UNAVAILABLE_EXCERPT_NOT_BOUND")
+        if any(left < end and start < right for left, right in released.get(handle, ())):
+            raise NeedsReview("UNAVAILABLE_EXCERPT_RELEASED")
+
+
+def _verify_semantic_episode(archive, rows, scope):
+    bound, eligible = episode_candidates(
+        scope, archive.checkpoints, archive.candidate_statuses, semantic=archive.semantic_candidates,
+    )
+    if rows.keys() != bound.keys():
+        raise NeedsReview("CONSTRUCTION_CHECKPOINT_COVERAGE_MISMATCH")
+    for cp, row in rows.items():
+        candidate = bound[cp]
+        if "predecessor_cp" not in row or row["predecessor_cp"] != candidate["predecessor_cp"]:
+            raise NeedsReview(f"CONSTRUCTION_PREDECESSOR_MISMATCH: {cp}")
+        if any(row.get(key) != candidate[key] for key in (
+            "checkpoint_id", "construction_status", "phase", "decision_boundary", "decision_boundary_precision",
+            "ordering_interval", "observation_relation",
+        )) or (row["status"] == "PROVISIONAL_READY" and cp not in eligible):
+            raise NeedsReview(f"CONSTRUCTION_CHECKPOINT_BINDING_MISMATCH: {cp}")
+
+
+def load_episode(
+    episode_path, construction, *, expected=None, split_runs=None, verify_continuity=False, through_cp=None,
+):
     """Read one recorded Episode directly. Paths can be pathlib or zipfile paths."""
     episode, episode_hash = checked_json(episode_path, expected)
     order = episode["provisional_order"]
     rows = episode["checkpoints"]
     published = episode["evidence_comparisons"]
     scope = ObservationScope.parse(episode["observation_scope"])
-    adjacent = list(pairwise(order))
+    version = episode.get("construction_version")
+    if version not in (None, SEMANTIC_CONSTRUCTION):
+        raise NeedsReview("EPISODE_CONSTRUCTION_VERSION_MISMATCH")
+    semantic = version == SEMANTIC_CONSTRUCTION
     if (
         episode["clinical_status"] != CLINICAL_STATUS
         or len(set(order)) != len(order)
         or len({row["checkpoint_id"] for row in rows.values()}) != len(rows)
         or set(order) != {cp for cp, row in rows.items() if row["status"] == "PROVISIONAL_READY"}
-        or [(row["earlier_checkpoint"], row["later_checkpoint"]) for row in published] != adjacent
     ):
         raise NeedsReview("PUBLISHED_ORDER_OR_SCOPE_MISMATCH")
+    parents = {}
+    for index, cp in enumerate(order):
+        parent = rows[cp].get("predecessor_cp") if semantic else order[index - 1] if index else None
+        if parent is not None and parent not in parents:
+            raise NeedsReview(f"PUBLISHED_PREDECESSOR_MISMATCH: {cp}")
+        parents[cp] = parent
+    adjacent = [(parent, cp) for cp, parent in parents.items() if parent is not None]
+    if [(row["earlier_checkpoint"], row["later_checkpoint"]) for row in published] != adjacent:
+        raise NeedsReview("PUBLISHED_ORDER_OR_SCOPE_MISMATCH")
+    if through_cp is not None:
+        if through_cp not in parents:
+            raise NeedsReview("DECISION_ENDPOINT_OUTSIDE_EPISODE_ORDER")
+        ancestors = set()
+        cp = through_cp
+        while cp is not None:
+            ancestors.add(cp)
+            cp = parents[cp]
+        order = [cp for cp in order if cp in ancestors]
     archive_binding = None
     previous_end = None
-    snapshots, memories = [], {}
+    snapshots, memories = {}, {}
     for cp in order:
         row = rows[cp]
-        paths = split_runs[cp] if split_runs else {}
+        paths = split_runs[cp] if split_runs is not None else {}
         run = paths.get("run", episode_path.parent.parent)
         manifest, manifest_hash = checked_json(run / "run-manifest.json", paths.get("manifest_sha256"))
         signature = manifest["archive_file_sha256"], manifest["patient_alias"]
         if archive_binding is None:
-            sources, delivery_hash = _archive(construction, manifest)
+            if semantic:
+                archive = Archive(construction, expected_hashes=signature[0])
+                if (archive.construction_version != version or archive.hashes != signature[0]
+                        or archive.alias != signature[1]):
+                    raise NeedsReview("RUN_CONSTRUCTION_BINDING_MISMATCH")
+                _verify_semantic_episode(archive, rows, scope)
+                sources, delivery_hash = archive.pool.sources, archive.ingress["delivery_file_sha256"]
+            else:
+                sources, delivery_hash, items = _archive(construction, manifest)
             archive_binding = signature
         if (
             signature != archive_binding
@@ -234,11 +347,13 @@ def load_episode(episode_path, construction, *, expected=None, split_runs=None):
         start, end = map(clock_window, row["ordering_interval"])
         if (
             not window or not start or not end
-            or len({point.tzinfo is None for point in (
+            or not semantic and len({point.tzinfo is None for point in (
                 scope.window.start, start.start, end.start, window.start
             )}) != 1
-            or not scope.window.start <= start.start <= window.start < window.end == end.start <= scope.window.end
-            or (previous_end is not None and previous_end > start.start)
+            or not semantic and not (
+                scope.window.start <= start.start <= window.start < window.end == end.start <= scope.window.end
+            )
+            or not semantic and previous_end is not None and previous_end > start.start
             or state["checkpoint_label"] != cp
             or not row["checkpoint_id"]
             or memory["checkpoint_id"] != row["checkpoint_id"]
@@ -251,15 +366,45 @@ def load_episode(episode_path, construction, *, expected=None, split_runs=None):
             or state["policy_version"] != memory["policy_version"]
             or any(item["clinical_status"] != CLINICAL_STATUS for item in (state, memory))
             or memory["status"] != "PROVISIONAL_MATERIAL"
-            or not memory["evidence"]
+            or (not semantic and not memory["evidence"])
             or digest(memory) != row["memory_content_sha256"]
             or state["memory_content_sha256"] != row["memory_content_sha256"]
         ):
             raise NeedsReview(f"CHECKPOINT_PACKAGE_OR_TIME_MISMATCH: {cp}")
         previous_end = end.start
         documents = _documents(memory, state, sources)
+        question = None
+        if semantic or verify_continuity:
+            predecessor = snapshots.get(parents[cp])
+            fixed = manifest.get("fixed_predecessor")
+            if fixed is not None or (
+                semantic and predecessor is not None and predecessor.receipt["manifest_sha256"] != manifest_hash
+            ):
+                if predecessor is None or fixed is None or fixed["checkpoint"] != predecessor.cp or any(
+                    fixed["sha256"].get(name) != predecessor.receipt[f"{name}_sha256"]
+                    for name in ("manifest", "state", "memory")
+                ):
+                    raise NeedsReview(f"FIXED_VISIBILITY_PREDECESSOR_MISMATCH: {cp}")
+            _verify_continuity_receipt(state, manifest, predecessor, documents, sources)
+        if semantic:
+            candidate = archive.checkpoints[cp]
+            question = candidate.decision_question
+            decision_time.update(anchor_type=candidate.anchor_type, interval=row["ordering_interval"])
+        elif verify_continuity:
+            index = int(cp[2:]) - 1 if cp.startswith("CP") and cp[2:].isdigit() else -1
+            if (
+                not 0 <= index < len(items)
+                or cp != f"CP{index + 1:02d}"
+                or row["checkpoint_id"] != identity(
+                    "visibility-cp", manifest["patient_alias"],
+                    manifest["archive_file_sha256"]["cp-construction-experiment.json"], index,
+                )
+            ):
+                raise NeedsReview(f"CONSTRUCTION_CHECKPOINT_BINDING_MISMATCH: {cp}")
+            question = items[index].get("decision_question")
         memories[cp] = memory
-        snapshots.append(Snapshot(cp, decision_time, documents, {
+        snapshots[cp] = Snapshot(cp, decision_time, documents, {
+            **({"predecessor_cp": parents[cp]} if semantic else {}),
             "checkpoint_id": row["checkpoint_id"], "run_id": manifest["run_id"],
             "ordering_interval": row["ordering_interval"],
             "memory_sha256": memory_hash, "state_sha256": state_hash,
@@ -276,19 +421,21 @@ def load_episode(episode_path, construction, *, expected=None, split_runs=None):
                 "content": digest(memory), "decision_time": decision_time,
                 "spans": state["memory_projection"]["provenance"],
             }),
-        }))
+        }, visibility=state, decision_question=question)
     for (earlier, later), comparison in zip(adjacent, published, strict=True):
+        if later not in memories:
+            continue
         changes = evidence_changes(memories[earlier], memories[later])
         if any(comparison[key] != value for key, value in changes.items()):
             raise NeedsReview("PUBLISHED_EVIDENCE_COMPARISON_MISMATCH")
-    return episode, snapshots, {
+    return episode, list(snapshots.values()), {
         "episode_sha256": episode_hash,
         "patient": archive_binding[1] if archive_binding else None,
         "delivery_sha256": delivery_hash if archive_binding else None,
     }
 
 
-def compare(before, after, rulings=()):
+def compare(before, after, rulings=(), *, retain_history=False):
     """Compute original-coordinate changes and apply only documented dispositions."""
     old = before.documents if before else {}
     new = after.documents
@@ -343,13 +490,15 @@ def compare(before, after, rulings=()):
                 kind = "RETRACTED"
             else:
                 kind = "MODIFIED"
-        elif lost_content or lost_clock:
+        elif not retain_history and (lost_content or lost_clock):
             kind = "RETRACTED"
             loss_basis = "REVIEW"
         elif current and not prior:
             kind = "ADDED"
-        elif gained_content or clock_changed:
+        elif gained_content or (clock_changed and (not retain_history or current.observed_at)):
             kind = "AVAILABILITY_CHANGED"
+        elif retain_history and (lost_content or lost_clock):
+            kind = "PROJECTION_NARROWED"
         elif gained or lost or (prior and current and prior.version != current.version):
             kind = "NO_MATERIAL_CHANGE"
         else:
@@ -373,7 +522,7 @@ def compare(before, after, rulings=()):
             if replacement_key in replacement_keys:
                 event["later"] = event["replacement"]
         events.append(event)
-        if kind == "ADDED" or gained_content or clock_changed:
+        if kind in {"ADDED", "AVAILABILITY_CHANGED"} or gained_content or (clock_changed and not retain_history):
             increments[key] = (current, gained if kind == "ADDED" or gained_content else ())
     if not events:
         events.append({
@@ -386,8 +535,40 @@ def compare(before, after, rulings=()):
     return events, increments
 
 
+def check_historical_access(snapshots):
+    """Reject a verified hard restriction that intersects any previously released source."""
+    released = defaultdict(list)
+    earliest = None
+    hard_restrictions = {"SOURCE_NOT_AUTHORIZED", "ACQUISITION_AFTER_CP", "IDENTICAL_COPY_RESTRICTED"}
+    for position, snapshot in enumerate(snapshots):
+        if snapshot.visibility is not None:
+            state = snapshot.visibility
+            if state["checkpoint_id"] != snapshot.receipt["checkpoint_id"]:
+                raise NeedsReview("REVOCATION_STATE_NOT_BOUND")
+            for entry in state["unavailable"] + state["unresolved"]:
+                handle = entry["source_handle"]
+                if entry["reason"] not in hard_restrictions or handle not in released:
+                    continue
+                anchor = entry.get("anchor")
+                for first, doc in released[handle]:
+                    if anchor is None or any(
+                        (h, sid, version) == (handle, anchor["source_id"], anchor["source_version"])
+                        and any(start < anchor["end"] and anchor["start"] < end for start, end in doc.ranges())
+                        for h, sid, version in doc.sources
+                    ):
+                        if earliest is None or first < earliest[0]:
+                            earliest = first, handle, snapshot.cp
+                        break
+        for doc in snapshot.documents.values():
+            for handle, _, _ in doc.sources:
+                released[handle].append((position, doc))
+    if earliest is not None:
+        first, handle, detected_at = earliest
+        raise NeedsReview(f"REPAIR_VISIBILITY_FROM: {snapshots[first].cp} ({handle}, {detected_at})")
+
+
 def narrower_projection_resets(snapshots, states):
-    """Reset research dialogue when verified later permissions withhold old spans."""
+    """Reproduce frozen Batch 001 releases and their original reset rule."""
     rulings = defaultdict(list)
     withheld_reasons = {"NARRATIVE_CLOCK_LATE_OR_OVERLAPPING", "SOURCE_CONTAINS_UNRELEASED_MATERIAL"}
     for previous, current in pairwise(snapshots):
@@ -412,5 +593,53 @@ def narrower_projection_resets(snapshots, states):
                 "before_permission_sha256": previous.receipt["permission_sha256"],
                 "after_permission_sha256": current.receipt["permission_sha256"],
                 "basis": "研究回放按冻结许可范围重建上下文。后续可见性回执扣留了先前部分原文字段。",
+            })
+    return dict(rulings)
+
+
+def source_bound_revocations(snapshots):
+    """Recognize explicit restrictions covering the lost text in a verified receipt."""
+    rulings = defaultdict(list)
+    for previous, current in with_predecessors(snapshots):
+        if previous is None:
+            continue
+        state = current.visibility
+        if not state or state["checkpoint_id"] != current.receipt["checkpoint_id"]:
+            raise NeedsReview("REVOCATION_STATE_NOT_BOUND")
+        unavailable = defaultdict(list)
+        for entry in state["unavailable"]:
+            unavailable[entry["source_handle"]].append(entry)
+        for key, prior in previous.documents.items():
+            later = current.documents.get(key)
+            lost = prior.outside(later.ranges() if later else ())
+            whole_source = False
+            masks = []
+            for handle, source_id, source_version in prior.sources:
+                for entry in unavailable[handle]:
+                    anchor = entry.get("anchor")
+                    if anchor:
+                        if (anchor["source_id"], anchor["source_version"]) == (source_id, source_version):
+                            masks.append((anchor["start"], anchor["end"]))
+                    elif entry["reason"] in {
+                        "SOURCE_NOT_AUTHORIZED", "ACQUISITION_AFTER_CP", "AGENT_ASSERTION",
+                        "IDENTICAL_COPY_RESTRICTED",
+                    }:
+                        whole_source = True
+            clock_lost = prior.observed_at and (
+                later is None or later.observed_at != prior.observed_at
+            )
+            fully_masked = any(body.strip() for _, _, body in lost) and not any(
+                body[lo - start:hi - start].strip()
+                for start, end, body in lost
+                for lo, hi in subtract_ranges(start, end, masks)
+            )
+            if not ((whole_source and (lost or clock_lost)) or (fully_masked and not clock_lost)):
+                continue
+            rulings[current.cp].append({
+                "kind": "ACCESS_REVOKED",
+                "prior_projection_version": prior.version,
+                "before_permission_sha256": previous.receipt["permission_sha256"],
+                "after_permission_sha256": current.receipt["permission_sha256"],
+                "basis": "当前可见性回执明确限制了该原始来源或撤回的原文范围。",
             })
     return dict(rulings)

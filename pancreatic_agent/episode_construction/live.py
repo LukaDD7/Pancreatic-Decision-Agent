@@ -28,12 +28,16 @@ from scripts.cohort_construction.p2_checkpoint_harness.harness import Harness, H
 from scripts.cohort_construction.p2_checkpoint_harness.agent import Agent, Budget
 from scripts.cohort_construction.p2_checkpoint_harness.tools import Tool, ToolError
 from scripts.cohort_construction.p2_checkpoint_harness import session as S
-from scripts.cohort_construction.p2_checkpoint_harness.tokens import TokenMeter
+from scripts.cohort_construction.p2_checkpoint_harness.tokens import TokenMeter, estimate_messages
 from scripts.cohort_construction.p2_auto_checkpoint.fhir_io import _deidentify_imported_sources
 
 from .binding import SourceBinding, BindingError, assert_model_surface
 from .budget import (CUMULATIVE_BUDGET_FIELDS, DEFAULT_EPISODE_BUDGET, LEGACY_STAGE_INPUT_TOKENS,
                      ORIGINAL_CASE_TOKEN_CAP, EpisodeBudget, EpisodeExecutionProfile)
+from .construction_review import (
+    SEMANTIC_CONSTRUCTION, TIME_SUPPORT_VALIDATION, V6_INCREMENTAL, organize_sources, review_construction,
+)
+from .frozen_discovery import load_frozen_discovery
 from .registry import RuleRegistry, StageSkills, STAGES
 from .runtime import ConstructionInput, RecordedResponse, SourceRecord, canonical, digest
 from .semantic import (SourceInventoryAssessment, DiscoveryStatement, DiscoveryStatementV12, DomainProjection,
@@ -323,6 +327,7 @@ class GatewayTransport:
         self.receipts=[]; self.stage=None; self.unit=None; self.budget=None
         self.meter=TokenMeter()
         self.usage_warnings = {}
+        self.last_live_prompt = None
         self._run = runner.run if runner is not None else asyncio.run
 
     @staticmethod
@@ -337,11 +342,33 @@ class GatewayTransport:
         # schemas as context rather than introducing a parallel tool loop.
         wire_messages = self.wire_messages(messages, tools)
         estimated = self.meter.measure(wire_messages)
+        calibration = None
+        identity = (self.stage, self.unit)
         if self.development and estimated > self.execution.request_input_tokens:
-            raise PilotBudgetStop("FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
+            prior = self.last_live_prompt
+            if prior and prior["identity"] == identity:
+                count = prior["message_count"]
+                if len(wire_messages) > count and digest(wire_messages[:count]) == prior["messages_sha256"]:
+                    suffix = estimate_messages(wire_messages[count:])
+                    estimate_with_prefix = prior["prompt_tokens"] + suffix
+                    if estimate_with_prefix <= self.execution.request_input_tokens:
+                        calibration = {
+                            "prior_request_sha256": prior["request_sha256"],
+                            "prior_messages_sha256": prior["messages_sha256"],
+                            "prior_message_count": count,
+                            "prior_provider_prompt_tokens": prior["prompt_tokens"],
+                            "estimated_suffix_tokens": suffix,
+                            "uncalibrated_input_tokens": estimated,
+                        }
+                        estimated = estimate_with_prefix
+            if calibration is None:
+                raise PilotBudgetStop("FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH")
+        temperature = self.execution.temperature
+        if self.stage == "discovery" and self.execution.discovery_temperature is not None:
+            temperature = self.execution.discovery_temperature
         rid=digest([self.context.run_id,self.stage,self.unit,task,wire_messages])
         request=ModelRequest.model_validate_json(canonical(dict(request_id=self.request_prefix+"-"+rid,
-            messages=wire_messages, model=self.model, temperature=self.execution.temperature,
+            messages=wire_messages, model=self.model, temperature=temperature,
             max_output_tokens=self.execution.output_tokens_for(estimated),timeout_seconds=self.execution.timeout_seconds,
             output_contract=self.contract_prefix+"_"+self.stage.replace("-","_").upper(),response_mode="JSON_OBJECT")),strict=True)
         self.gateway.bind_source_request(request,self.context,self.scope,self.config_hash)
@@ -357,6 +384,8 @@ class GatewayTransport:
             "provider_profile":self.gateway.provider_profile, "config_hash":self.config_hash}
         if self.development:
             artifact["estimated_input_tokens"] = estimated
+            if calibration is not None:
+                artifact["context_calibration"] = calibration
         save_json(self.out/(rid+".request.json"),artifact,immutable=True)
         before=time.monotonic()
         if previous:
@@ -372,6 +401,19 @@ class GatewayTransport:
             attempt_limit = self.check_budget(wire_messages, estimated=estimated)
             options = {"attempt_limit": attempt_limit} if attempt_limit < self.gateway.max_attempts else {}
             result = self._run(self.gateway.invoke(request, self.context, **options))
+        # Only actual usage from this unit can price an identical sent prefix.
+        prompt_tokens = result.usage.prompt_tokens
+        if (self.development and result.status == "SUCCESS" and result.provider_invocation_occurred
+                and not result.cache_hit and result.usage.status == "REPORTED" and prompt_tokens):
+            self.last_live_prompt = {
+                "identity": identity,
+                "request_sha256": req_hash,
+                "messages_sha256": artifact["prompt_sha256"],
+                "message_count": len(wire_messages),
+                "prompt_tokens": prompt_tokens,
+            }
+        else:
+            self.last_live_prompt = None
         receipt={"run_id":self.context.run_id,"stage":self.stage,"unit":self.unit,
             "model":self.model,"provider":"boyu","request_id":request.request_id,
             "request_sha256":req_hash,"prompt_sha256":artifact["prompt_sha256"],
@@ -1221,42 +1263,8 @@ class LiveCase:
         self.rebuild()
         save_json(self.out/"responses.json",[r.model_dump(mode="json") for r in self.responses])
 
-    def run_cp_construction_experiment(self):
-        """Construct CPs directly from Discovery, without Normalization."""
-
-        # Reuse the existing source-bound Discovery input.
-        events = self.result["model_inputs"]["domain-projection"]["events"]
-
-        payload = translate(
-            {"clinical_events": events},
-            self.handles,
-        )
-        assert_model_surface(payload)
-
-        # Load the independent experiment prompt.
-        skill_path = (
-            self.registry.skill_overrides
-            / "cp-adjudication"
-            / "CONSTRUCTION_EXPERIMENT.md"
-        )
-        skill_body = skill_path.read_text(encoding="utf-8")
-
-        task_input = {
-            "stage": "cp-construction-experiment",
-            "input": payload,
-        }
-
-        save_json(
-            self.out / "cp-construction-input.json",
-            {
-                "input": task_input,
-                "skill": skill_body,
-                "skill_sha256": digest(skill_body),
-                "model": self.model,
-            },
-        )
-
-        if TokenMeter().measure_text(canonical(task_input)) > self.task_input_token_limit:
+    def _construction_agent(self, task_input, skill_body):
+        if task_input is not None and TokenMeter().measure_text(canonical(task_input)) > self.task_input_token_limit:
             raise ValueError("CP_CONSTRUCTION_INPUT_EXCEEDS_CONTEXT")
 
         # Reuse the existing authorized Gateway and Agent runtime.
@@ -1292,8 +1300,6 @@ class LiveCase:
             ),
         )
 
-        agent.compaction = None
-
         session.append(
             S.SKILL_LOAD,
             {
@@ -1301,6 +1307,77 @@ class LiveCase:
                 "text": "[skill: cp-construction-experiment]\n\n" + skill_body,
             },
         )
+        return agent
+
+    def run_semantic_construction(self, *, events=None, historical=None, original_issues=None,
+                                  review_targets=None, review_sources=None, input_order="organized",
+                                  discovery_only=False, incremental_repair=False):
+        if not self.development or not self.normalization:
+            raise ValueError("SEMANTIC_CONSTRUCTION_DEVELOPMENT_SCOPE_REQUIRED")
+        if input_order not in {"original", "organized"}:
+            raise ValueError("UNKNOWN_CONSTRUCTION_INPUT_ORDER")
+        if events is None:
+            events = translate(self.result["model_inputs"]["domain-projection"]["events"], self.handles)
+        payload = ({"sources": organize_sources(events, self.source_tools)}
+                   if input_order == "organized" else {"clinical_events": events})
+        task_input = {"stage": "cp-construction-experiment", "input": payload}
+        if incremental_repair and (historical is None or not review_targets or not original_issues):
+            raise ValueError("V6_REPAIR_REQUIRES_EXPLICIT_CANDIDATES_AND_ISSUES")
+        incremental_v6 = historical is None or incremental_repair
+        revision = {"skill_revision": V6_INCREMENTAL} if incremental_v6 else {}
+        skill_path = self.registry.skill_overrides / "cp-adjudication" / "SEMANTIC_RECONSTRUCTION.md"
+        skill_body = skill_path.read_text(encoding="utf-8")
+
+        def write(name, value):
+            save_json(self.out / f"{name}.json", value)
+
+        write("cp-construction-input", {
+            **revision,
+            "input": task_input, "skill": skill_body, "skill_sha256": digest(skill_body),
+            "model": self.model, "input_order": input_order, "discovery_sha256": digest(events),
+        })
+        write("handle_bindings", self.source_tools.reverse)
+        # The gateway budgets the assembled focused request. The full index is archived for citation binding.
+        agent = self._construction_agent(task_input if review_sources is None else None, skill_body)
+        final = review_construction(
+            agent, task_input, self.source_tools, write, historical=historical,
+            original_issues=original_issues, review_targets=review_targets, review_sources=review_sources,
+            discovery_only=discovery_only, incremental_v6=incremental_v6,
+        )
+        if discovery_only:
+            return final
+        result = {
+            **revision,
+            **({"construction_validation_version": TIME_SUPPORT_VALIDATION} if incremental_v6 else {}),
+            "classification": "DEVELOPMENT_EXPERIMENT",
+            "clinical_status": "AGENT_PROVISIONAL",
+            "construction_version": SEMANTIC_CONSTRUCTION,
+            "model": self.model,
+            "normalization_used": False,
+            "discovery_event_count": len(events),
+            "input_sha256": digest(task_input),
+            "skill_sha256": digest(skill_body),
+            "ok": True,
+            "final": final,
+            "usage": self.usage(include_cost=True),
+        }
+        write("cp-construction-experiment", result)
+        write("source_coverage", self.coverage())
+        return result
+
+    def run_cp_construction_experiment(self):
+        """Construct CPs directly from Discovery, without Normalization."""
+        events = self.result["model_inputs"]["domain-projection"]["events"]
+        payload = translate({"clinical_events": events}, self.handles)
+        assert_model_surface(payload)
+        skill_path = self.registry.skill_overrides / "cp-adjudication" / "CONSTRUCTION_EXPERIMENT.md"
+        skill_body = skill_path.read_text(encoding="utf-8")
+        task_input = {"stage": "cp-construction-experiment", "input": payload}
+        save_json(self.out / "cp-construction-input.json", {
+            "input": task_input, "skill": skill_body, "skill_sha256": digest(skill_body),
+            "model": self.model,
+        })
+        agent = self._construction_agent(task_input, skill_body)
 
         print(
             self.alias,
@@ -1767,7 +1844,29 @@ class LiveCase:
         return self._save_run_result("discovery")
 
 
-    def run(self, *, stop_after=None):
+    def _import_frozen_discovery(self, path):
+        response, events, pages, receipt = load_frozen_discovery(
+            path, alias=self.alias, ingress=self.ingress, source_tools=self.source_tools,
+            source_scope_sha256=self.source_scope_hash, data_origin=self.data_origin,
+        )
+        self.responses.append(response)
+        self.rebuild()
+        if self.result["discovery"] != events:
+            raise ValueError("FROZEN_DISCOVERY_BOUND_EVENTS_MISMATCH")
+        self.source_tools.coverage.extend(pages)
+        save_json(self.out / "responses.json", [response.model_dump(mode="json")], immutable=True)
+        save_json(self.out / "frozen-discovery.json", {
+            **receipt, "consumer_run_id": self.run_id, "consumer_model": self.model,
+            "consumer_config_sha256": self.config_hash,
+        }, immutable=True)
+        save_json(self.out / "source_coverage.json", self.coverage())
+
+    def run(self, *, stop_after=None, semantic_construction=False, frozen_discovery_from=None):
+        if frozen_discovery_from is not None and (
+            not self.development or not self.normalization or not semantic_construction
+            or self.reuse_from or self.rerun_from or stop_after not in {None, "discovery"}
+        ):
+            raise ValueError("FROZEN_DISCOVERY_REQUIRES_INDEPENDENT_SEMANTIC_CONSTRUCTION")
         if self.development:
             if stop_after is None:
                 stop_after = "transition" if self.enable_transition_analysis else "episode-lifecycle"
@@ -1791,16 +1890,23 @@ class LiveCase:
             self.record("source-inventory",self.task("source-inventory","01",inventory))
             if stop_after == "source-inventory":
                 return self._save_run_result(stop_after)
-        batches=list(self.source_tools.batches())
-        rows=[]
-        for i,batch in enumerate(batches,1):
-            rows.extend(self.task("discovery",str(i).zfill(3),{"batch_number":i,"total_batches":len(batches),"sources":batch}))
-            self.source_tools.coverage.extend({"source_handle":s["source_handle"],"start":s["start"],"end":s["end"],"channel":"DISCOVERY_FULL_PAGE"} for s in batch)
-            save_json(self.out/"source_coverage.json",self.coverage())
-            print(self.alias,"discovery",i,"/",len(batches),"bound_events",len(rows),flush=True)
-        self.record("discovery",rows)
+        if frozen_discovery_from is not None:
+            self._import_frozen_discovery(frozen_discovery_from)
+        else:
+            batches=list(self.source_tools.batches())
+            rows=[]
+            for i,batch in enumerate(batches,1):
+                rows.extend(self.task("discovery",str(i).zfill(3),{"batch_number":i,"total_batches":len(batches),"sources":batch}))
+                self.source_tools.coverage.extend({"source_handle":s["source_handle"],"start":s["start"],"end":s["end"],"channel":"DISCOVERY_FULL_PAGE"} for s in batch)
+                save_json(self.out/"source_coverage.json",self.coverage())
+                print(self.alias,"discovery",i,"/",len(batches),"bound_events",len(rows),flush=True)
+            self.record("discovery",rows)
         if stop_after == "discovery":
             return self._save_run_result(stop_after)
+
+        if semantic_construction:
+            self.run_semantic_construction()
+            return self._save_run_result("discovery")
 
         # Independent CP Construction experiment.
         if self.development and os.environ.get("PDAC_CP_CONSTRUCTION_EXPERIMENT") == "1":

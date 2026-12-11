@@ -3,10 +3,12 @@
 from collections import Counter
 from zipfile import ZipFile
 
+from pancreatic_agent.episode_construction.construction_review import SEMANTIC_CONSTRUCTION
+from pancreatic_agent.episode_construction.evidence_visibility import clock_window
 from pancreatic_agent.episode_construction.live import DEVELOPMENT_SCOPE
 from pancreatic_agent.episode_construction.runtime import digest
 
-from .evidence import NeedsReview, checked_json
+from .evidence import NeedsReview, checked_json, dialogue_order, load_episode
 from .ledger import GPT_ARCHIVE, ROOT, Ledger
 from .runner import PARAMETERS, PROBE, R1A_PROMPT_SHA256, freeze_turns, new_key, now, read_prompt, save
 from .synthetic import controls
@@ -41,6 +43,58 @@ def make_scope(origin, binding, turns):
     }
 
 
+def continuous_inputs(
+    episode_path, construction, *, expected=None, through_cp=None, corrections=None, split_runs=None,
+):
+    """Freeze the licensed Episode dialogue, optionally through a single endpoint."""
+    episode, snapshots, binding = load_episode(
+        episode_path, construction, expected=expected, verify_continuity=True,
+        split_runs=split_runs,
+    )
+    snapshots = dialogue_order(snapshots)
+    if episode.get("construction_version") == SEMANTIC_CONSTRUCTION:
+        excluded = {
+            cp: row["reason"] for cp, row in episode["checkpoints"].items()
+            if row["status"] != "PROVISIONAL_READY"
+        }
+        gaps = {cp: row for cp, row in episode["checkpoints"].items() if row["status"] in {
+            "NOT_MATERIALIZED", "TECHNICAL_FAILURE", "DEPENDENCY_UNAVAILABLE",
+        }}
+        if gaps:
+            starts = {cp: clock_window(row["decision_boundary"], row["decision_boundary_precision"]).start
+                      for cp, row in gaps.items()}
+            blocked = min(starts, key=starts.__getitem__)
+            cutoff = starts[blocked]
+            if through_cp is None:
+                binding["first_unavailable_checkpoint"] = {"cp": blocked, "reason": excluded[blocked]}
+            ready = []
+            for snapshot in snapshots:
+                window = clock_window(snapshot.decision_time["original"], snapshot.decision_time["precision"])
+                if window.start >= cutoff:
+                    excluded[snapshot.cp] = "EARLIER_VISIBILITY_CHECKPOINT_INCOMPLETE"
+                else:
+                    ready.append(snapshot)
+            snapshots = ready
+        if excluded:
+            binding["checkpoint_exclusions"] = excluded
+    if through_cp is not None:
+        order = [snapshot.cp for snapshot in snapshots]
+        if through_cp not in order:
+            raise NeedsReview("DECISION_ENDPOINT_OUTSIDE_EPISODE_ORDER")
+        snapshots = snapshots[:order.index(through_cp) + 1]
+    if corrections:
+        if corrections.keys() - {snapshot.cp for snapshot in snapshots[1:]}:
+            raise NeedsReview("CORRECTION_OUTSIDE_EPISODE")
+        if any(entry["kind"] != "CLINICAL_CORRECTION" for entries in corrections.values() for entry in entries):
+            raise NeedsReview("INVALID_CLINICAL_CORRECTION")
+    turns = freeze_turns(snapshots, rulings=corrections,
+                         questions={snapshot.cp: snapshot.decision_question for snapshot in snapshots})
+    scope = make_scope("REAL_DEVELOPMENT_REPLAY", {
+        **binding, "authorization_basis": DEVELOPMENT_SCOPE, "append_only": True,
+    }, turns)
+    return turns, scope
+
+
 def synthetic_inputs():
     snapshots, rulings = controls()
     turns = freeze_turns(snapshots, rulings=rulings)
@@ -50,21 +104,27 @@ def synthetic_inputs():
     }, turns)
 
 
-def verified_routes():
+def verified_routes(deployments=DEPLOYMENTS):
     path = PROBE / "manifests" / "provider_transport_preflight.json"
     evidence, receipt_hash = checked_json(path)
-    by_model = {row["request_payload"]["model"]: row for row in evidence}
     routes = {}
-    for name in DEPLOYMENTS:
-        row = by_model[name]
+    for name in deployments:
+        candidates = [
+            row for row in evidence
+            if isinstance(row, dict) and isinstance(row.get("request_payload"), dict)
+            and row["request_payload"].get("model") == name
+        ]
+        if len(candidates) != 1:
+            raise NeedsReview(f"DEPLOYMENT_PREFLIGHT_MISSING_OR_AMBIGUOUS: {name}")
+        row, = candidates
         parameters = {**PARAMETERS, "model": name}
         if (
-            row["status"] != "SUCCESS" or row["scope"] != "SYNTHETIC_NO_PATIENT_CONTENT"
-            or row["provider"] != "boyu"
-            or row["reported_model"] != name.rsplit("/", 1)[-1]
-            or any(row["request_payload"][key] != value for key, value in parameters.items())
+            row.get("status") != "SUCCESS" or row.get("scope") != "SYNTHETIC_NO_PATIENT_CONTENT"
+            or row.get("provider") != "boyu" or not row.get("endpoint")
+            or row.get("reported_model") != name.rsplit("/", 1)[-1]
+            or any(row["request_payload"].get(key) != value for key, value in parameters.items())
         ):
-            raise NeedsReview("DEPLOYMENT_PREFLIGHT_MISMATCH")
+            raise NeedsReview(f"DEPLOYMENT_PREFLIGHT_MISMATCH: {name}")
         routes[name] = {
             "provider": row["provider"], "endpoint": row["endpoint"],
             "parameters": parameters, "reported_model": row["reported_model"],
@@ -74,8 +134,9 @@ def verified_routes():
 
 def _delta_counts(turn):
     counts = Counter(change["event"] for change in turn["delta"])
-    for location, label in (("earlier", "withdrawn"), ("later", "added")):
-        for change in turn["delta"]:
+    for change in turn["delta"]:
+        prior = "narrowed_projection" if change["event"] == "PROJECTION_NARROWED" else "withdrawn"
+        for location, label in (("earlier", prior), ("later", "added")):
             span = change.get(location) or {}
             counts[f"{label}_characters"] += span.get("characters", 0)
             counts[f"{label}_nonspace_characters"] += span.get("nonspace_characters", 0)
@@ -100,7 +161,8 @@ def prepare():
             if int(row["ordered_cps"] or 0) < 2:
                 continue
             episode, snapshots, binding = ledger.load(source_key)
-            turns = freeze_turns(snapshots)
+            # Preserve the historical Batch 001 manifest's input policy.
+            turns = freeze_turns(snapshots, rulings={}, archived=True)
             counts[row["source_batch"]] += 1
             for turn in turns[1:]:
                 if all(change["event"] == "NO_MATERIAL_CHANGE" for change in turn["delta"]):
@@ -190,10 +252,16 @@ def real_inputs(patient, deployment):
         ):
             raise NeedsReview("FROZEN_LEDGER_OR_INVENTORY_CHANGED")
         _, snapshots, binding = ledger.load(source_key)
-    turns = freeze_turns(snapshots)
-    scope = make_scope("REAL_DEVELOPMENT_REPLAY", binding, turns)
-    if scope != case["scope"]:
+    frozen_turns = freeze_turns(snapshots, rulings={}, archived=True)
+    frozen_scope = make_scope("REAL_DEVELOPMENT_REPLAY", binding, frozen_turns)
+    if frozen_scope != case["scope"]:
         raise NeedsReview("FROZEN_SOURCE_OR_CHECKPOINT_SCOPE_CHANGED")
     run, = (row for row in manifest["planned_runs"]
             if row["source_run_key"] == source_key and row["deployment"] == deployment)
-    return turns, {**scope, "authorization_basis": DEVELOPMENT_SCOPE}, routes[deployment], run["run_key"]
+    turns = freeze_turns(snapshots)
+    scope = make_scope("REAL_DEVELOPMENT_REPLAY", binding, turns)
+    run_key = run["run_key"]
+    if scope["turns_sha256"] != frozen_scope["turns_sha256"]:
+        # A distinct wire condition must have a distinct output location.
+        run_key += "-visibility-" + scope["turns_sha256"][:16]
+    return turns, {**scope, "authorization_basis": DEVELOPMENT_SCOPE}, routes[deployment], run_key

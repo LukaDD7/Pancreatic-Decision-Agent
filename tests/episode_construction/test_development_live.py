@@ -1,6 +1,7 @@
 """Short offline checks of the single-case development entry point."""
 
 import asyncio
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -163,21 +164,22 @@ def test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request(develop
     assert sum(row["status"] == "SUCCESS" for row in map(json.loads, (root / "calls.jsonl").read_text().splitlines())) == 2
 
 
-@pytest.mark.parametrize("model, temperature, context, output_limit", [
-    ("deepseek-v4-pro-0813", 0.0, 1_000_000, 393_216),
-    ("kimi-k3.1-pro", 0.6, 299_126, 131_072),
+@pytest.mark.parametrize("model, temperature, context, output_limit, discovery_temperature", [
+    ("deepseek-v4-pro-0813", 0.0, 1_000_000, 393_216, None),
+    ("deepseek-v4-pro-0813", 0.0, 1_000_000, 393_216, 0.6),
+    ("kimi-k3.1-pro", 0.6, 351_897, 131_072, None),
 ])
 def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     development_cli, monkeypatch, retry_delays, tmp_path, model, temperature, context, output_limit,
+    discovery_temperature,
 ):
     """The previous path stopped on either SDK exception and used a new loop per turn."""
     _, delivery, output = development_cli
     endpoint = "https://provider.example.test/v1"
     capabilities = tmp_path / "synthetic-provider-capabilities.json"
-    capabilities.write_text(json.dumps([{
-        "endpoint": endpoint, "thinking": "disabled", "model": model,
-        "context_tokens": context, "output_tokens": output_limit, "evidence": "SYNTHETIC_CONTROL_ONLY",
-    }]))
+    verified_routes = json.loads(budget.PROVIDER_CAPABILITIES_PATH.read_text())
+    route, = (row for row in verified_routes if row["model"] == model and row["thinking"] == "disabled")
+    capabilities.write_text(json.dumps([{**route, "endpoint": endpoint}]))
     monkeypatch.setattr(budget, "PROVIDER_CAPABILITIES_PATH", capabilities)
 
     def settings(*, repo, default_model):
@@ -229,9 +231,14 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
         return client
 
     monkeypatch.setattr(openai, "AsyncOpenAI", sdk)
+    budget_options = []
+    if discovery_temperature is not None:
+        configuration = tmp_path / "discovery-budget.json"
+        configuration.write_text(json.dumps({"discovery_temperature": discovery_temperature}))
+        budget_options = ["--budget-config", str(configuration)]
     assert cli.main(["--patient", ALIAS, "--package", str(delivery.parents[2]),
                      "--output", str(output), "--model", model,
-                     "--stop-after", "episode-lifecycle"]) == 0
+                     "--stop-after", "episode-lifecycle", *budget_options]) == 0
     assert len(clients) == 1
     assert len(set(loops)) == 1 and close_loops == [loops[0]]
     assert bodies[0] == bodies[1] == bodies[2] == bodies[3]
@@ -241,7 +248,11 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     assert config["execution_profile"] == "development"
     assert config["model"] == config["provider_capacity"]["model"] == model
     assert {body["model"] for body in bodies} == {config["model"]}
-    assert {body["temperature"] for body in bodies} == {temperature}
+    assert {body["temperature"] for body in bodies[:4]} == {
+        temperature if discovery_temperature is None else discovery_temperature
+    }
+    assert {body["temperature"] for body in bodies[4:]} == {temperature}
+    assert config.get("discovery_temperature") == discovery_temperature
     assert config.get("temperature", 0) == temperature
     assert config["budget"]["effective_request_tokens"] == context
     assert config["request_input_token_limit"] == context - 2_001
@@ -376,6 +387,181 @@ def test_development_reuse_and_rerun_use_only_compatible_outputs(development_cli
     assert len(adapter.calls) == 1
     assert json.loads((revised / "result.json").read_text())["reused_task_count"] == 0
     assert any("Synthetic edited instruction." in (m.content or "") for m in adapter.calls[0].messages)
+
+
+def test_ep12_discovery_001_frozen_discovery_survives_construction_budget_change(development_cli):
+    run, _, _ = development_cli
+    original, _ = run([observation([DISCOVERY])], "--stop-after", "discovery")
+    recovered, _ = run([], "--reuse-from", str(original), "--stop-after", "discovery")
+    result_file = recovered / "result.json"
+    frozen_result = result_file.read_bytes()
+    (recovered / "result.json.gz").write_bytes(gzip.compress(frozen_result))
+    result_file.unlink()
+
+    no_candidates = ProviderObservation(status="SUCCESS", raw_content=json.dumps({
+        "final": {"items": [], "no_cp_reason": "Synthetic source S0001 contains no independent management decision."},
+    }))
+    experiment, adapter = run(
+        [no_candidates], "--semantic-construction", "--frozen-discovery-from", str(recovered),
+        "--max-output-tokens", "12000",
+    )
+    submitted, = adapter.calls
+    assert submitted.max_output_tokens == 12000
+    assert any(json.loads(message.content).get("task") == "discover"
+               for message in submitted.messages
+               if message.role == "user" and (message.content or "").startswith("{"))
+    result = json.loads((experiment / "result.json").read_text())
+    receipt = json.loads((experiment / "frozen-discovery.json").read_text())
+    assert result["discovery"] == json.loads(frozen_result)["discovery"]
+    assert result["real_model_requests"] == 1
+    assert receipt["bound_event_count"] == receipt["original_request_count"] == 1
+    assert receipt["run_id"] != receipt["consumer_run_id"]
+    assert receipt["config_sha256"] != receipt["consumer_config_sha256"]
+    response, = json.loads((experiment / "responses.json").read_text())
+    call, = response["source_calls"]
+    assert Path(call["result_file"]).is_relative_to(original)
+
+
+@pytest.mark.parametrize("changed_input, expected", [
+    ("delivery", "FROZEN_DISCOVERY_SOURCE_SCOPE_MISMATCH"),
+    ("original_response", "FROZEN_DISCOVERY_CALL_INTEGRITY_MISMATCH"),
+])
+def test_ep12_discovery_001_changed_source_or_response_prevents_dispatch(development_cli, changed_input, expected):
+    run, delivery, _ = development_cli
+    archived, _ = run([observation([DISCOVERY])], "--stop-after", "discovery")
+    if changed_input == "delivery":
+        data = json.loads(delivery.read_bytes())
+        source, = data["sources"]
+        source["text"] += " An additional synthetic sentence."
+        source["text_sha256"] = hashlib.sha256(source["text"].encode()).hexdigest()
+        delivery.write_text(json.dumps(data))
+        manifest = delivery.parents[2] / "packaging" / "delivery_file_index.json"
+        index = json.loads(manifest.read_bytes())
+        index["files"][0].update(byte_size=delivery.stat().st_size, sha256=hashlib.sha256(delivery.read_bytes()).hexdigest())
+        manifest.write_text(json.dumps(index))
+    else:
+        response, = (archived / "requests").glob("*.result.json")
+        data = json.loads(response.read_bytes())
+        data["raw_content"] += " altered"
+        response.write_text(json.dumps(data))
+
+    result, adapter = run(
+        [], "--semantic-construction", "--frozen-discovery-from", str(archived),
+        expected_status=2,
+    )
+    assert not adapter.calls
+    assert json.loads((result / "failure.json").read_text())["error"] == expected
+    assert not (result / "frozen-discovery.json").exists()
+
+
+@pytest.mark.parametrize("tampered_origin", [False, True])
+def test_ep12_discovery_002_verifies_archived_cache_origin(development_cli, tmp_path, tampered_origin):
+    run, _, _ = development_cli
+    original, _ = run([observation([DISCOVERY])], "--stop-after", "discovery")
+    replay = tmp_path / "recorded-cache-replay"
+    shutil.copytree(original, replay)
+    responses_path = replay / "responses.json"
+    responses = json.loads(responses_path.read_bytes())
+    response, = responses
+    call, = response["source_calls"]
+    origin_request = original / call["request_file"]
+    origin_result = original / call["result_file"]
+    result = json.loads(origin_result.read_bytes())
+    for field in ("request_file", "result_file"):
+        replay_file = replay / call[field]
+        value = json.loads(replay_file.read_bytes())
+        if field == "result_file":
+            value.update(cache_hit=True, provider_invocation_occurred=False)
+        call[field] += ".gz"
+        (replay / call[field]).write_bytes(gzip.compress(json.dumps(value).encode()))
+        replay_file.unlink()
+    call["raw_response_sha256"] = call.pop("raw_content_sha256")
+    responses_path.write_text(json.dumps(responses))
+    journal = {
+        "request_id": call["request_id"], "run_id": response["run_id"],
+        "stage": "discovery", "unit": "001", "request_sha256": call["request_sha256"],
+        "invocation_id": result["invocation_id"], "status": result["status"],
+        "replayed_from": {
+            "experiment": str(original), "run_id": response["run_id"], "request_file": str(origin_request),
+            "request_sha256": call["request_sha256"], "invocation_id": result["invocation_id"],
+            "status": result["status"],
+        },
+    }
+    (replay / "calls.jsonl").write_text(json.dumps(journal) + "\n")
+    if tampered_origin:
+        result["raw_content"] += " altered"
+        origin_result.write_text(json.dumps(result))
+
+    no_candidates = ProviderObservation(status="SUCCESS", raw_content=json.dumps({
+        "final": {"items": [], "no_cp_reason": "Synthetic source S0001 contains no independent new decision."},
+    }))
+    experiment, adapter = run(
+        [] if tampered_origin else [no_candidates], "--semantic-construction", "--frozen-discovery-from", str(replay),
+        expected_status=2 if tampered_origin else 0,
+    )
+    if tampered_origin:
+        assert json.loads((experiment / "failure.json").read_text())["error"] == "FROZEN_DISCOVERY_CALL_INTEGRITY_MISMATCH"
+        assert not adapter.calls
+        return
+    assert len(adapter.calls) == 1
+    imported, = json.loads((experiment / "responses.json").read_text())
+    verified, = imported["source_calls"]
+    assert verified["verified_provider_origin"]["request_file"] == str(origin_request)
+    assert verified["verified_provider_origin"]["invocation_id"] == result["invocation_id"]
+
+
+@pytest.mark.parametrize("truncated_last", [False, True])
+def test_ep12_discovery_002_rejects_truncation_as_the_final_reply(development_cli, truncated_last):
+    run, _, _ = development_cli
+    archive, _ = run([observation([DISCOVERY])], "--stop-after", "discovery")
+    responses_path = archive / "responses.json"
+    responses = json.loads(responses_path.read_bytes())
+    discovery, = responses
+    successful, = discovery["source_calls"]
+    wire = json.loads((archive / successful["request_file"]).read_bytes())
+    result = json.loads((archive / successful["result_file"]).read_bytes())
+    request_id = successful["request_id"] + "-truncated"
+    wire["request"]["request_id"] = request_id
+    wire["request_sha256"] = digest(wire["request"])
+    raw = '{"final":{"items":['
+    result.update(request_id=request_id, request_sha256=wire["request_sha256"], raw_content=raw,
+                  raw_content_sha256=hashlib.sha256(raw.encode()).hexdigest(),
+                  status="FAILED", finish_reason="length", error_code="OUTPUT_TRUNCATED")
+    attempt = {
+        "request_id": request_id, "request_sha256": wire["request_sha256"], "prompt_sha256": wire["prompt_sha256"],
+        "raw_content_sha256": result["raw_content_sha256"],
+        "request_file": "requests/truncated.request.json", "result_file": "requests/truncated.result.json",
+    }
+    (archive / attempt["request_file"]).write_text(json.dumps(wire))
+    (archive / attempt["result_file"]).write_text(json.dumps(result))
+    discovery["source_calls"].append(attempt)
+    responses_path.write_text(json.dumps(responses))
+    task_path = archive / "tasks/discovery-001.json"
+    task = json.loads(task_path.read_bytes())
+    request_ids = task["receipt"]["request_ids"]
+    request_ids.insert(len(request_ids) if truncated_last else 0, request_id)
+    task_path.write_text(json.dumps(task))
+    result_path = archive / "result.json"
+    overall = json.loads(result_path.read_bytes())
+    overall.pop("content_sha256")
+    overall["live_stage_receipts"] = [task["receipt"]]
+    overall["content_sha256"] = digest(overall)
+    result_path.write_text(json.dumps(overall))
+
+    no_candidates = ProviderObservation(status="SUCCESS", raw_content=json.dumps({
+        "final": {"items": [], "no_cp_reason": "Synthetic source S0001 contains no independent new decision."},
+    }))
+    experiment, adapter = run(
+        [] if truncated_last else [no_candidates], "--semantic-construction", "--frozen-discovery-from", str(archive),
+        expected_status=2 if truncated_last else 0,
+    )
+    if truncated_last:
+        assert json.loads((experiment / "failure.json").read_text())["error"] == "FROZEN_DISCOVERY_CALL_INTEGRITY_MISMATCH"
+        assert not adapter.calls
+        return
+    assert len(adapter.calls) == 1
+    receipt = json.loads((experiment / "frozen-discovery.json").read_text())
+    assert receipt["bound_event_count"] == 1 and receipt["original_request_count"] == 2
 
 
 def test_development_recovers_valid_task_without_completed_stage_response(development_cli, tmp_path):
@@ -561,6 +747,68 @@ def test_ep12_profile_002_truncated_final_is_never_accepted(development_cli):
     assert len(adapter.calls) == 1
     assert not (out / "result.json").exists()
     assert json.loads((out / "calls.jsonl").read_text())["error"] == "OUTPUT_TRUNCATED"
+
+
+@pytest.mark.parametrize("prior_input,changed_prefix", [
+    (4_000, False),
+    (None, False),
+    (97_999, False),
+    (4_000, True),
+])
+def test_ep12_profile_006_construction_keeps_measured_prefix_at_context_limit(
+    development_cli, monkeypatch, prior_input, changed_prefix,
+):
+    run, _, _ = development_cli
+    original_measure = live.TokenMeter.measure
+
+    def estimated_full_request(meter, messages):
+        if messages[-1]["role"] == "tool" and "本次任务是独立的 CP Construction" in messages[0]["content"]:
+            return 98_000
+        return original_measure(meter, messages)
+
+    monkeypatch.setattr(live.TokenMeter, "measure", estimated_full_request)
+    if changed_prefix:
+        prepare = live.GatewayTransport.wire_messages
+
+        def change_system(messages, tools):
+            wire = prepare(messages, tools)
+            if wire[-1]["role"] == "tool":
+                wire[0]["content"] += "\n独立测试中的不同请求。"
+            return wire
+
+        monkeypatch.setattr(live.GatewayTransport, "wire_messages", staticmethod(change_system))
+    tool = ProviderObservation(
+        status="SUCCESS",
+        raw_content=json.dumps({"tool_calls": [{"name": "read_source", "arguments": {"source_handle": "S0001"}}]}),
+        usage=Usage(status="REPORTED" if prior_input is not None else "UNKNOWN",
+                    prompt_tokens=prior_input, completion_tokens=None, total_tokens=None),
+    )
+    final = ProviderObservation(status="SUCCESS", raw_content=json.dumps({
+        "final": {"items": [], "no_cp_reason": "Synthetic S0001 has no further opportunity in scope."},
+    }))
+    succeeds = prior_input == 4_000 and not changed_prefix
+    out, adapter = run([observation([DISCOVERY]), tool, final], "--semantic-construction",
+                       "--context-window", "100000", "--max-output-tokens", "50000",
+                       expected_status=0 if succeeds else 2)
+    if not succeeds:
+        assert len(adapter.calls) == 2
+        assert json.loads((out / "failure.json").read_text())["error"] == (
+            "FULL_REQUEST_CONTEXT_CAP_REQUIRES_EXPLICIT_REBATCH"
+        )
+        return
+
+    _, prior, continued = adapter.calls
+    assert continued.messages[:len(prior.messages)] == prior.messages
+    records = [json.loads(p.read_text()) for p in (out / "requests").glob("*.request.json")]
+    earlier, = [row for row in records if row["request"]["request_id"] == prior.request_id]
+    adjusted, = [row for row in records if "context_calibration" in row]
+    calibration = adjusted["context_calibration"]
+    assert calibration["prior_request_sha256"] == earlier["request_sha256"]
+    assert calibration["prior_provider_prompt_tokens"] == prior_input
+    assert calibration["uncalibrated_input_tokens"] == 98_000
+    assert adjusted["estimated_input_tokens"] == prior_input + calibration["estimated_suffix_tokens"]
+    assert adjusted["estimated_input_tokens"] + continued.max_output_tokens <= 98_000
+    assert (out / "cp-construction-experiment.json").is_file()
 
 
 def test_ep12_profile_003_real_attempt_deadline_and_retry_limit(development_cli, monkeypatch):

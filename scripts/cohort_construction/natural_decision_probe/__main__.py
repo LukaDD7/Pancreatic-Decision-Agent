@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 import sys
 
-from .batch import DEPLOYMENTS, MANIFEST, prepare, real_inputs, synthetic_inputs, verified_routes
+from .batch import DEPLOYMENTS, MANIFEST, continuous_inputs, prepare, real_inputs, synthetic_inputs, verified_routes
+from .decision_contract import revised_prompt
 from .evidence import NeedsReview, checked_json
 from .investigator import investigate
 from .runner import PROBE, boyu_client, new_key, private_path, read_prompt, run_trajectory
@@ -17,9 +18,12 @@ def main(argv=None):
     commands.add_parser("prepare", help="verify and freeze Batch 001 locally")
     synthetic = commands.add_parser("synthetic", help="model call with the checked-in fictional control")
     synthetic.add_argument("--model", choices=DEPLOYMENTS, required=True)
-    real = commands.add_parser("decide", help="execute one authorized Batch 001 unit")
+    real = commands.add_parser("decide", help="execute one authorized Natural Decision unit")
     real.add_argument("--patient", required=True)
     real.add_argument("--model", choices=DEPLOYMENTS, required=True)
+    real.add_argument("--episode", type=Path, help="Use a private released Episode with verified Visibility")
+    real.add_argument("--construction", type=Path, help="Source archive bound to --episode")
+    real.add_argument("--through-cp", help="End after this ordered CP in the released Episode")
     branch = commands.add_parser("replay", help="replay a verified original as a separate branch")
     branch.add_argument("--parent", type=Path, required=True)
     branch.add_argument("--from-cp", required=True)
@@ -34,6 +38,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "investigate" and args.max_output_tokens is not None and args.max_output_tokens < 1:
         parser.error("--max-output-tokens must be positive")
+    if args.command == "decide":
+        if (args.episode is None) != (args.construction is None):
+            parser.error("--episode and --construction must be supplied together")
+        if args.through_cp and args.episode is None:
+            parser.error("--through-cp requires --episode")
     try:
         if args.command == "prepare":
             manifest = prepare()
@@ -47,7 +56,18 @@ def main(argv=None):
             route = verified_routes()[0][args.model]
             output = PROBE / "trajectories" / new_key("SYNTHETIC")
         elif args.command == "decide":
-            turns, scope, route, run_key = real_inputs(args.patient, args.model)
+            if args.episode is None:
+                turns, scope, route, run_key = real_inputs(args.patient, args.model)
+            else:
+                turns, scope = continuous_inputs(
+                    private_path(args.episode), private_path(args.construction), through_cp=args.through_cp,
+                )
+                if scope["patient"] != args.patient:
+                    raise NeedsReview("DECISION_PATIENT_DOES_NOT_MATCH_EPISODE")
+                route = verified_routes()[0][args.model]
+                run_key = new_key("EPISODE-" + args.patient)
+                prompt = revised_prompt(prompt)
+                options["decision_contract"] = "v2"
             output = PROBE / "trajectories" / run_key
         else:
             parent, _ = checked_json(private_path(args.parent))

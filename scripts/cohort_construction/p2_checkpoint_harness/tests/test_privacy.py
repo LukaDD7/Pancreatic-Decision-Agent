@@ -65,6 +65,13 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(deidentify_text("虚构市示例区测试路8号可作为研究地点"),
                          "虚构市示例区测试路8号可作为研究地点")
 
+    def test_r1b_006_closes_partially_redacted_address_with_fullwidth_number(self):
+        result = deidentify_text("住址：[地址已去标识化]虚构村示例组２５号。腹部CT未见新病灶。")
+        self.assertEqual(result, "住址：[地址已去标识化]。腹部CT未见新病灶。")
+        self.assertEqual(deidentify_text(result), result)
+        control = "住址：[地址已去标识化]。随访病房5号，第三方提及虚构村２５号。"
+        self.assertEqual(deidentify_text(control), control)
+
     def test_email_does_not_consume_surrounding_punctuation(self):
         self.assertEqual(
             deidentify_text("联系（synthetic.case+tag@example.invalid）。"),

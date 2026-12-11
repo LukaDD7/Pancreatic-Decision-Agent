@@ -136,19 +136,19 @@ def reissue_scale06(patch_path, output, *, source_key=None):
                                        snap.receipt["state_sha256"])[0] for snap in snapshots}
         run = ledger.path(checkpoints[snapshots[0].cp]["visibility_state"]).parent.parent.parent
         run_manifest, _ = checked_json(run / "run-manifest.json", snapshots[0].receipt["manifest_sha256"])
-        originals, _ = _archive(construction, run_manifest)
+        originals, _, _ = _archive(construction, run_manifest)
         parent_row = ledger.runs[original_key]
         parent_archive = ledger.path(parent_row["construction_experiment"]).parent
         if _byte_sha(parent_archive / "sources.json.gz") != patch["input_archive_sha256"]:
             raise NeedsReview("REVIEWED_REDACTION_ARCHIVE_CHANGED")
         if source_key == original_key:
-            if make_scope("REAL_DEVELOPMENT_REPLAY", binding, freeze_turns(snapshots)) != case["scope"]:
+            if make_scope("REAL_DEVELOPMENT_REPLAY", binding, freeze_turns(snapshots, archived=True)) != case["scope"]:
                 raise NeedsReview("PARENT_EPISODE_CHANGED")
         else:
             parent_run = ledger.path(parent_row["episode_receipt"]).parent.parent
             parent_manifest, _ = checked_json(parent_run / "run-manifest.json",
                                              case["checkpoints"][0]["manifest_sha256"])
-            parent_sources, _ = _archive(parent_archive, parent_manifest)
+            parent_sources, _, _ = _archive(parent_archive, parent_manifest)
             source_keys = {(r.source_id, r.source_version, r.text_sha256) for r in originals.values()}
             reviewed_keys = {(r.source_id, r.source_version, r.text_sha256) for r in parent_sources.values()}
             if source_keys != reviewed_keys:
@@ -205,8 +205,8 @@ def reissue_scale06(patch_path, output, *, source_key=None):
                             "selection_issues_kept_outside_projection": sum(issue["source_handle"] not in projected
                                                                             for issue in issues)})
 
-    turns = freeze_turns(reissued, rulings=narrower_projection_resets(reissued, states))
-    parent_turns = freeze_turns(snapshots, rulings=narrower_projection_resets(snapshots, states))
+    turns = freeze_turns(reissued, rulings=narrower_projection_resets(reissued, states), archived=True)
+    parent_turns = freeze_turns(snapshots, rulings=narrower_projection_resets(snapshots, states), archived=True)
     for earlier, later in zip(parent_turns, turns, strict=True):
         if (earlier["cp"] != later["cp"] or earlier["reset"] != later["reset"]
                 or {event["event"] for event in earlier["delta"]} != {event["event"] for event in later["delta"]}):

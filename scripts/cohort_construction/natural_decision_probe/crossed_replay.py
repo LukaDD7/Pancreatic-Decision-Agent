@@ -1,23 +1,33 @@
-"""Re-run the sealed Batch 001 design under the PI's v2 decision contract."""
+"""Replay sealed Batch 001 or verified Episode artifacts in a crossed batch."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import unified_diff
+import fcntl
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
+import subprocess
+from uuid import uuid4
 from zipfile import ZipFile
 
 import httpx
 
+from .batch import continuous_inputs, verified_routes
 from .decision_contract import decision_schema, revised_prompt
-from .evidence import NeedsReview
-from .runner import (PROBE, _check_turns, boyu_client, private_path, read_original,
-                     read_prompt, run_trajectory, save)
+from .evidence import NeedsReview, checked_json
+from .runner import (PARAMETERS, PROBE, ROOT, _check_turns, _visibility_prefix, boyu_client, private_path,
+                     read_original, read_prompt, run_trajectory, save)
 
 
 BASELINE = PROBE / "exports/BATCH_001_CROSSED_A1_RESULTS_AND_INPUTS.zip"
 BASELINE_SHA256 = "2dc07378e4388ca614bb9a9dc306ac5419a92bcc93d5e379aba0175e65840fc8"
+EPISODE_DEPLOYMENTS = ("deepseek-v4-pro-0813", "kimi-k3.1-pro", "z-ai/glm-5.3")
+ARCHIVED_ROUTE_PARAMETERS = {
+    "kimi-k3.1-pro": {"temperature": 0.6},
+    "z-ai/glm-5.3": {"max_tokens": 32768},
+}
 
 
 def bytes_sha(blob):
@@ -96,7 +106,120 @@ def freeze(output, baseline, material=PROBE, contract="v2"):
     return active_prompt, jobs
 
 
-def execute(output, prompt, jobs, workers, contract="v2"):
+def episode_routes(models):
+    routes, exclusions = {}, []
+    for model in models:
+        try:
+            if model in ARCHIVED_ROUTE_PARAMETERS:
+                archived, _ = checked_json(PROBE / "crossed-contract-v2/manifest.json")
+                parameters = {**PARAMETERS, "model": model, **ARCHIVED_ROUTE_PARAMETERS[model]}
+                candidates = [
+                    route for job in archived["jobs"]
+                    if (route := job.get("route")) and route.get("parameters") == parameters
+                    and route.get("reported_model") == model.rsplit("/", 1)[-1]
+                    and route.get("provider") == "boyu"
+                    and route.get("endpoint")
+                ]
+                if (archived["contract"] != "v2" or not candidates
+                        or any(route != candidates[0] for route in candidates)):
+                    raise NeedsReview(f"ARCHIVED_EPISODE_ROUTE_MISMATCH: {model}")
+                routes[model] = candidates[0]
+            else:
+                verified, _ = verified_routes((model,))
+                routes[model] = verified[model]
+        except (NeedsReview, OSError, TypeError, ValueError, KeyError) as exc:
+            reason = str(exc) if isinstance(exc, NeedsReview) else type(exc).__name__
+            exclusions.append({"model": model, "reason": reason})
+    return routes, exclusions
+
+
+def freeze_episodes(output, index_path, models, resume=False):
+    index, index_hash = checked_json(private_path(index_path))
+    routes, route_exclusions = episode_routes(models)
+    prompt = revised_prompt(read_prompt())
+    schema = json.dumps(decision_schema(action_ids=True), indent=2) + "\n"
+    cells, jobs, exclusions, seen = {}, [], [], set()
+    for entry in index["cells"]:
+        try:
+            harness = entry["harness"].replace("/", "_")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", harness):
+                raise NeedsReview("INVALID_EPISODE_HARNESS_LABEL")
+            episode = private_path(entry["episode"])
+            construction = private_path(entry["construction"])
+            published, episode_hash = checked_json(episode)
+            split_runs = entry.get("split_runs")
+            if split_runs is not None:
+                split_runs = {
+                    cp: {**paths, "run": private_path(paths["run"])}
+                    for cp, paths in split_runs.items()
+                }
+            turns, scope = continuous_inputs(
+                episode, construction, expected=episode_hash, split_runs=split_runs,
+            )
+            _check_turns(turns, scope)
+            patient = scope["patient"]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", patient):
+                raise NeedsReview("INVALID_EPISODE_PATIENT_LABEL")
+        except (NeedsReview, OSError, TypeError, ValueError, KeyError) as exc:
+            exclusions.append({"cell": entry, "reason": str(exc) if isinstance(exc, NeedsReview) else type(exc).__name__})
+            continue
+        key = f"{patient}/{harness}"
+        if key in seen:
+            raise NeedsReview("DUPLICATE_EPISODE_CELL")
+        seen.add(key)
+        cells[key] = {"scope": scope, "turns": turns}
+        for model, route in routes.items():
+            job_key = f'{key}/{model.rsplit("/", 1)[-1]}'
+            prefix = entry.get("visibility_prefixes", {}).get(model)
+            if prefix is not None:
+                try:
+                    _visibility_prefix(prefix, turns, scope, route, prompt)
+                except (NeedsReview, OSError, TypeError, ValueError, KeyError) as exc:
+                    exclusions.append({"key": job_key, "reason": str(exc) if isinstance(exc, NeedsReview)
+                                       else type(exc).__name__})
+                    continue
+            jobs.append({"key": job_key, "patient": patient, "harness": harness,
+                         "episode": str(episode), "construction": str(construction), "route": route,
+                         "scope": scope, "turns": turns,
+                         "phases": {turn["cp"]: published["checkpoints"][turn["cp"]]["phase"] for turn in turns},
+                         **({"visibility_prefix": prefix} if prefix is not None else {})})
+    manifest = {
+        "contract": "v2", "episode_index_sha256": index_hash,
+        "prompt_sha256": bytes_sha(prompt.encode()), "schema_sha256": bytes_sha(schema.encode()),
+        "code_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "implementation_sha256": {
+            name: bytes_sha((Path(__file__).with_name(name)).read_bytes())
+            for name in ("crossed_replay.py", "batch.py", "evidence.py", "runner.py", "decision_contract.py")
+        },
+        "environment_cp_count": sum(len(cell["turns"]) for cell in cells.values()),
+        "output_positions": sum(len(job["turns"]) for job in jobs),
+        "checkpoints": {key: [turn["cp"] for turn in cell["turns"]] for key, cell in cells.items()},
+        "exclusions": exclusions,
+        "route_exclusions": route_exclusions,
+        "jobs": [{key: value for key, value in job.items() if key != "turns"} for job in jobs],
+    }
+    if resume:
+        frozen, _ = checked_json(output / "manifest.json")
+        if frozen != manifest or any((output / filename).read_text() != content for filename, content in (
+            ("decision.system.txt", prompt), ("schema.json", schema),
+        )):
+            raise NeedsReview("CROSSED_EPISODE_PLAN_CHANGED")
+        for key, cell in cells.items():
+            stored, _ = checked_json(output / "inputs" / key / "dispatch.json")
+            _check_turns(stored["turns"], stored["scope"])
+            if stored["scope"] != cell["scope"]:
+                raise NeedsReview("CROSSED_EPISODE_DISPATCH_MISMATCH")
+    else:
+        output.mkdir(mode=0o700, parents=True, exist_ok=False)
+        write_text(output / "decision.system.txt", prompt)
+        write_text(output / "schema.json", schema)
+        for key, cell in cells.items():
+            save(output / "inputs" / key / "dispatch.json", cell)
+        save(output / "manifest.json", manifest)
+    return prompt, jobs
+
+
+def execute(output, prompt, jobs, workers, contract="v2", *, resume=False):
     def work(job):
         route = job["route"]
 
@@ -106,7 +229,9 @@ def execute(output, prompt, jobs, workers, contract="v2"):
                 return client.post(route["endpoint"], json=payload)
 
         folder = output / "runs" / job["key"]
-        result = run_trajectory(job["turns"], job["scope"], route, prompt, folder, send, decision_contract=contract)
+        result = run_trajectory(job["turns"], job["scope"], route, prompt, folder, send,
+                                decision_contract=contract, resume_existing=resume,
+                                visibility_prefix=job.get("visibility_prefix"))
         if result["status"] == "COMPLETE":
             read_original(folder / "trajectory.json", job["turns"], prompt)
         return {"key": job["key"], "status": result["status"], "checkpoints": len(result["checkpoints"]),
@@ -124,7 +249,9 @@ def execute(output, prompt, jobs, workers, contract="v2"):
                        "error_type": type(exc).__name__, "reason": str(exc)}
             results.append(row)
             print(json.dumps(row, ensure_ascii=False), flush=True)
-    save(output / "execution.json", {"results": results})
+    ledger = "execution.json" if not resume else f"execution-resume-{uuid4().hex}.json"
+    save(output / ledger, {"results": results})
+    return results
 
 
 def main():
@@ -133,6 +260,9 @@ def main():
     parser.add_argument("--baseline-material", type=Path, default=PROBE,
                         help="Private directory containing the original Batch 001 run receipts")
     parser.add_argument("--contract", choices=("r1a", "v2"), default="v2")
+    parser.add_argument("--episodes", type=Path, help="Private JSON index of released Episode/Construction pairs")
+    parser.add_argument("--decision-model", choices=EPISODE_DEPLOYMENTS, action="append")
+    parser.add_argument("--resume", action="store_true", help="Continue an existing --episodes batch")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=15)
     parser.add_argument("--execute", action="store_true", help="Dispatch actual model requests")
@@ -140,6 +270,22 @@ def main():
     if args.workers < 1:
         parser.error("workers must be positive")
     output = private_path(args.output)
+    if args.episodes:
+        if args.contract != "v2":
+            parser.error("--episodes uses Contract V2")
+        models = tuple(dict.fromkeys(args.decision_model or EPISODE_DEPLOYMENTS))
+        prompt, jobs = freeze_episodes(output, args.episodes, models, args.resume)
+        print(f"Frozen {len(jobs)} trajectories and {sum(len(j['turns']) for j in jobs)} positions.", flush=True)
+        if not jobs:
+            return 2
+        if args.execute:
+            with (output / ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                results = execute(output, prompt, jobs, args.workers, resume=args.resume)
+            return 0 if all(row["status"] == "COMPLETE" for row in results) else 2
+        return 0
+    if args.resume or args.decision_model:
+        parser.error("--resume and --decision-model require --episodes")
     prompt, jobs = freeze(output, args.baseline, private_path(args.baseline_material), args.contract)
     print(f"Frozen {len(jobs)} trajectories and {sum(len(j['turns']) for j in jobs)} positions.", flush=True)
     if args.execute:
@@ -147,4 +293,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

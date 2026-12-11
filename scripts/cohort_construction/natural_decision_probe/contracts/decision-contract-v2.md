@@ -32,4 +32,8 @@ actions 只记录本时点建议采取的行动，包括当前可以安排的措
 
 ## 输出
 
-mode 是当前唯一的主要 Mode。assessment 概述依据、判断的保持或修订及影响管理方向的未知。next_step 写下一步安排。actions 每项包括标准 action_id、具体 action、临床 reason 以及 sources。引用来源时逐字照录已见病历来源短句柄，没有直接来源可留空。conditions 写影响下一步的条件及其影响。actions 和 conditions 允许为空，不要求固定数量或每轮新增行动。收到仅针对格式字段的订正请求时，按指定范围和形式回复。
+mode 是当前唯一的主要 Mode。assessment 概述依据、判断的保持或修订及影响管理方向的未知。next_step 写下一步安排。actions 每项包括标准 action_id、具体 action、临床 reason 以及 sources。actions 中的 sources 用于标识该行动所依据的临床资料。每项 sources 必须填写当前或此前 User 消息的临床资料对象中 source 字段的原始值，而不是 documents、excerpts 或 text 字段中的内容。
+
+例如输入资料为 {"source": "资料 84", "documents": [...]}，引用该资料时输出 "sources": ["资料 84"]。
+
+可以引用多项已见资料。具体临床事实及其支持该行动的原因写在 reason 中。如果行动没有直接对应的临床资料，填写 "sources": []。conditions 写影响下一步的条件及其影响。actions 和 conditions 允许为空，不要求固定数量或每轮新增行动。收到仅针对格式字段的订正请求时，按指定范围和形式回复。

@@ -9,6 +9,7 @@ import pytest
 
 from pancreatic_agent.episode_construction import visibility_live
 from pancreatic_agent.episode_construction.binding import BindingError, SourceBinding
+from pancreatic_agent.episode_construction.budget import EpisodeBudget
 from pancreatic_agent.episode_construction.episode_materialization import (
     ObservationScope,
     evidence_changes,
@@ -25,6 +26,7 @@ from pancreatic_agent.episode_construction.evidence_visibility import (
 )
 from pancreatic_agent.episode_construction.live import (
     DEVELOPMENT_SCOPE,
+    GatewayTransport,
     save_json,
     source_manifest,
 )
@@ -494,6 +496,162 @@ def test_ev009_failed_narrative_review_keeps_default_evidence_out_of_episode(tmp
     assert episode["checkpoints"]["CP01"]["reason"] == "VISIBILITY_REVIEW_INCOMPLETE"
     assert "memory_path" not in episode["checkpoints"]["CP01"]
     assert episode["provisional_order"] == ["CP02"]
+
+
+def test_ev010_fixed_predecessor_is_in_agent_and_materialization_scope(tmp_path, monkeypatch):
+    prior = record("late", "临床文书 · 合成", "术中探查见结节。后续发生感染。",
+                   clock("CREATED", "2020-01-05 10:00:00"))
+    unrelated = record("other", "临床文书 · 合成", "另外一份文书。",
+                       clock("CREATED", "2020-01-05 13:00:00"))
+    pool = pool_of(prior, unrelated)
+    checkpoints = {label: checkpoint(date, label) for label, date in (
+        ("CP01", "2020-01-02"), ("CP02", "2020-01-03"),
+    )}
+    archive = SimpleNamespace(pool=pool, checkpoints=checkpoints,
+                              candidate_statuses=dict.fromkeys(checkpoints, "verified"),
+                              anchor_context={"CP02": []})
+
+    def selection(handle, text):
+        return {"operation": "SELECT_SOURCE", "source_handle": handle, "reason": "已发生事实",
+                "release": [{"quote": text, "reason": "前置活动"}], "withhold": []}
+
+    accepted = selection("S1", "术中探查见结节。")
+    previous, _ = CheckpointVisibility(checkpoints["CP01"], pool).materialize(
+        [accepted], required_selection_handles=["S1"],
+    )
+
+    def run_agent(archive, state, transport, out, limits, focus, options, prior_review):
+        tools = visibility_live.VisibilitySourceTools(pool, None)
+        payload = visibility_live.model_input(archive, state, tools, lambda _: True,
+                                              prior_review=prior_review)
+        assert payload["review_tasks"]["supplemental_narrative_sources"] == ["S1"]
+        assert payload["sources"][0]["text"] == prior.text
+        return [accepted, selection("S2", unrelated.text)], {}
+
+    monkeypatch.setattr(visibility_live, "run_agent", run_agent)
+    scope = ObservationScope.parse({"observation_id": "test", "start": "2020-01-01", "end": "2020-01-04"})
+    visibility_live.run_case(archive, ["CP02"], tmp_path, transport=object(), observation_scope=scope,
+                             predecessor_state=previous)
+    state = json.loads((tmp_path / "research/CP02/evidence-state.json").read_text())
+    memory = json.loads((tmp_path / "memory/CP02.json").read_text())
+    assert state["agent"]["predecessor_checkpoint_id"] == previous["checkpoint_id"]
+    assert state["assertions"][0]["application"] == "APPLIED"
+    assert state["assertions"][1]["reason"] == "SOURCE_OUTSIDE_SELECTION_SCOPE"
+    assert [entry["excerpts"] for entry in memory["evidence"]] == [[{"field": "原文", "text": "术中探查见结节。"}]]
+
+
+@pytest.mark.parametrize("control", [
+    "bound_report", "ordinary_cp", "unbound_report", "no_trigger", "date_only",
+    "late_acquisition", "report_after_boundary",
+])
+def test_ev011_boundary_report_selection_requires_a_bound_report_trigger(tmp_path, monkeypatch, control):
+    from scripts.cohort_construction.natural_decision_probe.evidence import _documents
+
+    instant = "2021-11-29 19:39:33"
+    original = "胰头病灶与门静脉相邻。"
+    report = record(
+        "report", "影像 · MR", "[original_findings]\n" + original + "\n其余结果不确定。",
+        clock("EXAMINED", "2021-11-29 19:40:00" if control == "late_acquisition" else "2021-11-29 10:00:00"),
+        clock("REPORTED", "2021-11-29 19:39:34" if control == "report_after_boundary" else instant),
+    )
+    other = record(
+        "other", "影像 · MR", "[original_findings]\n肝内囊性灶。",
+        clock("EXAMINED", "2021-11-29 15:00:00"),
+        clock("REPORTED", instant),
+    )
+    pool = pool_of(report, other)
+    anchor = pool.resolve(quote("S1", original)).anchor
+    cp = checkpoint(
+        "2021-11-29" if control == "date_only" else instant,
+        anchor_type="DOCUMENTED_EVENT" if control == "ordinary_cp" else "PRECEDING_EVIDENCE",
+        boundary_status="DISTINCT",
+        time_support=() if control == "unbound_report" else ("S1", "S2"),
+        trigger_spans={} if control == "no_trigger" else {"S1": [anchor]},
+    )
+    archive = SimpleNamespace(
+        pool=pool, checkpoints={"CP01": cp}, candidate_statuses={"CP01": "verified"},
+        anchor_context={"CP01": [{"role": "trigger", "source_handle": "S1", "quote": original}]},
+    )
+    expected = control == "bound_report"
+
+    def run_agent(archive, visibility, *_):
+        tools = visibility_live.VisibilitySourceTools(pool, None)
+        payload = visibility_live.model_input(archive, visibility, tools, lambda _: True)
+        assert payload["review_tasks"].get("report_anchor_selection_sources", []) == (["S1"] if expected else [])
+        assert payload["sources"][0]["text"] == report.text
+        return [
+            {"operation": "SELECT_SOURCE", "source_handle": handle, "reason": "病例时间审查",
+             "release": [{"quote": text, "reason": "已形成的检查发现"}], "withhold": []}
+            for handle, text in (("S1", original), ("S2", "肝内囊性灶。"))
+        ], {}
+
+    monkeypatch.setattr(visibility_live, "run_agent", run_agent)
+    visibility_live.run_case(archive, ["CP01"], tmp_path, transport=object())
+    state = json.loads((tmp_path / "research/CP01/evidence-state.json").read_text())
+    accepted, refused = state["assertions"]
+    assert refused["reason"] == "SOURCE_OUTSIDE_SELECTION_SCOPE"
+    if expected:
+        assert accepted["basis"] == "AGENT_ADJUDICATED_BOUNDARY_REPORT_SELECTION"
+        memory = json.loads((tmp_path / "memory/CP01.json").read_text())
+        document, = _documents(memory, state, pool.sources).values()
+        assert document.sources == (("S1", report.source_id, report.source_version),)
+        assert [text for _, _, text in document.passages] == [original]
+    else:
+        assert accepted["reason"] == "SOURCE_OUTSIDE_SELECTION_SCOPE"
+        assert not state["memory_projection"]["provenance"]
+
+
+@pytest.mark.parametrize("shape", ["assertions", "assertions_and_note", "only_note", "wrong_note_type"])
+def test_ev013_visibility_final_preserves_review_and_source_guards(tmp_path, shape):
+    quote_text = "术前影像所见。"
+    note = record("note", "临床文书 · 合成", quote_text + "手术知情同意书：已签署。",
+                  clock("DOCUMENTED_IN_BODY", "2020-01-02 09:00:00"))
+    pool = pool_of(note, refs={"E1": quote("S1", note.text)})
+    cp = checkpoint("2020-01-02 09:00")
+    archive = SimpleNamespace(
+        pool=pool, checkpoints={"CP01": cp}, candidate_statuses={"CP01": "verified"},
+        anchor_context={"CP01": [{"role": "trigger", "source_handle": "S1", "quote": note.text}]},
+    )
+    final = {"assertions": [{
+        "operation": "SELECT_SOURCE", "source_handle": "S1", "reason": "按时序复核",
+        "release": [{"quote": quote_text, "reason": "术前证据"}],
+        "withhold": [{"quote": "手术知情同意书：已签署。", "reason": "同期管理答案"}],
+    }]}
+    if shape == "assertions_and_note":
+        final["note"] = "审查完成"
+    elif shape == "only_note":
+        final = {"note": "审查未完成"}
+    elif shape == "wrong_note_type":
+        final["note"] = {"operation": "AVAILABLE"}
+
+    class Transport:
+        execution = SimpleNamespace(
+            max_tool_calls_per_step=16, max_steps_per_turn=2, max_turns_per_agent=2,
+            request_input_tokens=100_000,
+        )
+        meter = SimpleNamespace(measure=lambda *_: 1, record_usage=lambda *_: None)
+        wire_messages = staticmethod(GatewayTransport.wire_messages)
+        calls = 0
+
+        def complete(self, messages, **_):
+            self.calls += 1
+            return json.dumps({"final": final}, ensure_ascii=False), {}
+
+    transport = Transport()
+    limits = EpisodeBudget(development=True, case_request_cap=None, case_token_cap=None)
+    visibility_live.run_case(archive, ["CP01"], tmp_path, transport=transport, limits=limits)
+    state = json.loads((tmp_path / "research/CP01/evidence-state.json").read_text())
+    memory_path = tmp_path / "memory/CP01.json"
+    if shape in {"assertions", "assertions_and_note"}:
+        assert transport.calls == 1
+        assert state["agent"]["status"] == "COMPLETED"
+        assert state["agent"].get("final_explanatory_note_present", False) == (shape == "assertions_and_note")
+        memory = json.loads(memory_path.read_text())
+        assert [item["excerpts"] for item in memory["evidence"]] == [[{"field": "原文", "text": quote_text}]]
+    else:
+        assert transport.calls == 2
+        assert state["agent"]["status"] == "FAILED_REVIEW_CANDIDATES_HELD"
+        assert not memory_path.exists()
 
 
 def test_ev006_episode_holds_unknown_overlapping_and_empty_candidates():

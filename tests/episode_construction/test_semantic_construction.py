@@ -1,0 +1,451 @@
+"""Regression controls for clinical review corrections and question binding."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pancreatic_agent.episode_construction.construction_review import (
+    check_candidates, discovery_events, evidence_index, review_construction,
+)
+from pancreatic_agent.episode_construction.visibility_live import Archive, VisibilitySourceTools
+
+from test_evidence_visibility import clock, pool_of, record
+
+
+def inputs():
+    source = record("lab", "检验 · 合成", "已采样。", clock("SAMPLED", "2020-01-01T10:00:00"))
+    tools = VisibilitySourceTools(pool_of(source), None)
+    evidence = {"evidence_ref": "E01", "source_handle": "S1", "quote": source.text}
+    task = {"input": {"clinical_events": [{"evidence": [evidence]}]}}
+    item = {
+        "decision_question": "检验已经证实合成结果，是否推进？",
+        "decision_window_end": "2020-01-01T11:00:00",
+        "time_basis": "采样记录为评估提供时间依据。",
+        "time_support": ["S1"],
+        "anchor_type": "PRECEDING_EVIDENCE",
+        "phase": "PREOPERATIVE",
+        "boundary_status": "DISTINCT",
+        "distinctness_reason": "评估是否需要继续取得证据。",
+        "trigger_refs": ["E01"],
+        "reconstruction_refs": [],
+        "uncertainties": [],
+        "predecessor_cp": None,
+        "relation_basis": "独立的初次判断。",
+    }
+    return task, tools, item
+
+
+def scripted(*patches):
+    requests = []
+    responses = iter(patches)
+
+    def act(payload):
+        requests.append(json.loads(payload))
+        return SimpleNamespace(ok=True, stop="FINAL", final={"items": next(responses)})
+
+    return SimpleNamespace(act=act), requests
+
+
+def patch(cp, **values):
+    return {"checkpoint": cp, "disposition": "PASS", "review_reason": "有独立管理机会。", **values}
+
+
+def test_ep12_construction_010_time_binding_keeps_report_body_out_and_flags_unknown_clock():
+    _, tools, item = inputs()
+    report = record("later", "影像 · 合成", "稍后形成的结果。",
+                    clock("EXAMINED", "2020-01-01T10:30:00"), clock("REPORTED", "2020-01-02T11:00:00"))
+    tools = VisibilitySourceTools(pool_of(tools.source("S1"), report), None)
+    task = {"input": {"clinical_events": [{"evidence": [
+        {"evidence_ref": "E01", "source_handle": "S1", "quote": "已采样。"},
+    ]}]}}
+    candidate = {**item, "time_support": ["S1", "S2"]}
+    broken = {**candidate, "time_support": ["S404"]}
+    repair = {"checkpoint": "CP02", "review_reason": "更正记录时钟来源。", "candidate": {"time_support": ["S2"]}}
+    agent, requests = scripted([candidate, broken], [repair])
+    artifacts = {}
+    review_construction(agent, task, tools, artifacts.__setitem__, incremental_v6=True)
+    assert [r["task"] for r in requests] == ["discover", "repair"]
+    assert set(requests[1]["candidates"]) == {"CP02"}
+    issues = requests[1]["candidates"]["CP02"]["issues"]
+    assert issues["time_support_issues"] == [{"code": "SOURCE_UNAVAILABLE", "source_handle": "S404"}]
+    for row in artifacts["cp-construction-validation"]["verified"]:
+        assert [c["source_handle"] for c in row["resolved_citations"]] == ["S1"]
+        assert [(c["source_handle"], c["role"]) for c in row["time_support_clock_bindings"]] == [("S2", "EXAMINED")]
+
+
+@pytest.mark.parametrize(("case", "route", "cp", "witness", "repair_count"), [
+    ("SCALE-01", "kimi-k3.1-pro/SCALE-01-bi3iuhxo", "CP02", ("S0036", "EXAMINED"), 0),
+    ("SCALE-02", "kimi-k3.1-pro/SCALE-02-o_fm337h", "CP06", ("S0022", "DOCUMENTED_IN_BODY"), 0),
+    ("SCALE-03", "z-ai_glm-5.3-capacity-retry/SCALE-03-ugcwro3g", "CP03", ("S0614", "REPORTED"), 3),
+])
+def test_ep12_construction_010_replays_frozen_agent_submissions(case, route, cp, witness, repair_count):
+    root = Path(__file__).resolve().parents[2] / "private/v6-expanded-replay-20261211/construction" / case / route
+    if not root.is_dir():
+        pytest.skip("Frozen development artifacts are available only in the project workspace")
+    archive = Archive(root)
+    index = int(cp[2:]) - 1
+    old, = [r for r in archive.read("cp-construction-validation")["review_required"] if r["item_index"] == index]
+    assert "TIME_BASIS_SOURCE_CITATION_REQUIRED" in old["contract_issues"]
+    rounds = {name: json.loads((root / f"{name}.json").read_bytes()) for name in (
+        "cp-construction-initial",
+        *(("cp-construction-discovery-repair-01",) if repair_count else ()),
+    )}
+    repairs = [json.loads(f.read_bytes()) for f in sorted(root.glob("cp-construction-review-*-result.json"))]
+    responses = iter([*rounds.values(), *repairs])
+    requests, artifacts = [], {}
+
+    def act(payload):
+        requests.append(json.loads(payload))
+        return SimpleNamespace(**next(responses))
+
+    review_construction(SimpleNamespace(act=act), archive.read("cp-construction-input")["input"],
+                        VisibilitySourceTools(archive.pool, None), artifacts.__setitem__, incremental_v6=True)
+    actual_repairs = [r for r in requests if r["task"] == "repair"]
+    assert len(actual_repairs) == repair_count
+    assert all(set(r["candidates"]) == {cp} for r in actual_repairs)
+    new, = [r for r in artifacts["cp-construction-validation"]["verified"] if r["item_index"] == index]
+    assert [(b["source_handle"], b["role"]) for b in new["time_support_clock_bindings"]] == [witness]
+    if repair_count:
+        assert actual_repairs[0]["candidates"][cp]["issues"]["time_support_issues"][0]["source_handle"] == "S0029"
+        assert actual_repairs[1]["candidates"][cp]["issues"]["temporal_flags"][0]["source_handle"] == "S0668"
+        assert artifacts["cp-construction-review-00-result"] == repairs[0]
+    assert archive.candidate_statuses[cp] == "review_required"
+
+
+def test_ep12_construction_002_recovers_note_only_submission_in_same_session():
+    task, tools, item = inputs()
+    requests = []
+    responses = iter([
+        {"note": "已发现候选。"},
+        {"items": [item]},
+        {"items": [patch("CP01", decision_question="是否需要补充证据？")]},
+    ])
+
+    def act(payload):
+        requests.append(json.loads(payload))
+        return SimpleNamespace(ok=True, stop="FINAL", final=next(responses))
+
+    artifacts = {}
+    result = review_construction(SimpleNamespace(act=act), task, tools, artifacts.__setitem__)
+    assert [r["task"] for r in requests] == ["discover", "repair_discovery", "review"]
+    assert requests[1]["issue"] == "CANDIDATE_LIST_REQUIRED"
+    assert "input" not in requests[1]
+    assert artifacts["cp-construction-initial"]["final"] == {"note": "已发现候选。"}
+    assert artifacts["cp-construction-discovery-result"]["final"] == {"items": [item]}
+    assert artifacts["cp-construction-validation"]["verified"][0]["decision_question"] == (
+        result["items"][0]["decision_question"]
+    )
+
+
+def test_ep12_construction_002_accepts_reasoned_empty_candidate_list():
+    task, tools, _ = inputs()
+    requests = []
+    responses = iter([{"items": [], "no_cp_reason": 1},
+                      {"items": [], "no_cp_reason": "采样记录未形成独立管理机会。"}])
+
+    def act(payload):
+        requests.append(json.loads(payload))
+        return SimpleNamespace(ok=True, stop="FINAL", final=next(responses))
+
+    artifacts = {}
+    result = review_construction(SimpleNamespace(act=act), task, tools, artifacts.__setitem__)
+    assert len(requests) == 2 and requests[1]["issue"] == "NO_CP_REASON_REQUIRED"
+    assert result == {"items": [], "no_cp_reason": "采样记录未形成独立管理机会。"}
+    assert artifacts["cp-construction-validation"] == {
+        "verified": [], "review_required": [], "rejected": [],
+    }
+
+
+def test_ep12_v6_discovery_keeps_prior_note_and_requires_source_basis_for_empty_submission():
+    task, tools, _ = inputs()
+    requests = []
+    note = "最先讨论取证，随后已经评估推进方向。"
+    finals = iter([
+        {"note": note, "items": []},
+        {"items": [], "no_cp_reason": "没有病例资料。"},
+        {"items": [], "no_cp_reason": "同一患者的 S1 只记录采样，未显示独立管理问题。"},
+    ])
+
+    def act(payload):
+        requests.append(json.loads(payload))
+        return SimpleNamespace(ok=True, stop="FINAL", final=next(finals))
+
+    artifacts = {}
+    result = review_construction(SimpleNamespace(act=act), task, tools, artifacts.__setitem__,
+                                 incremental_v6=True)
+    assert result["no_cp_reason"].startswith("同一患者的 S1")
+    assert requests[0]["task"] == "discover" and "final.items" in requests[0]["submission"]
+    assert requests[1]["prior_discovery_note"] == requests[2]["prior_discovery_note"] == note
+    assert requests[2]["issue"] == "NO_CP_REASON_MISSING_SOURCE_BASIS"
+
+
+def test_review_requires_submitted_question_and_repeats_original_issue():
+    task, tools, item = inputs()
+    question = "现有资料是否支持推进评估？"
+    other_question = "目前需要补充哪些资料？"
+    agent, requests = scripted(
+        [patch("CP01", review_reason="题干已改写。"), patch("CP02", decision_question=other_question)],
+        [patch("CP01", decision_question=question)],
+    )
+    artifacts = {}
+    result = review_construction(agent, task, tools, artifacts.__setitem__, historical=[item, item],
+                                 original_issues={"CP01": "从题干移除检查结果。"})
+    assert list(requests[1]["candidates"]) == ["CP01"]
+    repaired = requests[1]["candidates"]["CP01"]
+    assert repaired["original_review_issue"] == "从题干移除检查结果。"
+    assert repaired["prior_patch_issues"] == ["REVIEWED_DECISION_QUESTION_REQUIRED"]
+    assert [row["decision_question"] for row in result["items"]] == [question, other_question]
+    assert len(artifacts["cp-construction-validation"]["verified"]) == 2
+    assert all("new_citations" not in row for row in result["items"])
+
+
+def test_unsubmitted_question_and_invalid_citations_leave_independent_review_available():
+    task, tools, item = inputs()
+    agent, _ = scripted([
+        patch("CP01"),
+        patch("CP02", decision_question="是否需要补充资料？", new_citations={}),
+        patch("CP03", decision_question="是否需要继续评估？"),
+    ])
+    artifacts = {}
+    review_construction(agent, task, tools, artifacts.__setitem__, historical=[item] * 3, max_repairs=0)
+    validation = artifacts["cp-construction-validation"]
+    assert validation["review_required"][0]["contract_issues"][-1] == "CONSTRUCTION_REVIEW_NOT_RETURNED"
+    assert validation["review_required"][1]["reference_issues"] == ["INVALID_NEW_CITATIONS"]
+    assert [row["item_index"] for row in validation["verified"]] == [2]
+
+
+def test_ep12_construction_005_pinpoints_missing_review_reason_and_repairs_only_affected_item():
+    task, tools, item = inputs()
+    question = "此时如何评估切除路径？"
+    incomplete = {"checkpoint": "CP01", "disposition": "PASS", "decision_question": question}
+    agent, requests = scripted(
+        [incomplete, patch("CP02", decision_question="目前需要补充哪些资料？")],
+        [patch("CP01", decision_question=question)],
+    )
+    artifacts = {}
+    result = review_construction(agent, task, tools, artifacts.__setitem__, historical=[item, item])
+    assert list(requests[1]["candidates"]) == ["CP01"]
+    assert requests[1]["candidates"]["CP01"]["prior_patch_issues"] == [
+        {"code": "REVIEW_REASON_REQUIRED", "fields": ["review_reason"]},
+    ]
+    example, = requests[1]["submission"]["example"]["final"]["items"]
+    assert set(example) == {"checkpoint", "disposition", "decision_question", "review_reason"}
+    assert artifacts["cp-construction-review-00-result"]["final"]["items"][0] == incomplete
+    assert result["items"][0]["decision_question"] == question
+    assert [row["item_index"] for row in artifacts["cp-construction-validation"]["verified"]] == [0, 1]
+
+
+def test_ep12_construction_003_optional_citations_preserve_bound_citations_on_null_patch():
+    task, tools, item = inputs()
+    existing = {"source_handle": "S1", "quote": "已采样。", "role": "reconstruction"}
+    rows = [{**item, "new_citations": [existing]}, {**item, "new_citations": None}, item]
+    question = "是否需要补充证据？"
+    agent, requests = scripted([
+        patch("CP01", decision_question=question, new_citations=None),
+        patch("CP02", decision_question=question, new_citations=None),
+        patch("CP03", decision_question=question, new_citations=[]),
+    ])
+    artifacts = {}
+    result = review_construction(agent, task, tools, artifacts.__setitem__, historical=rows)
+    assert len(requests) == 1
+    verified = artifacts["cp-construction-validation"]["verified"]
+    assert [row["item_index"] for row in verified] == [0, 1, 2]
+    assert verified[0]["resolved_citations"][-1] == {**existing, "source_span": [0, len(existing["quote"])]}
+    assert result["items"][0]["new_citations"] == [existing]
+    assert result["items"][2]["new_citations"] == []
+    assert artifacts["cp-construction-review-00-result"]["final"]["items"][0]["new_citations"] is None
+
+
+def test_ep12_v6_first_pass_releases_verified_opportunities_without_review():
+    task, tools, item = inputs()
+    first = {key: value for key, value in item.items()
+             if key not in {"predecessor_cp", "relation_basis"}}
+    second = {**first, "phase": "INTRAOPERATIVE", "new_citations": []}
+    context = {**first, "phase": "POSTOPERATIVE"}
+    agent, requests = scripted([first, second, context])
+    artifacts = {}
+
+    result = review_construction(agent, task, tools, artifacts.__setitem__, incremental_v6=True)
+
+    assert [request["task"] for request in requests] == ["discover"]
+    assert result["items"] == [first, second, context]
+    rows = artifacts["cp-construction-validation"]
+    assert [row["phase"] for row in rows["verified"]] == ["PREOPERATIVE", "INTRAOPERATIVE"]
+    assert rows["rejected"][0]["scope_exclusion"] == "POSTOPERATIVE_CONTEXT"
+    assert not rows["review_required"]
+
+
+def test_ep12_v6_repairs_only_a_missing_citation_role_and_keeps_sibling():
+    task, tools, item = inputs()
+    extra = {"source_handle": "S1", "quote": "不存在的引文。", "role": "trigger"}
+    sibling = {**item, "new_citations": [extra, None]}
+    needs_repair = {**item, "trigger_refs": [], "reconstruction_refs": ["E01"], "new_citations": [extra]}
+    correction = {"checkpoint": "CP02", "review_reason": "更正引用位置。",
+                  "new_citations": [{**extra, "quote": "已采样。"}]}
+    agent, requests = scripted([sibling, needs_repair], [correction])
+    artifacts = {}
+
+    result = review_construction(agent, task, tools, artifacts.__setitem__, incremental_v6=True)
+
+    assert [r["task"] for r in requests] == ["discover", "repair"]
+    assert list(requests[1]["candidates"]) == ["CP02"]
+    issues = requests[1]["candidates"]["CP02"]["issues"]
+    assert "UNBOUND_CITATION_ROLE:trigger" in issues["reference_issues"]
+    verified = artifacts["cp-construction-validation"]["verified"]
+    assert len(verified) == 2
+    assert len(verified[0]["optional_citation_issues"]) == 2
+    assert len(verified[0]["resolved_citations"]) == 1
+    assert result["items"][0] == sibling
+    assert result["items"][1]["decision_question"] == needs_repair["decision_question"]
+    assert {row["role"] for row in verified[1]["resolved_citations"]} == {"trigger", "reconstruction"}
+
+
+def test_ep12_v6_repair_uses_clinical_phase_and_rejects_explicit_null_citations():
+    task, tools, item = inputs()
+    item.pop("phase")
+    first = {**item, "clinical_phase": "PREOPERATIVE", "new_citations": None}
+    correction = {"checkpoint": "CP01", "clinical_phase": "INTRAOPERATIVE",
+                  "new_citations": [], "review_reason": "核对手术记录及引文。"}
+    agent, requests = scripted([first], [correction])
+    artifacts = {}
+
+    review_construction(agent, task, tools, artifacts.__setitem__, incremental_v6=True)
+
+    request = requests[1]["candidates"]["CP01"]
+    assert request["candidate"]["clinical_phase"] == "PREOPERATIVE"
+    assert "phase" not in request["candidate"]
+    assert request["issues"] == {"reference_issues": ["INVALID_NEW_CITATIONS"]}
+    verified, = artifacts["cp-construction-validation"]["verified"]
+    assert (verified["phase"], verified["new_citations"]) == ("INTRAOPERATIVE", [])
+
+
+def test_ep12_v6_binds_distinct_intervals_and_retains_supported_overlapping_order():
+    task, tools, item = inputs()
+    references = evidence_index(discovery_events(task))
+    roots = {key: value for key, value in item.items() if key not in {"predecessor_cp", "relation_basis"}}
+    later = {**roots, "decision_window_start": "2020-01-01T11:30", "decision_window_end": "2020-01-01T12:00"}
+
+    first, second = check_candidates([roots, later], references, tools, incremental_v6=True)
+    assert first["accepted_predecessor"] is None
+    assert second["accepted_predecessor"] == "CP01"
+    assert second["predecessor_source"] == "RUNTIME_NONOVERLAPPING_BOUNDARIES"
+
+    reversed_first = {**roots, "predecessor_cp": "CP02", "relation_basis": "合成顺序。"}
+    assert check_candidates([reversed_first, later], references, tools, incremental_v6=True)[0][
+        "relation_issues"
+    ] == ["CP_ORDER_UNRESOLVED"]
+    overlap = {**later, "decision_window_start": "2020-01-01T10:59", "predecessor_cp": "CP01",
+               "relation_basis": "取样评估后再结合阶段结果。"}
+    first, second = check_candidates([roots, overlap], references, tools, incremental_v6=True)
+    assert first["validation_status"] == second["validation_status"] == "VERIFIED"
+    assert second["accepted_predecessor"] == "CP01"
+    assert second["predecessor_source"] == "AGENT_CLINICAL_RELATION"
+
+
+def test_ep12_v6_requires_same_exam_support_from_after_acquisition():
+    image = record("exam", "检查 · 合成", "本次检查所见。", clock("EXAMINED", "2020-01-01T09:00:00"),
+                   clock("REPORTED", "2020-01-01T13:00:00"), clock("VERIFIED", "2020-01-01T14:00:00"))
+    earlier = record("earlier", "文书 · 合成", "记录较早影像。", clock("CREATED", "2020-01-01T08:00:00"))
+    preliminary = record("prelim", "文书 · 合成", "记录这次检查的初步结果。",
+                         clock("CREATED", "2020-01-01T10:00:00"))
+    _, _, item = inputs()
+    tools = VisibilitySourceTools(pool_of(image, earlier, preliminary), None)
+    refs = {key: {"source_handle": handle, "quote": source.text} for key, handle, source in (
+        ("EXAM", "S1", image), ("EARLIER", "S2", earlier), ("PRELIM", "S3", preliminary),
+    )}
+    item.update(trigger_refs=["EXAM"], reconstruction_refs=["EARLIER", "PRELIM"])
+    item["late_trigger_explanations"] = {"S1": {"reason": "主张原文佐证该次结果。", "support_source": "S2"}}
+    earlier_checked, = check_candidates([item], refs, tools, incremental_v6=True)
+    assert [flag["code"] for flag in earlier_checked["temporal_flags"]] == ["LATE_TRIGGER_SUPPORT_BEFORE_ACQUISITION"]
+    item["late_trigger_explanations"]["S1"]["support_source"] = "S3"
+    ready, = check_candidates([item], refs, tools, incremental_v6=True)
+    assert ready["validation_status"] == "VERIFIED"
+
+
+def test_ep12_construction_004_accepts_exact_feedback_echo_and_preserves_raw_response():
+    task, tools, item = inputs()
+    question = "此时应如何评估是否推进手术路径？"
+    issue = "核对术前检查与临床计划的时序。"
+    agent, requests = scripted(
+        [patch("CP01", original_review_issue=issue)],
+        [patch("CP01", decision_question=question, original_review_issue=issue,
+               prior_patch_issues=["REVIEWED_DECISION_QUESTION_REQUIRED"])],
+    )
+    artifacts = {}
+    result = review_construction(agent, task, tools, artifacts.__setitem__, historical=[item],
+                                 original_issues={"CP01": issue})
+    assert len(requests) == 2
+    assert requests[1]["candidates"]["CP01"]["prior_patch_issues"] == [
+        "REVIEWED_DECISION_QUESTION_REQUIRED",
+    ]
+    raw = artifacts["cp-construction-review-01-result"]["final"]["items"][0]
+    assert raw["original_review_issue"] == issue
+    assert raw["prior_patch_issues"] == ["REVIEWED_DECISION_QUESTION_REQUIRED"]
+    assert result["items"] == [{**item, **{key: raw[key] for key in (
+        "disposition", "review_reason", "decision_question",
+    )}}]
+    assert [row["item_index"] for row in artifacts["cp-construction-validation"]["verified"]] == [0]
+
+
+def test_ep12_construction_004_reports_unknown_fields_and_candidate_identity_errors_separately():
+    task, tools, item = inputs()
+    question = "是否需要补充资料？"
+    agent, requests = scripted([
+        patch("CP01", decision_question=question, wrong_field="ignored?"),
+        patch("CP02", decision_question=question),
+        patch("CP02", decision_question=question),
+        patch("CP03", decision_question=question, original_review_issue="改写了反馈。"),
+        patch("CP04", decision_question=question),
+        patch("CP05", decision_question=question),
+    ], [
+        patch(f"CP{index:02d}", decision_question=question) for index in (1, 2, 3)
+    ])
+    artifacts = {}
+    review_construction(agent, task, tools, artifacts.__setitem__, historical=[item] * 4,
+                        original_issues={"CP03": "核对本轮时点。"})
+    repair = requests[1]["candidates"]
+    assert list(repair) == ["CP01", "CP02", "CP03"]
+    assert repair["CP01"]["prior_patch_issues"] == [
+        {"code": "REVIEW_ITEM_UNEXPECTED_FIELDS", "fields": ["wrong_field"]},
+    ]
+    assert repair["CP02"]["prior_patch_issues"] == ["REVIEW_CHECKPOINT_DUPLICATE"]
+    assert repair["CP03"]["prior_patch_issues"] == [
+        {"code": "REVIEW_ITEM_UNEXPECTED_FIELDS", "fields": ["original_review_issue"]},
+    ]
+    rounds = artifacts["cp-construction-review-rounds"]
+    assert {"checkpoint": "CP05", "code": "REVIEW_CHECKPOINT_OUT_OF_SCOPE"} in rounds[0]["errors"]
+    assert [row["item_index"] for row in artifacts["cp-construction-validation"]["verified"]] == [
+        0, 1, 2, 3,
+    ]
+
+
+def test_ep12_construction_001_focused_review_keeps_verified_sibling_and_its_citation():
+    source = record("lab", "检验 · 合成", "已采样。", clock("SAMPLED", "2020-01-01T10:00:00"))
+    other = record("note", "文书 · 合成", "已记录计划。", clock("CREATED", "2020-01-01T09:00:00"))
+    tools = VisibilitySourceTools(pool_of(source, other), None)
+    task, _, item = inputs()
+    sibling_ref = {"evidence_ref": "E02", "source_handle": "S2", "quote": other.text}
+    task["input"]["clinical_events"].append({"evidence": [sibling_ref]})
+    sibling = {
+        **item, "disposition": "PASS", "review_reason": "之前已审查。",
+        "decision_question": "如何继续评估？", "time_support": ["S2"], "trigger_refs": ["E02"],
+    }
+    question = "是否需要继续取得资料？"
+    agent, requests = scripted([patch("CP01", decision_question=question)])
+    artifacts = {}
+    result = review_construction(
+        agent, task, tools, artifacts.__setitem__, historical=[item, sibling],
+        review_targets=("CP01",), review_sources=("S1",),
+    )
+    assert list(requests[0]["candidates"]) == ["CP01"]
+    assert list(requests[0]["candidate_evidence"]) == ["E01"]
+    assert [row["source_handle"] for row in requests[0]["input"]["review_sources"]] == ["S1"]
+    assert requests[0]["input"]["review_sources"][0]["text"] == source.text
+    assert result["items"] == [{**item, "disposition": "PASS", "review_reason": "有独立管理机会。",
+                                 "decision_question": question}, sibling]
+    validation = artifacts["cp-construction-validation"]
+    assert len(validation["verified"]) == 2
+    assert validation["verified"][1]["resolved_citations"][0]["evidence_ref"] == "E02"
+    assert not validation["review_required"]

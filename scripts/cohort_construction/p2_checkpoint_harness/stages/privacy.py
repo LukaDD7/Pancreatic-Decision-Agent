@@ -42,6 +42,13 @@ _ADDRESS = re.compile(
     r"(?P<value>[\u4e00-\u9fffA-Za-z0-9#＃_\-—()（）\t ]+?)" + _FIELD_END,
     re.MULTILINE,
 )
+_ADDRESS_REMAINDER = re.compile(
+    re.escape(ADDRESS_REPLACEMENT)
+    + r"[\u4e00-\u9fffA-Za-z0-9０-９\-]{0,32}[路街巷弄村][\u4e00-\u9fff]{0,8}"
+    r"[ \t]*\d+[ \t]*号"
+    + _FIELD_END,
+    re.MULTILINE,
+)
 _LABELED_PHONE = re.compile(
     r"(?P<prefix>(?:联系电话|联系手机|手机号码|手机号|手机|电话|联系方式)"
     r"[ \t]*[:：]?[ \t]*)"
@@ -186,6 +193,7 @@ def deidentify_text(text, identifier_values=None) -> str:
     text = _IDENTIFIER.sub(
         lambda match: _replace_labeled(match, IDENTIFIER_REPLACEMENT), text)
     text = _ADDRESS.sub(lambda match: _replace_labeled(match, ADDRESS_REPLACEMENT), text)
+    text = _ADDRESS_REMAINDER.sub(ADDRESS_REPLACEMENT, text)
     text = _LABELED_PHONE.sub(
         lambda match: _replace_labeled(match, PHONE_REPLACEMENT), text)
     text = _MOBILE.sub(_replace_unlabeled_mobile, text)

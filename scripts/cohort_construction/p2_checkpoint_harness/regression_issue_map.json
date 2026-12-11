@@ -5,6 +5,172 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "EP12-DISCOVERY-001",
+      "problem": "Changing the Construction output budget invalidated the task cache and triggered Discovery again when the experiment required frozen propositions.",
+      "first_observed_stage": "development_construction_archive_selection",
+      "root_cause_layer": "shared_execution_configuration_in_task_cache_identity",
+      "real_counterexample": "SCALE-01 DeepSeek and SCALE-08 GLM reported incompatible reuse before any Construction request in the first small batch.",
+      "implementation": "Import an explicitly identified Discovery archive. Verify delivery, batch lineage, wire requests, raw responses, and bound events before calling Construction.",
+      "positive_control": "A recovered, compressed Discovery archive supplies the same bound events to Construction with a different output limit.",
+      "negative_control": "A revised delivery or altered original response produces a failure receipt before any provider request.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_discovery_001_frozen_discovery_survives_construction_budget_change",
+        "tests/episode_construction/test_development_live.py::test_ep12_discovery_001_changed_source_or_response_prevents_dispatch"
+      ]
+    },
+    {
+      "id": "EP12-DISCOVERY-002",
+      "problem": "Frozen Discovery reuse stopped on compressed historical call files, historical cross-run cache receipts, or an earlier truncated attempt followed by a verified final.",
+      "first_observed_stage": "development_construction_archive_selection",
+      "root_cause_layer": "frozen_discovery_call_and_cache_origin_binding",
+      "real_counterexample": "Several archived SCALE Discovery runs had compressed requests, cached invocations, or bounded recovery journals. The importer refused their calls before Construction even where the original provider bytes were available.",
+      "implementation": "Read the archived files, verify the original provider invocation and compatible source scope for each cache receipt, and allow an explicitly truncated attempt only before a separately verified final.",
+      "positive_control": "The verified cached response and the final reply after a truncated call both preserve the frozen Discovery items.",
+      "negative_control": "Tampering with the provider origin or ending the task with a truncation prevents reuse.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_discovery_002_verifies_archived_cache_origin",
+        "tests/episode_construction/test_development_live.py::test_ep12_discovery_002_rejects_truncation_as_the_final_reply"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-001",
+      "problem": "A verified sibling was marked CONSTRUCTION_REVIEW_NOT_RETURNED after an explicitly scoped Construction review that could not return that sibling.",
+      "first_observed_stage": "construction_targeted_review_validation",
+      "root_cause_layer": "pending_submission_scope",
+      "real_counterexample": "SCALE-10 MR clock review targeted CP04 and CP06. CP05 was present in the input archive and absent from the requested corrections.",
+      "implementation": "Track submissions for the requested checkpoints and recheck dependencies and citations against the full frozen index.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_001_focused_review_keeps_verified_sibling_and_its_citation",
+        "tests/episode_construction/test_semantic_construction.py::test_unsubmitted_question_and_invalid_citations_leave_independent_review_available"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-002",
+      "problem": "The model finished clinical opportunity discovery with a note and omitted the candidate list.",
+      "first_observed_stage": "semantic_construction_discovery",
+      "root_cause_layer": "candidate_submission_contract_after_generic_agent_completion",
+      "real_counterexample": "SCALE-01 DeepSeek returned a final note after five tool turns, then Construction stopped before review.",
+      "implementation": "Preserve the original reply and request the missing submission in the same session. Persist the accepted discovery separately.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_002_recovers_note_only_submission_in_same_session",
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_002_accepts_reasoned_empty_candidate_list"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-003",
+      "problem": "The validator treated an omitted optional new_citations field as a missing required list.",
+      "first_observed_stage": "construction_targeted_review_validation",
+      "root_cause_layer": "optional_citation_field_representation",
+      "real_counterexample": "The actual SCALE-07 two-step final repairs for CP02–CP05 omitted new_citations. The validator obtained None from the absent key. No other validation issue was recorded.",
+      "implementation": "Default to an empty list only for omission. Validate explicit types in V6. Preserve the legacy historical patch decoder for archived null replies. In V6 retain optional binding failures as audit notices when other citations support the anchor and citation role.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_003_optional_citations_preserve_bound_citations_on_null_patch",
+        "tests/episode_construction/test_semantic_construction.py::test_unsubmitted_question_and_invalid_citations_leave_independent_review_available",
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_v6_repairs_only_a_missing_citation_role_and_keeps_sibling",
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_v6_repair_uses_clinical_phase_and_rejects_explicit_null_citations",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ep12_v6_archive_rechecks_citations_and_keeps_only_primary_trajectory"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-004",
+      "problem": "Unmodified echoes of the supplied review feedback caused all four candidate patches to be rejected.",
+      "first_observed_stage": "focused_construction_review_response_binding",
+      "root_cause_layer": "review_feedback_in_writable_field_validation",
+      "real_counterexample": "In the SCALE-10 MR opportunity review, all three responses echoed original_review_issue. The repair responses also echoed prior_patch_issues.",
+      "implementation": "Ignore exact echoes of the target's supplied feedback when binding revisions. Identify unexpected field names and invalid or repeated checkpoint labels. Retain the original response.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_004_accepts_exact_feedback_echo_and_preserves_raw_response",
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_004_reports_unknown_fields_and_candidate_identity_errors_separately"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-005",
+      "problem": "Three consecutive SCALE-10 MR review responses supplied PASS and neutral questions but omitted review_reason.",
+      "first_observed_stage": "focused_construction_review_response_binding",
+      "root_cause_layer": "review_submission_and_repair_feedback",
+      "real_counterexample": "SCALE-10 mr-evidence-review, CP03–CP05, review turns 00–02.",
+      "implementation": "Give the current request a minimal submission example and identify the exact absent disposition or reason field in scoped repair feedback.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_005_pinpoints_missing_review_reason_and_repairs_only_affected_item"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-006",
+      "problem": "The simplified protocol always sent all discovered candidates through a second clinical review. Discover and review asked for different phase and disposition fields.",
+      "first_observed_stage": "construction_post_discovery_dispatch",
+      "root_cause_layer": "separate_model_contracts_with_unconditional_review_dispatch",
+      "implementation": "Use clinical_phase in discovery and repair, with deterministic mapping to phase in Runtime. The first response owns opportunity and independence assessment. Dispatch repairs only for concrete candidate issues. Preserve intraoperative opportunities separately and exclude postoperative context from the primary Episode.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_v6_first_pass_releases_verified_opportunities_without_review",
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_v6_repairs_only_a_missing_citation_role_and_keeps_sibling",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ep12_v6_archive_rechecks_citations_and_keeps_only_primary_trajectory"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-007",
+      "problem": "An unbound explanation allowed late findings from a specific exam to rely on documentation before that exam occurred.",
+      "first_observed_stage": "construction_trigger_time_validation",
+      "real_counterexample": "SCALE-07 two-step CP02 used the 2021-08-25 10:07 discussion for the CT at 14:23 and MR at 17:05.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_v6_requires_same_exam_support_from_after_acquisition"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-008",
+      "problem": "An earlier candidate had a later candidate as predecessor after citation errors disappeared.",
+      "first_observed_stage": "construction_predecessor_binding",
+      "real_counterexample": "SCALE-07 two-step CP03 ended on 2021-08-25 at 10:07 and referenced CP02 whose interval started at 14:23 that day.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_v6_binds_distinct_intervals_and_retains_supported_overlapping_order"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-009",
+      "problem": "An actual first response described substantive opportunities in the note but left final.items empty. Its submission repair wrongly claimed the case data was absent and was accepted as a completed empty discovery.",
+      "first_observed_stage": "construction_discovery_envelope",
+      "real_counterexample": "SCALE-10 deepseek-v4-pro-0813 v6-incremental-ftce0t1d. The second request retained the exact organized payload and intervening tools.",
+      "implementation": "Use an explicit submission reminder in discover, preserve the actual synopsis on envelope repair, and require an auditable source basis for a reasoned empty V6 response when the input includes cited source material.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_v6_discovery_keeps_prior_note_and_requires_source_basis_for_empty_submission"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-010",
+      "problem": "The V6 repair requests returned a bare timing error, required redundant body quotations for already selected clock sources, and discarded a deterministically unambiguous candidate envelope.",
+      "first_observed_stage": "construction_validation_and_repair_merge",
+      "real_counterexample": "SCALE-01 Kimi CP02, SCALE-02 Kimi CP06, and SCALE-03 GLM CP03 remained in review after three automatic repair requests.",
+      "positive_control": "Bind the approved acquisition, body-record, or report clock for a selected source without changing the clinical question or adding its body.",
+      "negative_control": "Send unknown or inapplicable source timing and a late trigger back to the original Construction Agent.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_010_time_binding_keeps_report_body_out_and_flags_unknown_clock",
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_010_replays_frozen_agent_submissions"
+      ]
+    },
+    {
+      "id": "NSD-CONT-001",
+      "problem": "Projection omissions and question-relative masks reset the Decision dialogue and removed lawful history.",
+      "first_observed_stage": "natural_evidence_delta_and_message_assembly",
+      "real_counterexample": "SCALE-08 DeepSeek CP03 and SCALE-10 DeepSeek CP05 reset after the selected source ranges narrowed.",
+      "positive_control": "Keep previously licensed history and append an explicit clinical correction with separately bound sources.",
+      "negative_control": "A confirmed access restriction blocks until the earliest affected environment CP is corrected.",
+      "required_tests": [
+        "scripts/cohort_construction/natural_decision_probe/test_probe.py::test_nsd_cont_001_narrowing_keeps_history_but_bound_revocation_requires_environment_repair",
+        "scripts/cohort_construction/natural_decision_probe/test_probe.py::test_nsd_cont_001_restrictions_report_earliest_affected_release",
+        "scripts/cohort_construction/natural_decision_probe/test_probe.py::test_verified_visibility_controls_natural_decision_transport",
+        "scripts/cohort_construction/natural_decision_probe/test_probe.py::test_dialogue_records_full_history_with_incremental_evidence"
+      ]
+    },
+    {
+      "id": "NSD-CONT-002",
+      "problem": "Null or parallel Construction predecessors became independent Decision histories, allowing later CPs to run after an earlier provider failure.",
+      "first_observed_stage": "natural_episode_dispatch_and_transport_retry",
+      "real_counterexample": "SCALE-09 Kimi and SCALE-08 GLM had only one User message in each request. SCALE-07 GLM included a standalone CP07.",
+      "negative_control": "If the provider fails, the next CP is never dispatched. All physical retries at the failed CP carry an identical payload.",
+      "required_tests": [
+        "scripts/cohort_construction/natural_decision_probe/test_probe.py::test_nsd_cont_002_null_and_parallel_predecessors_keep_one_history_on_provider_failure"
+      ]
+    },
+    {
       "id": "BATCH-A-001",
       "problem": "Real Construction comparison votes grouped two candidates from one route under SAME_POINT, assigned candidates twice, or returned findings without offered citations.",
       "first_observed_stage": "cross_model_construction_review_validation",
@@ -53,6 +219,73 @@
       "negative_control": "Out-of-scope changes are rejected, and the model can withdraw a future excerpt without releasing it.",
       "required_tests": [
         "tests/episode_construction/test_evidence_visibility.py::test_batch_visibility_feedback_repairs_only_rejected_excerpts"
+      ]
+    },
+    {
+      "id": "EV-011",
+      "problem": "Visibility rejected a bound report at a post-report clinical reassessment boundary with SOURCE_OUTSIDE_SELECTION_SCOPE.",
+      "first_observed_stage": "visibility_source_selection",
+      "root_cause_layer": "selection_scope_omitted_construction_report_trigger",
+      "real_counterexample": "SCALE-10 CP05, S0044, 2021-11-29 19:39:33. The original SELECT_SOURCE matched a report that anchored the current information boundary.",
+      "implementation": "Allow an authorized objective source into SELECT_SOURCE when a verified Construction trigger and time support bind its issuance to the precise reassessment boundary and acquisition is earlier. Project only independently bound Agent selections.",
+      "positive_control": "The saved S0044 assertion binds and the selected original text reaches Memory. A synthetic control verifies scope and end-to-end projection.",
+      "negative_control": "Ordinary management, coarse time, missing trigger or time support, and after-boundary acquisition or reporting preserve the original restriction.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_ev011_boundary_report_selection_requires_a_bound_report_trigger"
+      ]
+    },
+    {
+      "id": "NSD-VISIBILITY-001",
+      "problem": "A Natural Decision request carried the recorded commitment that answered its current formal surgery question.",
+      "first_observed_stage": "actual_natural_decision_request",
+      "root_cause_layer": "visibility_question_relative_narrative_scope_and_replay_lineage",
+      "real_counterexample": "SCALE-06 CP04, SCALE-07 CP03 and SCALE-10 CP03 contained contemporaneous surgical confirmation, consent or scheduling. A repeated answer can also enter the inherited dialogue.",
+      "implementation": "Use the existing source selection operations relative to the current question, retain independently licensed prior excerpts, and verify inherited and split Visibility receipts and Decision transport before resending the affected suffix.",
+      "positive_control": "A bound current finding and an earlier CTA plan reach the outbound request, with the original matched prefix reused.",
+      "negative_control": "The current confirmation, signature and date are absent from the entire outbound history. A changed or tampered prefix cannot qualify for reuse.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_ev010_fixed_predecessor_is_in_agent_and_materialization_scope",
+        "scripts/cohort_construction/natural_decision_probe/test_probe.py::test_nsd_visibility_001_masks_current_answer_and_replays_only_the_suffix",
+        "scripts/cohort_construction/natural_decision_probe/test_probe.py::test_verified_visibility_controls_natural_decision_transport"
+      ]
+    },
+    {
+      "id": "EV-013",
+      "problem": "A valid Visibility response containing assertions and a textual final.note was held as an incomplete final.",
+      "first_observed_stage": "visibility_final_validation",
+      "root_cause_layer": "strict_final_wrapper_rejected_explanatory_note",
+      "real_counterexample": "Saved GLM Visibility replies included source selections and a textual explanatory note, then the stage requested a second submission.",
+      "implementation": "Read the assertions list while preserving the original receipt. Allow the known textual note field and continue applying source coverage, temporal and quote checks.",
+      "positive_control": "Both valid wrapper shapes project the same exact excerpt and withhold the commitment.",
+      "negative_control": "A note-only reply or a non-text note leaves the affected candidate held.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_ev013_visibility_final_preserves_review_and_source_guards"
+      ]
+    },
+    {
+      "id": "EV-014",
+      "problem": "A contemporaneous narrative submitted as reconstruction evidence bypassed the paired answer-mask check.",
+      "first_observed_stage": "clean_run_visibility_and_episode_projection",
+      "root_cause_layer": "current_note_scope_tied_to_construction_trigger_role",
+      "real_counterexample": "SCALE-09 Kimi CP01 selected the full S0027 admission progress note at its recorded time and exposed the same encounter's planned evidence collection.",
+      "implementation": "Identify reviewed contemporaneous narratives from their recorded body clock, or their creation clock when a body clock is unavailable. Use the existing current-note mask contract and exact quote binding.",
+      "positive_control": "The actual Visibility request identifies the contemporaneous reconstruction note and a paired mask preserves its earlier finding.",
+      "negative_control": "An unmasked selection for the contemporaneous note yields no projection. A genuinely prior narrative remains eligible.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev014_current_reconstruction_note_requires_answer_mask"
+      ]
+    },
+    {
+      "id": "NSD-BATCH-001",
+      "problem": "A DeepSeek-only crossed replay stopped because historical Kimi preflight parameters did not match the selected run profile.",
+      "first_observed_stage": "crossed_replay_route_preflight",
+      "root_cause_layer": "unselected_provider_configuration_used_as_a_batch_gate",
+      "real_counterexample": "The three-case DeepSeek replay was blocked before dispatch by an unrelated historical Decision preflight record.",
+      "implementation": "Resolve only requested deployments and record failures per selected route. Retain each verified route's deployment and actual parameters.",
+      "positive_control": "DeepSeek-only preflight freezes the requested jobs with invalid unrelated Kimi and Terra entries.",
+      "negative_control": "When the invalid Kimi deployment is requested, it is excluded with its own reason while DeepSeek remains eligible.",
+      "required_tests": [
+        "scripts/cohort_construction/natural_decision_probe/test_probe.py::test_nsd_batch_001_freezes_selected_routes_despite_unrelated_preflight_failure"
       ]
     },
     {
@@ -144,6 +377,29 @@
       "required_tests": [
         "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_005_archive_limits_do_not_override_live_visibility",
         "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete"
+      ]
+    },
+    {
+      "id": "EP12-PROFILE-006",
+      "problem": "SCALE-02 Kimi Clean Run stopped before sending the next Construction tool result. The last successful request's input estimate was 349784 tokens and the provider reported 299299.",
+      "root_cause_layer": "development_request_context_preflight",
+      "implementation": "When the whole estimate exceeds the verified limit, price an exact previously dispatched prefix in the same live unit with reported prompt usage and estimate only the appended messages. Bind the estimate to the prior request and keep the route limit.",
+      "positive_control": "The ordinary Construction CLI sends all earlier messages and the new tool result under the verified context limit.",
+      "negative_control": "Missing reported usage, a changed prefix, or a suffix that exceeds the available context still stops before dispatch.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_006_construction_keeps_measured_prefix_at_context_limit",
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_002_provider_bounds_and_output_reservation"
+      ]
+    },
+    {
+      "id": "EP12-PROFILE-007",
+      "problem": "Repeated DeepSeek Clean Run Discovery responses reached their output limit with exact repeated objects even after rebatching. The development profile could not vary Discovery sampling while holding downstream inference fixed.",
+      "implementation": "Allow a frozen Discovery temperature in the development budget configuration. Include it in run configuration and use it for Discovery requests before request hashing and dispatch.",
+      "positive_control": "The formal CLI sends the requested Discovery temperature, including identical physical retries, while subsequent stages use their route default.",
+      "negative_control": "Development runs without the setting and historical production runs use their existing defaults. Truncated responses still fail validation.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop",
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_002_truncated_final_is_never_accepted"
       ]
     },
     {
