@@ -18,7 +18,7 @@ from scripts.cohort_construction.natural_decision_probe import runner
 from scripts.cohort_construction.natural_decision_probe.batch import continuous_inputs
 from scripts.cohort_construction.natural_decision_probe.evidence import NeedsReview
 from scripts.cohort_construction.p2_checkpoint_harness.run_episode_live import (
-    GENERAL_QUESTION, freeze_general_user_inputs,
+    GENERAL_QUESTION, freeze_general_user_inputs, visibility_output_path,
 )
 
 from test_development_live import FixtureAdapter
@@ -378,6 +378,14 @@ def test_freeze_general_user_inputs_uses_unified_question_without_decision_call(
         json.loads(turn["user"])["decision_question"] == GENERAL_QUESTION
         for turn in turns
     )
+
+
+def test_e2e_visibility_output_is_sibling_of_immutable_construction_archive(tmp_path):
+    archive = tmp_path / "SCALE-01-run"
+    output = visibility_output_path(archive)
+    assert output == tmp_path / "SCALE-01-run-visibility"
+    assert output.parent == archive.parent
+    assert not output.is_relative_to(archive)
 
 
 def test_nsd_general_question_replaces_checkpoint_questions_only_in_frozen_user(

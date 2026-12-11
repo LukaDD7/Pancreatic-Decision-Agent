@@ -45,7 +45,8 @@
       "negative_control": "No reviewer status, PI signoff or Codex release file is needed to continue the run.",
       "required_tests": [
         "tests/episode_construction/test_development_visibility_profile.py::test_freeze_general_user_inputs_uses_unified_question_without_decision_call",
-        "tests/episode_construction/test_development_visibility_profile.py::test_nsd_general_question_replaces_checkpoint_questions_only_in_frozen_user"
+        "tests/episode_construction/test_development_visibility_profile.py::test_nsd_general_question_replaces_checkpoint_questions_only_in_frozen_user",
+        "tests/episode_construction/test_development_visibility_profile.py::test_e2e_visibility_output_is_sibling_of_immutable_construction_archive"
       ]
     },
     {

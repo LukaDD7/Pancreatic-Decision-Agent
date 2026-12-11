@@ -82,6 +82,11 @@ def freeze_general_user_inputs(episode_path, construction_path, output_path, epi
     return turns, scope
 
 
+def visibility_output_path(construction_archive):
+    construction_archive = Path(construction_archive)
+    return construction_archive.parent / f"{construction_archive.name}-visibility"
+
+
 def write_pre_run_freeze(output, case, profile, model):
     from pancreatic_agent.episode_construction.live import LIVE_SYSTEM_PROMPT
     from pancreatic_agent.episode_construction.visibility_live import SYSTEM_PROMPT
@@ -223,7 +228,7 @@ def run_development(args):
             if args.e2e:
                 from pancreatic_agent.episode_construction import visibility_live
 
-                visibility_output = output / "visibility"
+                visibility_output = visibility_output_path(output)
                 visibility_args = [
                     "--archive", str(output), "--output", str(visibility_output),
                     "--observation-scope", str(output / "observation-scope.json"),
@@ -242,7 +247,15 @@ def run_development(args):
                     if value is not None:
                         visibility_args.extend((flag, str(value)))
                 print(alias, "visibility started", flush=True)
-                visibility_status = visibility_live.main(visibility_args)
+                visibility_cli_failure = None
+                try:
+                    visibility_status = visibility_live.main(visibility_args)
+                except SystemExit as exc:
+                    visibility_status = exc.code if type(exc.code) is int else 2
+                    visibility_cli_failure = {
+                        "error_type": "SystemExit",
+                        "exit_code": visibility_status,
+                    }
                 visibility_runs = tuple(visibility_output.iterdir()) if visibility_output.exists() else ()
                 visibility_run = visibility_runs[0] if len(visibility_runs) == 1 else None
                 episode_path = visibility_run / "research" / "episode.json" if visibility_run else None
@@ -268,6 +281,7 @@ def run_development(args):
                     "construction_run": str(output),
                     "visibility_run": str(visibility_run) if visibility_run else None,
                     "visibility_exit_code": visibility_status,
+                    "visibility_cli_failure": visibility_cli_failure,
                     "episode": str(episode_path) if episode_path and episode_path.is_file() else None,
                     "frozen_user_inputs": str(frozen_input_path) if frozen_input_path.is_file() else None,
                     "frozen_user_turn_count": len(turns),
