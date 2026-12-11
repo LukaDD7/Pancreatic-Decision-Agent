@@ -204,6 +204,32 @@
       ]
     },
     {
+      "id": "EP12-CONSTRUCTION-011",
+      "problem": "Construction placed complete citation objects in trigger_refs and reconstruction_refs. The runtime accepted only evidence_ref strings and rejected citations whose IDs and exact source text matched the current evidence index.",
+      "first_observed_stage": "construction_reference_validation",
+      "root_cause_layer": "model_facing_reference_representation_and_deterministic_binding",
+      "implementation": "Clarify the V6 field contract and normalize an object reference only when its evidence_ref resolves in the current request and every supplied source_handle, quote, and occurrence exactly matches that evidence. Keep mismatches in the existing scoped Repair path.",
+      "positive_control": "An exact reference object is converted to its existing evidence_ref and retains the source-bound citation.",
+      "negative_control": "Unknown IDs, mismatched quotes or sources, and extra object fields remain unresolved and trigger Repair.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_011_normalizes_only_exact_existing_reference_objects"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-012",
+      "problem": "Construction Repair replies omitted checkpoint because the normal V6 output format did not define a request-local patch identity. The runtime could not safely bind otherwise usable patches and rejected all three SCALE-01 replies.",
+      "first_observed_stage": "construction_repair_response_binding",
+      "root_cause_layer": "repair_prompt_and_runtime_patch_binding_contract",
+      "real_counterexample": "SCALE-01 Kimi K2.6 run bcusvoqp, repair rounds 00–02 returned two candidate items without checkpoint labels.",
+      "implementation": "Make task=repair explicitly use one nested partial candidate patch per requested checkpoint, with the exact request key at the top level. Feed a missing checkpoint back with the expected request-local label. Never infer identity from item order.",
+      "positive_control": "A nested patch with the requested checkpoint is merged into that candidate and all dependent validation reruns.",
+      "negative_control": "A missing or out-of-scope checkpoint does not bind by position and remains a targeted Repair issue.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_012_missing_repair_checkpoint_is_rejected_then_exact_patch_is_bound",
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_004_reports_unknown_fields_and_candidate_identity_errors_separately"
+      ]
+    },
+    {
       "id": "NSD-CONT-001",
       "problem": "Projection omissions and question-relative masks reset the Decision dialogue and removed lawful history.",
       "first_observed_stage": "natural_evidence_delta_and_message_assembly",

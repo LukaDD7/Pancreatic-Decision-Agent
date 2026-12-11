@@ -189,16 +189,38 @@ def check_candidate(item, index, references, source_tools, *, incremental_v6=Fal
         contract_issues.append("INVALID_UNCERTAINTIES")
 
     citations, additional_issues, additional_roles = [], [], set()
+    reference_normalizations = []
     for field, role in (("trigger_refs", "trigger"), ("reconstruction_refs", "reconstruction")):
         refs = item.get(field)
         if not isinstance(refs, list):
             reference_issues.append(f"INVALID_LIST:{field}")
             continue
-        for ref in refs:
+        normalized_refs = []
+        for position, ref in enumerate(refs):
+            if isinstance(ref, dict):
+                evidence_ref = ref.get("evidence_ref")
+                canonical = references.get(evidence_ref) if isinstance(evidence_ref, str) else None
+                allowed = {"evidence_ref", "source_handle", "quote", "occurrence"}
+                has_exact_quote_identity = (
+                    isinstance(canonical, dict)
+                    and {"source_handle", "quote"}.issubset(ref)
+                    and set(ref).issubset(allowed)
+                    and all(value == canonical.get(key) for key, value in ref.items())
+                )
+                if has_exact_quote_identity:
+                    reference_normalizations.append({
+                        "field": field,
+                        "index": position,
+                        "evidence_ref": evidence_ref,
+                        "basis": "EXACT_MATCH_TO_REQUEST_EVIDENCE",
+                    })
+                    ref = evidence_ref
+            normalized_refs.append(ref)
             if not isinstance(ref, str) or ref not in references:
                 reference_issues.append(f"UNKNOWN_EVIDENCE_REF:{ref}")
             else:
                 citations.append(({**references[ref], "role": role}, False))
+        row[field] = normalized_refs
     new_citations = item.get("new_citations", [])
     if isinstance(new_citations, list):
         if incremental_v6:
@@ -303,6 +325,7 @@ def check_candidate(item, index, references, source_tools, *, incremental_v6=Fal
     row["validation_status"] = (
         "REVIEW_REQUIRED" if contract_issues or reference_issues or temporal_flags else "VERIFIED"
     )
+    row["reference_normalizations"] = reference_normalizations
     if incremental_v6 and row["validation_status"] == "VERIFIED":
         row["acceptance_source"] = "AGENT_REPAIR" if reason else "RUNTIME_CONTRACT"
     return row
@@ -503,6 +526,10 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
         return {key: value for key, value in item.items() if key in fields}
 
     checked = check_candidates(items, references, source_tools, incremental_v6=incremental_v6)
+    for index, row in enumerate(checked):
+        for field in ("trigger_refs", "reconstruction_refs"):
+            if isinstance(row.get(field), list):
+                items[index][field] = row[field]
     pending = {label for label in targets_to_review if (
         not incremental_v6 or review_issues(checked[labels[label]]) or original_issues.get(label)
     )}
@@ -561,11 +588,14 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
         }
         if incremental_v6:
             request["submission"] = {
-                "instruction": "按 checkpoint 提交指定候选。填写 review_reason，只修改涉及的问题字段。"
-                               "沿用其他字段及既有引文。确需排除时提交 disposition=UNPASS。",
+                "instruction": "这是局部修复回复，覆盖常规 Construction 输出格式。对 candidates 中每个键恰好提交一项，"
+                               "checkpoint 必须逐字使用对应键，作为本次请求的回复绑定信息。"
+                               "在 candidate 对象中只提交已修正字段，沿用其余字段及既有引文。"
+                               "填写 review_reason；只有需要排除时才提交 disposition=UNPASS。",
                 "example": {"final": {"items": [{
                     "checkpoint": next(iter(targets)),
                     "review_reason": "说明本次核实依据和必要修订。",
+                    "candidate": {"time_support": ["本请求中已提供的来源句柄"]},
                 }]}},
             }
             if any(checked[index].get("time_support_issues") for index in targets.values()):
@@ -618,7 +648,10 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
                     errors.append("REVIEW_ITEM_INVALID")
                     continue
                 label = row.get("checkpoint")
-                if not isinstance(label, str) or label not in targets:
+                if not isinstance(label, str) or not label.strip():
+                    errors.append({"checkpoint": label, "code": "REVIEW_CHECKPOINT_REQUIRED"})
+                    continue
+                if label not in targets:
                     errors.append({"checkpoint": label, "code": "REVIEW_CHECKPOINT_OUT_OF_SCOPE"})
                     continue
                 if counts[label] != 1:
@@ -668,14 +701,30 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
         pending.difference_update(submitted)
         if missed := targets.keys() - submitted:
             errors.append({"code": "MISSING_REVIEW_PATCHES", "checkpoints": sorted(missed)})
-        patch_feedback = {
-            label: [({"code": entry["code"], "fields": entry["fields"]} if "fields" in entry else entry["code"])
-                    for entry in errors
-                    if isinstance(entry, dict) and entry.get("checkpoint") == label]
-            or ["MISSING_REVIEW_PATCH"]
-            for label in missed
-        }
+        missing_checkpoint = any(
+            isinstance(entry, dict) and entry.get("code") == "REVIEW_CHECKPOINT_REQUIRED"
+            for entry in errors
+        )
+        out_of_scope_checkpoint = any(
+            isinstance(entry, dict) and entry.get("code") == "REVIEW_CHECKPOINT_OUT_OF_SCOPE"
+            for entry in errors
+        )
+        patch_feedback = {}
+        for label in missed:
+            feedback = [
+                ({"code": entry["code"], "fields": entry["fields"]}
+                 if "fields" in entry else entry["code"])
+                for entry in errors
+                if isinstance(entry, dict) and entry.get("checkpoint") == label
+            ]
+            if missing_checkpoint or (out_of_scope_checkpoint and label not in counts):
+                feedback.append({"code": "REVIEW_CHECKPOINT_REQUIRED", "expected_checkpoint": label})
+            patch_feedback[label] = feedback or ["MISSING_REVIEW_PATCH"]
         checked = check_candidates(items, references, source_tools, incremental_v6=incremental_v6)
+        for index, row in enumerate(checked):
+            for field in ("trigger_refs", "reconstruction_refs"):
+                if isinstance(row.get(field), list):
+                    items[index][field] = row[field]
         rounds.append({"attempt": attempt, "targets": list(targets), "changes": changes,
                        "errors": errors, "result_sha256": digest(response),
                        "checks": {label: review_issues(checked[index]) for label, index in targets.items()}})

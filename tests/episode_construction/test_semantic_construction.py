@@ -449,3 +449,73 @@ def test_ep12_construction_001_focused_review_keeps_verified_sibling_and_its_cit
     assert len(validation["verified"]) == 2
     assert validation["verified"][1]["resolved_citations"][0]["evidence_ref"] == "E02"
     assert not validation["review_required"]
+
+
+def test_ep12_construction_011_normalizes_only_exact_existing_reference_objects():
+    task, tools, item = inputs()
+    evidence = task["input"]["clinical_events"][0]["evidence"][0]
+    evidence["occurrence"] = 1
+    item["trigger_refs"] = [{
+        "evidence_ref": "E01",
+        "occurrence": 1,
+        "quote": evidence["quote"],
+        "source_handle": "S1",
+    }]
+    references = evidence_index(discovery_events(task))
+
+    normalized, = check_candidates([item], references, tools, incremental_v6=True)
+    assert normalized["validation_status"] == "VERIFIED"
+    assert normalized["trigger_refs"] == ["E01"]
+    assert normalized["resolved_citations"][0]["evidence_ref"] == "E01"
+    assert normalized["reference_normalizations"] == [{
+        "field": "trigger_refs",
+        "index": 0,
+        "evidence_ref": "E01",
+        "basis": "EXACT_MATCH_TO_REQUEST_EVIDENCE",
+    }]
+
+    agent, requests = scripted()
+    artifacts = {}
+    result = review_construction(
+        agent, task, tools, artifacts.__setitem__, historical=[item], incremental_v6=True,
+    )
+    assert result["items"][0]["trigger_refs"] == ["E01"]
+    assert requests == []
+
+    item["trigger_refs"][0]["quote"] = "与来源证据不同的引文。"
+    rejected, = check_candidates([item], references, tools, incremental_v6=True)
+    assert rejected["validation_status"] == "REVIEW_REQUIRED"
+    assert rejected["reference_normalizations"] == []
+    assert rejected["trigger_refs"][0]["evidence_ref"] == "E01"
+    assert any(issue.startswith("UNKNOWN_EVIDENCE_REF:") for issue in rejected["reference_issues"])
+
+
+def test_ep12_construction_012_missing_repair_checkpoint_is_rejected_then_exact_patch_is_bound():
+    task, tools, item = inputs()
+    item["trigger_refs"] = [{
+        "evidence_ref": "E01",
+        "source_handle": "S1",
+        "quote": "与来源证据不同的引文。",
+    }]
+    corrected = {"trigger_refs": ["E01"]}
+    agent, requests = scripted(
+        [item],
+        [{"review_reason": "已更正引用字段。", "candidate": corrected}],
+        [{"checkpoint": "CP01", "review_reason": "已更正引用字段。", "candidate": corrected}],
+    )
+    artifacts = {}
+
+    result = review_construction(
+        agent, task, tools, artifacts.__setitem__, incremental_v6=True,
+    )
+
+    assert len(requests) == 3
+    assert requests[1]["submission"]["instruction"].startswith("这是局部修复回复")
+    assert requests[2]["candidates"]["CP01"]["prior_patch_issues"] == [
+        {"code": "REVIEW_CHECKPOINT_REQUIRED", "expected_checkpoint": "CP01"},
+    ]
+    assert {"checkpoint": None, "code": "REVIEW_CHECKPOINT_REQUIRED"} in artifacts[
+        "cp-construction-review-rounds"
+    ][0]["errors"]
+    assert result["items"][0]["trigger_refs"] == ["E01"]
+    assert artifacts["cp-construction-validation"]["verified"][0]["validation_status"] == "VERIFIED"
