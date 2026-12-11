@@ -29,7 +29,7 @@ VS Code 可将以下配置放入 `.vscode/launch.json` 后从 Run and Debug 启�
       "module": "scripts.cohort_construction.p2_checkpoint_harness.run_episode_live",
       "args": [
         "--patient", "SCALE-01",
-        "--model", "kimi-k3.1-pro",
+        "--model", "kimi-k2.6",
         "--output", "${workspaceFolder}/private/episode-harness-e2e",
         "--e2e"
       ],

@@ -2,6 +2,26 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "PDAC Episode Harness · Autonomous E2E",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "scripts.cohort_construction.p2_checkpoint_harness.run_episode_live",
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "envFile": "${workspaceFolder}/.env.local",
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}"
+      },
+      "args": [
+        "--patient", "${input:episodePatient}",
+        "--model", "kimi-k2.6",
+        "--output", "${workspaceFolder}/private/episode-harness-e2e",
+        "--e2e"
+      ]
+    },
+    {
       "name": "PDAC Episode · Visibility Debug",
       "type": "debugpy",
       "request": "launch",
