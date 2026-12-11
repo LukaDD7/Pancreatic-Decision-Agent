@@ -172,7 +172,17 @@ class Archive:
             ))
         ):
             raise ValueError("ARCHIVE_NOT_COMPLETED_CP_CONSTRUCTION")
-        references = evidence_index(discovery_events(task_input))
+        validation_events = construction_input.get("validation_events")
+        if validation_events is None:
+            validation_events = discovery_events(task_input)
+        else:
+            validation_sha = digest(validation_events)
+            if (
+                construction_input.get("validation_events_sha256") != validation_sha
+                or construction_input.get("discovery_sha256") != validation_sha
+            ):
+                raise ValueError("ARCHIVE_CONSTRUCTION_VALIDATION_EVIDENCE_HASH_MISMATCH")
+        references = evidence_index(validation_events)
         evidence = {
             ref: {key: row[key] for key in ("source_handle", "quote", "occurrence") if key in row}
             for ref, row in references.items()

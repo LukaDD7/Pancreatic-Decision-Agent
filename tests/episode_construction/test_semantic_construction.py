@@ -7,8 +7,11 @@ from types import SimpleNamespace
 import pytest
 
 from pancreatic_agent.episode_construction.construction_review import (
-    check_candidates, discovery_events, evidence_index, review_construction,
+    check_candidates, discovery_events, evidence_index, organize_sources, review_construction,
+    source_timeline,
 )
+from pancreatic_agent.episode_construction.runtime import canonical
+from scripts.cohort_construction.p2_checkpoint_harness.tokens import TokenMeter
 from pancreatic_agent.episode_construction.visibility_live import Archive, VisibilitySourceTools
 
 from test_evidence_visibility import clock, pool_of, record
@@ -156,6 +159,108 @@ def test_ep12_construction_002_accepts_reasoned_empty_candidate_list():
     assert artifacts["cp-construction-validation"] == {
         "verified": [], "review_required": [], "rejected": [],
     }
+
+
+def test_ep12_profile_008_organizes_retrievable_construction_context_and_preserves_validation_evidence():
+    source = record(
+        "source-1", "临床文书 · 合成", "原始合成记录。",
+        clock("SAMPLED", "2020-01-01T10:00:00"),
+        clock("REPORTED", "2020-01-01T10:30:00"),
+    )
+    tools = VisibilitySourceTools(pool_of(source), None)
+    full_event = {
+        "candidate_handle": "E0001",
+        "discovery_statement": {"statement": "记录了合成的临床管理问题。"},
+        "source_metadata": [{
+            "source_handle": "S1", "clinical_source_type": "临床文书 · 合成",
+            "document_clock_hints": [{"label": "报告时间", "value": "2020-01-01T10:30:00", "role": "REPORTED"}],
+            "clock_meaning": "UNVERIFIED_DOCUMENT_CLOCKS_NOT_CLINICAL_AVAILABILITY",
+        }],
+        "evidence": [{"evidence_ref": "E01", "source_handle": "S1",
+                      "quote": source.text, "occurrence": 1}],
+    }
+
+    organized, = organize_sources([full_event], tools)
+    proposition, = organized["propositions"]
+    assert organized["document_type"] == "临床文书 · 合成"
+    assert organized["index_time_role"] == "SAMPLED"
+    assert "recorded_clocks" not in organized
+    assert "source_metadata" not in proposition
+    assert proposition["evidence"] == [{"evidence_ref": "E01", "source_handle": "S1", "occurrence": 1}]
+
+    full_task, validation_tools, item = inputs()
+    original_event, = full_task["input"]["clinical_events"]
+    model_task = {"input": {"clinical_events": [{
+        "candidate_handle": "E0001",
+        "discovery_statement": {"statement": "合成提取描述。"},
+        "evidence": [{"evidence_ref": "E01", "source_handle": "S1", "occurrence": 1}],
+    }]}}
+    artifacts = {}
+    result = review_construction(
+        SimpleNamespace(act=lambda _: pytest.fail("No model repair is needed")),
+        model_task, validation_tools, artifacts.__setitem__, historical=[item], incremental_v6=True,
+        validation_events=[original_event],
+    )
+    verified, = artifacts["cp-construction-validation"]["verified"]
+    assert result["items"][0]["trigger_refs"] == ["E01"]
+    assert verified["resolved_citations"][0]["quote"] == validation_tools.source("S1").text
+
+
+def test_ep12_profile_008_compacts_oversized_construction_context_under_limit():
+    sources = [
+        record(
+            f"source-{index}", "临床文书 · 合成", "原始合成记录。",
+            clock("SAMPLED", "2020-01-01T10:00:00"),
+            clock("REPORTED", "2020-01-01T10:30:00"),
+        )
+        for index in range(1, 475)
+    ]
+    tools = VisibilitySourceTools(pool_of(*sources), None)
+    events = []
+    for index in range(1, 512):
+        source_index = min(index, len(sources))
+        source_handle = f"S{source_index}"
+        source = sources[source_index - 1]
+        events.append({
+            "candidate_handle": f"E{index:04d}",
+            "discovery_statement": {"statement": "合成命题。" + "候选事实 " * 35},
+            "source_metadata": [{
+                "source_handle": source_handle,
+                "clinical_source_type": source.clinical_source_type,
+                "document_clock_hints": [
+                    {"label": "采样时间", "value": "2020-01-01T10:00:00", "role": "SAMPLED"},
+                    {"label": "报告时间", "value": "2020-01-01T10:30:00", "role": "REPORTED"},
+                ],
+                "clock_meaning": "UNVERIFIED_DOCUMENT_CLOCKS_NOT_CLINICAL_AVAILABILITY",
+            }],
+            "evidence": [{
+                "evidence_ref": f"E{index:04d}-Q0001", "source_handle": source_handle,
+                "quote": ("合成原文证据。" + "原文内容 " * 65), "occurrence": 1,
+            }],
+        })
+
+    by_source = {}
+    for event in events:
+        handle = event["source_metadata"][0]["source_handle"]
+        by_source.setdefault(handle, []).append(event)
+    uncompressed = []
+    for handle, propositions in by_source.items():
+        timeline = source_timeline(handle, tools.source(handle))
+        uncompressed.append({**timeline, "propositions": propositions})
+    meter = TokenMeter()
+    limit = 167_999
+    full_input = {"stage": "cp-construction-experiment", "input": {"sources": uncompressed}}
+    assert meter.measure_text(canonical(full_input)) > limit
+
+    compact_input = {
+        "stage": "cp-construction-experiment",
+        "input": {"sources": organize_sources(events, tools)},
+    }
+    assert meter.measure_text(canonical(compact_input)) < limit
+    compact_events = discovery_events(compact_input)
+    assert len(compact_events) == len(events)
+    assert sum(len(group["propositions"]) for group in compact_input["input"]["sources"]) == len(events)
+    assert all("quote" not in evidence for event in compact_events for evidence in event["evidence"])
 
 
 def test_ep12_v6_discovery_keeps_prior_note_and_requires_source_basis_for_empty_submission():

@@ -60,7 +60,7 @@ def source_timeline(handle, source):
 
 
 def organize_sources(events, source_tools):
-    """Group complete propositions by their originating source version."""
+    """Group Discovery propositions while leaving source detail retrievable by handle."""
     grouped = defaultdict(list)
     for event in events:
         metadata = event.get("source_metadata") or []
@@ -69,13 +69,24 @@ def organize_sources(events, source_tools):
         source = metadata[0]["source_handle"] if metadata else None
         if source is None and event["evidence"]:
             source = event["evidence"][0]["source_handle"]
-        grouped[source].append(event)
+        proposition = {
+            "candidate_handle": event["candidate_handle"],
+            "discovery_statement": event["discovery_statement"],
+            "evidence": [
+                {key: evidence[key] for key in ("evidence_ref", "source_handle", "occurrence")
+                 if key in evidence}
+                for evidence in event["evidence"]
+            ],
+        }
+        grouped[source].append(proposition)
     rows = []
     for handle, propositions in grouped.items():
         if handle is None:
             rows.append({"source_handle": None, "propositions": propositions})
             continue
-        rows.append({**source_timeline(handle, source_tools.source(handle)), "propositions": propositions})
+        timeline = source_timeline(handle, source_tools.source(handle))
+        timeline.pop("recorded_clocks")
+        rows.append({**timeline, "propositions": propositions})
     return sorted(rows, key=lambda row: (
         (row.get("index_time") or "~").replace(" ", "T"), row["source_handle"] or "",
     ))
@@ -481,14 +492,15 @@ def discover_candidates(agent, task_input, write, max_repairs, *, incremental_v6
 
 def review_construction(agent, task_input, source_tools, write, *, historical=None,
                         original_issues=None, review_targets=None, review_sources=None,
-                        discovery_only=False, max_repairs=2, incremental_v6=False):
+                        discovery_only=False, max_repairs=2, incremental_v6=False,
+                        validation_events=None):
     """Keep candidate identity and merge scoped corrections in the same session."""
     if review_sources is not None and (historical is None or not review_targets or not review_sources):
         raise ValueError("FOCUSED_SOURCES_REQUIRE_CONSTRUCTION_REVIEW_TARGETS")
     task_input = {"stage": "cp-construction-experiment", "input": task_input["input"]}
     assert_model_surface(task_input)
     events = discovery_events(task_input)
-    references = evidence_index(events)
+    references = evidence_index(events if validation_events is None else validation_events)
     discovery = None
     if historical is None:
         discovery = discover_candidates(agent, task_input, write, max_repairs, incremental_v6=incremental_v6)

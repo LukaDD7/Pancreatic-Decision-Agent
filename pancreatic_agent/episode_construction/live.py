@@ -1401,7 +1401,9 @@ class LiveCase:
 
         write("cp-construction-input", {
             **revision,
-            "input": task_input, "skill": skill_body, "skill_sha256": digest(skill_body),
+            "input": task_input, "validation_events": events,
+            "validation_events_sha256": digest(events),
+            "skill": skill_body, "skill_sha256": digest(skill_body),
             "model": self.model, "input_order": input_order, "discovery_sha256": digest(events),
         })
         write("handle_bindings", self.source_tools.reverse)
@@ -1411,6 +1413,7 @@ class LiveCase:
             agent, task_input, self.source_tools, write, historical=historical,
             original_issues=original_issues, review_targets=review_targets, review_sources=review_sources,
             discovery_only=discovery_only, incremental_v6=incremental_v6,
+            validation_events=events,
         )
         if discovery_only:
             return final

@@ -486,6 +486,20 @@
       ]
     },
     {
+      "id": "EP12-PROFILE-008",
+      "problem": "SCALE-02 Kimi Clean Run stopped before Construction because its organized Discovery input repeated full source clock metadata and source metadata under each proposition, exceeding the task-input limit before a model request was sent.",
+      "root_cause_layer": "construction_model_facing_input_representation",
+      "implementation": "Keep candidate handles, complete Discovery statements, evidence references, source handles, source grouping, document type and one prioritized time anchor in the Construction request. Retrieve original quote text and full source metadata through the existing source tools. Keep the complete Discovery event set in a hash-bound private validation sidecar and use it for Construction and Visibility citation validation.",
+      "positive_control": "The oversized sealed SCALE-02 input is deterministically projected below the configured task-input limit while every candidate and evidence reference remains represented and validates against its original quote.",
+      "negative_control": "Unknown evidence references, unavailable source handles and invalid source quotes remain rejected. The compact request does not mark omitted inline text or clocks as absent clinical evidence.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_profile_008_organizes_retrievable_construction_context_and_preserves_validation_evidence",
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_profile_008_compacts_oversized_construction_context_under_limit",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_008_archive_uses_hash_bound_discovery_evidence_sidecar",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ep12_profile_008_archive_rejects_tampered_discovery_evidence_sidecar"
+      ]
+    },
+    {
       "id": "EP12-PROVIDER-001",
       "problem": "Boyu accepted the Kimi route on synthetic capability probes but rejected the actual JSON-mode Construction request at the shared temperature of zero.",
       "implementation": "Use the verified required temperature for this route in ModelRequest before hashing, authorization and dispatch.",

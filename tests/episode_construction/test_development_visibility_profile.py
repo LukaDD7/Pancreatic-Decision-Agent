@@ -99,6 +99,55 @@ def test_ep12_v6_archive_rechecks_citations_and_keeps_only_primary_trajectory(tm
     assert archive.checkpoints["CP01"].decision_question == item["decision_question"]
 
 
+def test_ep12_profile_008_archive_uses_hash_bound_discovery_evidence_sidecar(tmp_path):
+    source = record("note", "临床文书 · 合成", "原始合成证据。", clock("DOCUMENTED_IN_BODY", "2020-01-01T10:00:00"))
+    path = visibility_archive(tmp_path, source, item_fields={"trigger_refs": ["E01"]})
+    event = {"evidence": [{
+        "evidence_ref": "E01", "source_handle": "S0001", "quote": source.text, "occurrence": 1,
+    }]}
+    task = {"input": {"clinical_events": [{"evidence": [{
+        "evidence_ref": "E01", "source_handle": "S0001", "occurrence": 1,
+    }]}]}}
+    validation_hash = digest([event])
+    save_json(path / "cp-construction-input.json", {
+        "input": task, "validation_events": [event],
+        "validation_events_sha256": validation_hash, "discovery_sha256": validation_hash,
+    })
+    save_json(path / "cp-construction-experiment.json", {
+        "construction_version": "V6", "normalization_used": False, "ok": True,
+        "input_sha256": digest(task), "final": {"items": [{
+            "decision_window_end": "2020-01-02", "decision_question": "是否需要补充评估？",
+            "observed_management": "合成历史管理答案", "trigger_refs": ["E01"],
+        }]},
+    })
+
+    archive = visibility_live.Archive(path)
+    assert archive.anchor_context["CP01"][0]["quote"] == source.text
+
+
+def test_ep12_profile_008_archive_rejects_tampered_discovery_evidence_sidecar(tmp_path):
+    source = record("note", "临床文书 · 合成", "原始合成证据。", clock("DOCUMENTED_IN_BODY", "2020-01-01T10:00:00"))
+    path = visibility_archive(tmp_path, source)
+    event = {"evidence": [{
+        "evidence_ref": "E01", "source_handle": "S0001", "quote": source.text, "occurrence": 1,
+    }]}
+    task = {"input": {"clinical_events": []}}
+    save_json(path / "cp-construction-input.json", {
+        "input": task, "validation_events": [event],
+        "validation_events_sha256": digest([event]), "discovery_sha256": "mismatched",
+    })
+    save_json(path / "cp-construction-experiment.json", {
+        "construction_version": "V6", "normalization_used": False, "ok": True,
+        "input_sha256": digest(task), "final": {"items": [{
+            "decision_window_end": "2020-01-02", "decision_question": "是否需要补充评估？",
+            "observed_management": "合成历史管理答案",
+        }]},
+    })
+
+    with pytest.raises(ValueError, match="ARCHIVE_CONSTRUCTION_VALIDATION_EVIDENCE_HASH_MISMATCH"):
+        visibility_live.Archive(path)
+
+
 def execute_visibility(
     tmp_path, monkeypatch, source, *args, assertions=(), item_fields=None, responses=None,
 ):
