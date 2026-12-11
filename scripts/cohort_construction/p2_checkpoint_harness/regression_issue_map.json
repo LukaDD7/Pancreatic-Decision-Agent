@@ -49,6 +49,18 @@
       ]
     },
     {
+      "id": "EP12-ROUTE-001",
+      "problem": "The Boyu Kimi K3 and K3.1 routes reject the required temperature 0.7, so a fresh SCALE-01 run stopped at its first Discovery request before any clinical construction.",
+      "first_observed_stage": "SCALE-01_fresh_discovery_request",
+      "root_cause_layer": "provider_model_parameter_compatibility",
+      "implementation": "Select the catalogued kimi-k2.6 route for Kimi Harness runs. Preserve thinking=disabled and max_tokens=131072, and bind its conservative 170000-token request envelope to a successful synthetic preflight at temperature 0.7.",
+      "positive_control": "A synthetic kimi-k2.6 request succeeds with temperature 0.7, thinking disabled, JSON response mode, max_tokens 131072, and a 33745-token prompt.",
+      "negative_control": "kimi-k3, kimi-k3.1-pro, and kimi-k3.1-pro-highspeed return HTTP 400 stating that temperature 0.7 is unsupported.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop[kimi-k2.6-0.7-170000-131072-None]"
+      ]
+    },
+    {
       "id": "EP12-DISCOVERY-001",
       "problem": "Changing the Construction output budget invalidated the task cache and triggered Discovery again when the experiment required frozen propositions.",
       "first_observed_stage": "development_construction_archive_selection",

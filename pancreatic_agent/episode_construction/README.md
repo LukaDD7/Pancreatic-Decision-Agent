@@ -8,11 +8,13 @@
 
 ```bash
 PYTHONPATH="$PWD" .venv/bin/python -m scripts.cohort_construction.p2_checkpoint_harness.run_episode_live \
-  --patient SCALE-01 --model kimi-k3.1-pro \
+  --patient SCALE-01 --model kimi-k2.6 \
   --output "$PWD/private/episode-harness-e2e" --e2e
 ```
 
 输出根目录下的患者运行目录包含 `source-filter.json`、`pre-run-freeze.json`、Construction 原始请求与回复、Construction Repair 记录、Visibility 子目录、`research/episode.json` 和 `frozen-user-inputs.json`。冻结的每条 User 使用统一 General Question。运行期间若发现局部 Visibility 断言或来源选择校验问题，原 Visibility Agent 会收到具体程序反馈并在同一会话中修复，初始和修复提交均保留。
+
+Boyu 对 `kimi-k3`、`kimi-k3.1-pro` 和 `kimi-k3.1-pro-highspeed` 的实测拒绝 `temperature=0.7`。Kimi 开发运行使用 `kimi-k2.6`，合成请求已验证 `temperature=0.7`、`thinking=disabled` 和 `max_tokens=131072`。能力表采用 170,000 tokens 的保守请求容量。
 
 VS Code 可将以下配置放入 `.vscode/launch.json` 后从 Run and Debug 启动。断点可设在 `run_development`、`LiveCase.run_semantic_construction`、`visibility_live.run_agent` 或 `episode_materialization.materialize_episode`。
 

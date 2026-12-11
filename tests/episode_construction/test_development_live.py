@@ -240,6 +240,7 @@ def test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request(develop
     ("deepseek-v4-pro-0813", 0.7, 1_000_000, 393_216, None),
     ("deepseek-v4-pro-0813", 0.7, 1_000_000, 393_216, 0.7),
     ("kimi-k3.1-pro", 0.7, 351_897, 131_072, None),
+    ("kimi-k2.6", 0.7, 170_000, 131_072, None),
 ])
 def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     development_cli, monkeypatch, retry_delays, tmp_path, model, temperature, context, output_limit,

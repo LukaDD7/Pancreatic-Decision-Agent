@@ -46,5 +46,13 @@
     "context_tokens": 351897,
     "output_tokens": 131072,
     "evidence": "Boyu accepted synthetic requests with 168054 reported input tokens and max_tokens 131072 on 2026-12-07, and 335513 reported input tokens and max_tokens 16384 on 2026-12-11. Both returned the requested short completion. Operational planning envelope."
+  },
+  {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "thinking": "disabled",
+    "model": "kimi-k2.6",
+    "context_tokens": 170000,
+    "output_tokens": 131072,
+    "evidence": "Boyu accepted a synthetic 33745-token prompt with max_tokens 131072 at temperature 0.7 on 2026-12-12. Conservative operational request envelope with 2000 tokens of headroom."
   }
 ]
