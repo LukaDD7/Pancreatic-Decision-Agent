@@ -1,0 +1,2 @@
+在主要盲评完成后，追踪已冻结的通用策略在一对 held-out 决策中的行为表现。材料含本次实验的目标策略、原 Solver 输出与更新后 Solver 输出、许可原文及当时可见的此前输出。对每条策略说明适用条件在此时是否成立，旧新回复是否有与策略一致的实际差异。区分改变、原有能力、未见行为改变、不适用、方向相反或不能判断。只能把行为变化关联到策略建议，不能由一次对照认定因果。提供许可短引和 CP 支持可归属的变化，允许不适用或未定时无引文。使用编号，避免复述任何患者身份信息。
+只返回 JSON {"behaviors":[{"id":"<策略编号>","status":"CHANGED | ALREADY_PRESENT | UNCHANGED | NOT_APPLICABLE | OPPOSITE | UNDETERMINED","explanation":"<具体差异和解释>","evidence":[{"cp":"CP01","source":"资料 128","quote":"<逐字连续的许可原文短引>"}]}]}。
