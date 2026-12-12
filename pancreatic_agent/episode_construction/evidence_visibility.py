@@ -860,6 +860,79 @@ class CheckpointVisibility:
             raise ValueError("EXACT_QUOTE_REQUIRED")
         return target
 
+    def merge_source_selection_repair(self, initial_receipts, proposals):
+        """Carry forward accepted selections when repairing rejected source excerpts."""
+        def group_for(row):
+            if isinstance(row, dict) and row.get("operation") == "SELECT_SOURCE":
+                handle = row.get("source_handle")
+                if isinstance(handle, str):
+                    return self.pool.duplicate_keys.get(handle)
+            return None
+
+        accepted = {
+            group: receipt
+            for receipt in initial_receipts
+            if receipt["application"] in {"APPLIED", "PARTIAL"}
+            and (group := group_for(receipt["assertion"])) is not None
+        }
+        if not accepted:
+            return proposals, []
+
+        repairs = defaultdict(list)
+        for proposal in proposals:
+            group = group_for(proposal)
+            if group in accepted:
+                repairs[group].append(proposal)
+
+        merged = {}
+        issues = []
+        for group, receipt in accepted.items():
+            original = receipt["assertion"]
+            merged[group] = original
+            candidates = repairs[group]
+            if receipt["application"] == "APPLIED" or len(candidates) != 1:
+                continue
+            repair = candidates[0]
+            if not isinstance(repair.get("release"), list) or not isinstance(repair.get("withhold", []), list):
+                continue
+
+            release = [
+                item for item, binding in zip(original["release"], receipt["excerpt_receipts"], strict=True)
+                if binding["application"] == "APPLIED"
+            ]
+            withhold = list(original.get("withhold", []))
+            mask_ranges = {(r["anchor"]["start"], r["anchor"]["end"]) for r in receipt["withheld_ranges"]}
+            handle = original["source_handle"]
+            for item in repair.get("withhold", []):
+                try:
+                    target = self.bind_selection_excerpt(handle, item)
+                    start, end = target.anchor.start, target.anchor.end
+                    if (start, end) in mask_ranges:
+                        continue
+                    if any(
+                        start < r["anchor"]["end"] and r["anchor"]["start"] < end
+                        for r in receipt["selected_ranges"]
+                    ):
+                        raise ValueError("REPAIR_MASK_OVERLAPS_ACCEPTED_RELEASE")
+                except (TypeError, ValueError) as exc:
+                    issues.append({"source_handle": handle, "excerpt": item, "reason": str(exc)})
+                    continue
+                withhold.append(item)
+                mask_ranges.add((start, end))
+
+            release.extend([item for item in repair["release"] if item not in release])
+            merged[group] = {**original, "release": release, "withhold": withhold}
+
+        revised = []
+        for proposal in proposals:
+            group = group_for(proposal)
+            if group not in accepted:
+                revised.append(proposal)
+            elif group in merged:
+                revised.append(merged.pop(group))
+        revised.extend(merged.values())  # Keep accepted sources omitted by the repair.
+        return revised, issues
+
     def apply_source_selections(self, assertions, required_handles, supplemental_handles):
         """Bind complete source selections for clinical notes and boundary reports.
 

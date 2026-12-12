@@ -63,6 +63,19 @@
       ]
     },
     {
+      "id": "EV-018",
+      "problem": "An unrelated exact-quote repair removed the bound same-decision consent mask and released it with the surrounding preparation text. The unscoped replacement also allowed a repair to omit an already bound release.",
+      "first_observed_stage": "visibility_local_exact_quote_repair",
+      "root_cause_layer": "visibility_repair_state_handoff",
+      "real_counterexample": "The initial response bound masks for the current consent status and the contemporaneous contraindication conclusion. Repairing two unrelated release quotes replaced the initial selections and removed both masks.",
+      "implementation": "Retain fully applied source selections and carry bound release and withhold ranges into a partially applied selection's repair. Check new excerpts against retained masks. Record the raw reply and the applied assertions separately.",
+      "positive_control": "A corrected exact quote is released alongside the original accepted evidence, even when the repair omits that accepted excerpt.",
+      "negative_control": "A repair that omits a bound consent mask and proposes a larger release across it leaves the mask in place. The overlap is recorded and the frozen input retains legitimate evidence.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev018_repair_preserves_bound_clauses_in_episode_and_frozen_input"
+      ]
+    },
+    {
       "id": "EP12-E2E-001",
       "problem": "The formal new-construction entry stopped after Construction and required private orchestration scripts, independent review files and a sealing step before producing final Episode and downstream User inputs.",
       "first_observed_stage": "formal_episode_execution_entry",

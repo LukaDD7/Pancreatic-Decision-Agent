@@ -888,20 +888,25 @@ def run_case(
                         "assertions": repaired_assertions,
                         "receipt": repair_receipt,
                     }, immutable=True)
+                    applied_assertions, rejected_edits = visibility.merge_source_selection_repair(
+                        state["assertions"], repaired_assertions,
+                    )
                     repaired_state, repaired_memory = visibility.materialize(
-                        repaired_assertions,
+                        applied_assertions,
                         allowed_target_refs=review_options,
                         required_selection_handles=required_selections,
                         supplemental_selection_handles=supplemental,
                     )
+                    repaired_state["source_selection_issues"].extend(rejected_edits)
                     repaired_issues = selection_validation_issues(repaired_state)
                     repair_record.update(
                         status="REPAIRED" if not repaired_issues else "ISSUES_REMAIN",
                         response_receipt=repair_receipt,
                         repaired_assertions_sha256=digest(repaired_assertions),
+                        applied_assertions_sha256=digest(applied_assertions),
                         remaining_issues=repaired_issues,
                     )
-                    assertions, run_receipt = repaired_assertions, repair_receipt
+                    assertions, run_receipt = applied_assertions, repair_receipt
                     state, memory = repaired_state, repaired_memory
                 except VisibilityLocalValidationError as exc:
                     save_json(research / label / "agent-assertions-02.json", {

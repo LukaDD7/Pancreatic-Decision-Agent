@@ -398,6 +398,87 @@ def test_ev017_later_heading_repair_keeps_earlier_evidence_and_masks_current_con
     assert all(text not in memory for text in (heading, signed, scheduled))
 
 
+@pytest.mark.parametrize(("edit", "rejection"), [
+    ("quote_only", None),
+    ("drop_mask", "NARRATIVE_RELEASE_OVERLAPS_WITHHELD_RANGE"),
+    ("mask_accepted_release", "REPAIR_MASK_OVERLAPS_ACCEPTED_RELEASE"),
+])
+def test_ev018_repair_preserves_bound_clauses_in_episode_and_frozen_input(
+    tmp_path, monkeypatch, edit, rejection,
+):
+    known = "外院影像显示胰头占位。"
+    signed = "手术知情同意书：已签署。"
+    earlier = "昨晨检验报告提示胆红素下降。"
+    scheduled = "团队决定次日手术。"
+    boundary = "2020-01-02T09:02:00"
+    source = record(
+        "discussion", "临床文书 · 术前讨论", "\n".join([known, signed, earlier, scheduled]),
+        clock("DOCUMENTED_IN_BODY", boundary),
+    )
+    initial = {
+        "operation": "SELECT_SOURCE",
+        "source_handle": "S0001",
+        "reason": "分开客观所见与当前管理答案。",
+        "release": [
+            {"quote": known, "reason": "当时已有影像资料。"},
+            {"quote": "昨晨的检验报告显示胆红素下降。", "reason": "当时已有检查报告。"},
+        ],
+        "withhold": [
+            {"quote": signed, "reason": "记录本次同意已经取得。"},
+            {"quote": scheduled, "reason": "记录本次实施决定。"},
+        ],
+    }
+    revised = {
+        **initial,
+        "release": [{"quote": earlier, "reason": "核对逐字引文。"}],
+        "withhold": list(initial["withhold"]),
+    }
+    if edit == "drop_mask":
+        revised["withhold"].pop(0)
+        revised["release"].append({"quote": known + "\n" + signed, "reason": "准备信息。"})
+    elif edit == "mask_accepted_release":
+        revised["withhold"].append({"quote": known, "reason": "尝试改写已经核验的区段。"})
+    responses = [
+        ProviderObservation(status="SUCCESS", raw_content=json.dumps({
+            "final": {"assertions": [candidate]},
+        }, ensure_ascii=False))
+        for candidate in (initial, revised)
+    ]
+    scope_path = tmp_path / "scope.json"
+    save_json(scope_path, {"observation_id": "synthetic", "start": "2020-01-01", "end": "2020-01-03"})
+    status, out, _, _, adapter = execute_visibility(
+        tmp_path, monkeypatch, source, "--observation-scope", str(scope_path), responses=responses,
+        item_fields={
+            "decision_window_end": boundary,
+            "decision_question": "应如何取得本次同意并评估本次实施方案？",
+            "new_citations": [{"source_handle": "S0001", "quote": known, "role": "reconstruction"}],
+        },
+    )
+
+    assert status == 0
+    assert len(adapter.calls) == 2
+    research = out / "research"
+    repair = json.loads((research / "CP01/automatic-repair.json").read_text())
+    assert any("DEEP-B08" in row["reason"] for row in repair["initial_validation"])
+    assert repair["status"] == ("ISSUES_REMAIN" if rejection else "REPAIRED")
+    if rejection:
+        assert any(row["reason"] == rejection for row in repair["remaining_issues"])
+    model_reply = json.loads((research / "CP01/agent-assertions-02.json").read_text())
+    assert model_reply["assertions"] == [revised]
+    memory = (out / "memory/CP01.json").read_text()
+    assert known in memory and earlier in memory
+    assert signed not in memory and scheduled not in memory
+    episode = research / "episode.json"
+    turns, scope = freeze_general_user_inputs(
+        episode, tmp_path / "archive", tmp_path / "frozen-user-inputs.json",
+        __import__("hashlib").sha256(episode.read_bytes()).hexdigest(),
+    )
+    runner._check_turns(turns, scope, sequential=True)
+    user = turns[0]["user"]
+    assert known in user and earlier in user
+    assert signed not in user and scheduled not in user
+
+
 def test_visibility_local_validation_feedback_repairs_with_same_agent_session(tmp_path, monkeypatch):
     source = record("lab", "检验 · 合成", "[检验结果值]\n18",
                     clock("SAMPLED", "2020-01-01 10:00:00"),

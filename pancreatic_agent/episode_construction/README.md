@@ -12,7 +12,7 @@ PYTHONPATH="$PWD" .venv/bin/python -m scripts.cohort_construction.p2_checkpoint_
   --output "$PWD/private/episode-harness-e2e" --e2e
 ```
 
-输出根目录下，Construction 归档与同组并列的 Visibility 目录共同组成患者运行记录。Construction 目录保留 `source-filter.json`、`pre-run-freeze.json`、原始请求与回复及自动 Repair，Visibility 目录保留 `research/episode.json` 和模型产物，Construction 目录的 `frozen-user-inputs.json` 保存下游 User 输入。冻结的每条 User 使用统一 General Question。运行期间若发现局部 Visibility 断言或来源选择校验问题，原 Visibility Agent 会收到具体程序反馈并在同一会话中修复，初始和修复提交均保留。
+输出根目录下，Construction 归档与同组并列的 Visibility 目录共同组成患者运行记录。Construction 目录保留 `source-filter.json`、`pre-run-freeze.json`、原始请求与回复及自动 Repair，Visibility 目录保留 `research/episode.json` 和模型产物，Construction 目录的 `frozen-user-inputs.json` 保存下游 User 输入。冻结的每条 User 使用统一 General Question。Visibility Agent 在同一会话收到具体校验反馈并修复。程序保留已经核验的来源选择及其释放和扣留区段，再核验修订引文。初始模型提交、修复回复和实际应用的断言均可查阅。
 
 2026-12-12 的无临床内容 HTTP 预检显示，Boyu 对 `kimi-k3.1-pro` 的 `temperature=0.7` 返回 HTTP 400，明确要求只使用 0.6；显式 `temperature=0.6` 与省略该字段均返回 HTTP 200。正式 K3.1-Pro Harness 请求固定显式使用 0.6，`thinking=disabled` 与 `max_tokens=131072` 保持不变。DeepSeek 与 GLM 的 Harness 温度保持 0.7。温度按模型记录在能力表，并在该模型的所有 Harness 阶段及病例间固定。此前 `kimi-k2.6` 的运行保留为探索性结果，不属于正式 K3.1-Pro 实验。
 
