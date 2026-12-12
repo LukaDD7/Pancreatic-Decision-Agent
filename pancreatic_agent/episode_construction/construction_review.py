@@ -604,11 +604,16 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
                                "checkpoint 必须逐字使用对应键，作为本次请求的回复绑定信息。"
                                "在 candidate 对象中只提交已修正字段，沿用其余字段及既有引文。"
                                "填写 review_reason；只有需要排除时才提交 disposition=UNPASS。",
-                "example": {"final": {"items": [{
-                    "checkpoint": next(iter(targets)),
-                    "review_reason": "说明本次核实依据和必要修订。",
-                    "candidate": {"time_support": ["本请求中已提供的来源句柄"]},
-                }]}},
+                "expected_checkpoint_labels": list(targets),
+                "required_item_fields": ["checkpoint", "review_reason", "candidate"],
+                "example": {"final": {"items": [
+                    {
+                        "checkpoint": label,
+                        "review_reason": "说明本项核实依据和必要修订。",
+                        "candidate": {},
+                    }
+                    for label in targets
+                ]}},
             }
             if any(checked[index].get("time_support_issues") for index in targets.values()):
                 request["submission"]["time_support"] = (
@@ -620,11 +625,24 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
                 )
             if any(flag["code"] in {"EXPLAIN_LATE_REPORT_TRIGGER_CONTENT", "TRIGGER_EVENT_CLOCK_AFTER_CP"}
                    for index in targets.values() for flag in checked[index].get("temporal_flags", ())):
-                request["submission"]["trigger_timing"] = (
-                    "核对 temporal_flags 中的来源和时钟。晚于该决策的结果不能充当当时触发证据。"
-                    "请提交有当时依据的 trigger，或将较晚原文移至 reconstruction；"
-                    "仅有来源依据证明边界错误时才更正时点。"
-                )
+                late_refs = sorted({
+                    flag["evidence_ref"]
+                    for index in targets.values()
+                    for flag in checked[index].get("temporal_flags", ())
+                    if flag.get("code") in {"EXPLAIN_LATE_REPORT_TRIGGER_CONTENT", "TRIGGER_EVENT_CLOCK_AFTER_CP"}
+                    and isinstance(flag.get("evidence_ref"), str)
+                })
+                request["submission"]["trigger_timing"] = {
+                    "instruction": (
+                        "核对 temporal_flags 中的来源和时钟。以下 evidence_ref 被程序标记为记录时钟晚于当前决策边界："
+                        + ", ".join(late_refs)
+                        + "。逐项核对后，不要仅补充另一条引文却继续将这些较晚 evidence_ref 留在 trigger_refs。"
+                        "只有原文明确证明同一信息在当前边界前已被临床团队获得时，才保留并说明该先行依据；"
+                        "否则从 trigger_refs 移除，将较晚来源作为回顾性背景，或改用当时已有且已核实的原始证据。"
+                        "不得依据后续记录擅自移动决策边界或把不同时间的检查互相替代。"
+                    ),
+                    "flagged_evidence_refs": late_refs,
+                }
             if any(flag["code"].startswith("LATE_TRIGGER_") for index in targets.values()
                    for flag in checked[index].get("temporal_flags", ())):
                 request["submission"]["late_trigger_explanations"] = (
@@ -632,6 +650,19 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
                     "{\"reason\": \"说明同次检查和具体前置事实依据\", \"support_source\": \"已引用的佐证来源句柄\"}。"
                     "早于本次检查的文书不能佐证本次检查发现。若描述既往或外院结果，请核对并改引对应原文。"
                     "缺少该次检查结果的可信前置依据时，修正引用或将其保留为回顾性重建证据。"
+                )
+            quote_issues = [
+                issue
+                for index in targets.values()
+                for issue in checked[index].get("reference_issues", ())
+                if isinstance(issue, dict) and "DEEP-B08" in str(issue.get("error", ""))
+            ]
+            if quote_issues:
+                request["submission"]["exact_quote_binding"] = (
+                    "存在 DEEP-B08 精确引文绑定失败。重新读取对应 source_handle，"
+                    "从原文逐字复制较短、连续且可直接定位的区段，保留原有标点和换行，不使用省略号或改写。"
+                    "如果错误引文只是附加支持，且其余已绑定引文仍足以支持该候选，可从 new_citations 删除该条。"
+                    "不要原样重复此前无法绑定的 quote。"
                 )
         # The agent's earlier submissions stay in its session. Send only
         # corrected items plus the directory of candidate labels on repair.

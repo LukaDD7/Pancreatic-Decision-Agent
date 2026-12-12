@@ -261,6 +261,24 @@
       "status": "prompt_fix_implemented_clean_run_pending"
     },
     {
+      "id": "EP12-CONSTRUCTION-014",
+      "problem": "The ordinary V6 Construction Repair repeated post-boundary evidence references and an unbindable exact quote after the first repair response, then stopped with two review-required candidates. A later response also omitted request-local checkpoint labels.",
+      "first_observed_stage": "SCALE-01_kimi_k2.6_final_contract_clean_run_construction_repair",
+      "root_cause_layer": "local_repair_feedback_did_not_name_actionable_reference_corrections_and_all_target_labels",
+      "real_counterexample": {
+        "run": "private/episode-harness-autonomous-20261212/stage1-kimi-k2.6-final-contract/SCALE-01-jqejh3_1",
+        "candidates": ["CP02", "CP03"],
+        "observed_errors": ["TRIGGER_EVENT_CLOCK_AFTER_CP", "LATE_TRIGGER_EXAM_SUPPORT_REQUIRED", "DEEP-B08: exact quote missing", "REVIEW_CHECKPOINT_REQUIRED"]
+      },
+      "implementation": "Show every expected checkpoint label in the local patch format. For post-boundary trigger references, return the exact flagged evidence_ref values and direct the Agent to remove them unless the original source proves the same information was available earlier. For DEEP-B08, direct the Agent to reread and copy a shorter exact substring or remove the optional citation when remaining bound evidence still supports the candidate.",
+      "positive_control": "A same-session Construction Repair removes the late reference and invalid optional quote, re-runs dependent checks, and returns the candidate as verified.",
+      "negative_control": "The program does not choose replacement clinical evidence, move a decision boundary, rewrite a quote, or bind a missing checkpoint by list position.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ep12_construction_014_local_feedback_repairs_late_refs_and_exact_quote_in_same_run"
+      ],
+      "status": "local_feedback_fix_implemented_clean_run_pending"
+    },
+    {
       "id": "NSD-CONT-001",
       "problem": "Projection omissions and question-relative masks reset the Decision dialogue and removed lawful history.",
       "first_observed_stage": "natural_evidence_delta_and_message_assembly",

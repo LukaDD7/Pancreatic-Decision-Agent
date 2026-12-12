@@ -623,4 +623,65 @@ def test_ep12_construction_012_missing_repair_checkpoint_is_rejected_then_exact_
         "cp-construction-review-rounds"
     ][0]["errors"]
     assert result["items"][0]["trigger_refs"] == ["E01"]
+
+
+def test_ep12_construction_014_local_feedback_repairs_late_refs_and_exact_quote_in_same_run():
+    timely = record(
+        "timely", "临床文书 · 合成", "术前检查结果已于当日上午回报。",
+        clock("REPORTED", "2020-01-01T10:30:00"),
+    )
+    later = record(
+        "later", "检验 · 合成", "术后补录的化验结果。",
+        clock("SAMPLED", "2020-01-02T08:00:00"),
+        clock("REPORTED", "2020-01-02T08:30:00"),
+    )
+    tools = VisibilitySourceTools(pool_of(timely, later), None)
+    task = {"input": {"clinical_events": [{"evidence": [
+        {"evidence_ref": "E01", "source_handle": "S1", "quote": timely.text},
+        {"evidence_ref": "E02", "source_handle": "S2", "quote": later.text},
+    ]}]}}
+    candidate = {
+        "decision_question": "当前证据是否支持形成手术计划？",
+        "decision_window_end": "2020-01-01T11:00:00",
+        "time_basis": "同期查房时间。",
+        "time_support": ["S1"],
+        "anchor_type": "CONTEMPORANEOUS_DOCUMENT",
+        "phase": "PREOPERATIVE",
+        "boundary_status": "DISTINCT",
+        "distinctness_reason": "同期查房记录了管理复评。",
+        "trigger_refs": ["E01", "E02"],
+        "reconstruction_refs": [],
+        "new_citations": [{
+            "role": "reconstruction", "source_handle": "S1",
+            "quote": "同期记录中不存在的整段文字。", "occurrence": 1,
+        }],
+        "uncertainties": [],
+    }
+    first = [{
+        "checkpoint": "CP01", "review_reason": "先完成原文核对。", "candidate": {},
+    }]
+    repaired = [{
+        "checkpoint": "CP01", "review_reason": "移除晚于决策边界的引用及无法绑定的附加引文。",
+        "candidate": {"trigger_refs": ["E01"], "new_citations": []},
+    }]
+    responses = iter([first, repaired])
+    requests = []
+
+    def act(payload):
+        requests.append(json.loads(payload))
+        return SimpleNamespace(ok=True, stop="FINAL", final={"items": next(responses)})
+
+    artifacts = {}
+    result = review_construction(
+        SimpleNamespace(act=act), task, tools, artifacts.__setitem__,
+        historical=[candidate], incremental_v6=True,
+    )
+    repair_feedback = requests[1]["submission"]
+    assert repair_feedback["expected_checkpoint_labels"] == ["CP01"]
+    assert "E02" in repair_feedback["trigger_timing"]["flagged_evidence_refs"]
+    assert "不要仅补充另一条引文" in repair_feedback["trigger_timing"]["instruction"]
+    assert "DEEP-B08 精确引文绑定失败" in repair_feedback["exact_quote_binding"]
+    assert [row["decision_question"] for row in result["items"]] == [candidate["decision_question"]]
+    assert len(artifacts["cp-construction-validation"]["verified"]) == 1
+    assert artifacts["cp-construction-validation"]["review_required"] == []
     assert artifacts["cp-construction-validation"]["verified"][0]["validation_status"] == "VERIFIED"
