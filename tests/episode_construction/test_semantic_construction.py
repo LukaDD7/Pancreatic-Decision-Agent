@@ -11,6 +11,7 @@ from pancreatic_agent.episode_construction.construction_review import (
     source_timeline,
 )
 from pancreatic_agent.episode_construction.runtime import canonical
+from pancreatic_agent.episode_construction.live import construction_task_input
 from scripts.cohort_construction.p2_checkpoint_harness.tokens import TokenMeter
 from pancreatic_agent.episode_construction.visibility_live import Archive, VisibilitySourceTools
 
@@ -184,9 +185,16 @@ def test_ep12_profile_008_organizes_retrievable_construction_context_and_preserv
     proposition, = organized["propositions"]
     assert organized["document_type"] == "临床文书 · 合成"
     assert organized["index_time_role"] == "SAMPLED"
-    assert "recorded_clocks" not in organized
-    assert "source_metadata" not in proposition
-    assert proposition["evidence"] == [{"evidence_ref": "E01", "source_handle": "S1", "occurrence": 1}]
+    assert len(organized["recorded_clocks"]) == 2
+    assert proposition == full_event
+    compact, = organize_sources([full_event], tools, compact=True)
+    compact_proposition, = compact["propositions"]
+    assert compact["recorded_clocks"] == organized["recorded_clocks"]
+    assert compact["clock_meaning"] == "UNVERIFIED_DOCUMENT_CLOCKS_NOT_CLINICAL_AVAILABILITY"
+    assert "source_metadata" not in compact_proposition
+    assert compact_proposition["evidence"] == [{
+        "evidence_ref": "E01", "source_handle": "S1", "occurrence": 1,
+    }]
 
     full_task, validation_tools, item = inputs()
     original_event, = full_task["input"]["clinical_events"]
@@ -239,28 +247,45 @@ def test_ep12_profile_008_compacts_oversized_construction_context_under_limit():
             }],
         })
 
-    by_source = {}
-    for event in events:
-        handle = event["source_metadata"][0]["source_handle"]
-        by_source.setdefault(handle, []).append(event)
-    uncompressed = []
-    for handle, propositions in by_source.items():
-        timeline = source_timeline(handle, tools.source(handle))
-        uncompressed.append({**timeline, "propositions": propositions})
     meter = TokenMeter()
-    limit = 167_999
-    full_input = {"stage": "cp-construction-experiment", "input": {"sources": uncompressed}}
-    assert meter.measure_text(canonical(full_input)) > limit
-
-    compact_input = {
+    limit = 349_896
+    full_input = {
         "stage": "cp-construction-experiment",
         "input": {"sources": organize_sources(events, tools)},
     }
+    assert meter.measure_text(canonical(full_input)) > limit
+    compact_input, compact_mode = construction_task_input(events, tools, limit)
+    assert compact_mode == "COMPACT_COMPLETE_SOURCE_CLOCKS"
     assert meter.measure_text(canonical(compact_input)) < limit
     compact_events = discovery_events(compact_input)
     assert len(compact_events) == len(events)
     assert sum(len(group["propositions"]) for group in compact_input["input"]["sources"]) == len(events)
     assert all("quote" not in evidence for event in compact_events for evidence in event["evidence"])
+    assert all("recorded_clocks" in group for group in compact_input["input"]["sources"])
+    assert all(group["clock_meaning"] == "UNVERIFIED_DOCUMENT_CLOCKS_NOT_CLINICAL_AVAILABILITY"
+               for group in compact_input["input"]["sources"])
+
+
+def test_ep12_profile_008_uses_full_v6_input_when_it_fits():
+    source = record("source-1", "临床文书 · 合成", "原始合成记录。",
+                    clock("SAMPLED", "2020-01-01T10:00:00"),
+                    clock("REPORTED", "2020-01-01T10:30:00"))
+    tools = VisibilitySourceTools(pool_of(source), None)
+    event = {
+        "candidate_handle": "E0001",
+        "discovery_statement": {"statement": "合成管理问题。"},
+        "source_metadata": [{
+            "source_handle": "S1", "clinical_source_type": source.clinical_source_type,
+            "clock_meaning": "UNVERIFIED_DOCUMENT_CLOCKS_NOT_CLINICAL_AVAILABILITY",
+        }],
+        "evidence": [{"evidence_ref": "E01", "source_handle": "S1",
+                      "quote": "原始合成记录。", "occurrence": 1}],
+    }
+    task_input, representation = construction_task_input([event], tools, 349_896)
+    proposition = task_input["input"]["sources"][0]["propositions"][0]
+    assert representation == "FULL_V6_SOURCE_PROPOSITIONS"
+    assert proposition == event
+    assert len(task_input["input"]["sources"][0]["recorded_clocks"]) == 2
 
 
 def test_ep12_v6_discovery_keeps_prior_note_and_requires_source_basis_for_empty_submission():

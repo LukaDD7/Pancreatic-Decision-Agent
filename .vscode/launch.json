@@ -16,7 +16,7 @@
       },
       "args": [
         "--patient", "${input:episodePatient}",
-        "--model", "kimi-k2.6",
+        "--model", "kimi-k3.1-pro",
         "--output", "${workspaceFolder}/private/episode-harness-e2e",
         "--e2e"
       ]

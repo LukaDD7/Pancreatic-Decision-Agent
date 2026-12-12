@@ -399,7 +399,9 @@ class GatewayTransport:
     def __init__(self, gateway, context, scope, config_hash, model, out, *, contract_prefix="EPISODE11", request_prefix="EP11",
                  limits: EpisodeBudget = DEFAULT_EPISODE_BUDGET, execution: EpisodeExecutionProfile | None = None,
                  runner: asyncio.Runner | None = None):
-        self.execution = execution or EpisodeExecutionProfile.for_production(limits, http_max_attempts=gateway.max_attempts)
+        self.execution = execution or EpisodeExecutionProfile.for_production(
+            limits, http_max_attempts=gateway.max_attempts, adapter=gateway.adapter, model=model,
+        )
         self.execution.validate_gateway(gateway, model)
         self.limits = self.execution.budget
         self.development = self.execution.development
@@ -662,6 +664,25 @@ def compact_chunks(rows,max_chars=DEFAULT_EPISODE_BUDGET.candidate_batch_charact
     if chunk:yield chunk
 
 
+def construction_task_input(events, source_tools, token_limit):
+    """Use full V6 propositions when they fit, then compact without dropping clocks."""
+    meter = TokenMeter()
+    full = {
+        "stage": "cp-construction-experiment",
+        "input": {"sources": organize_sources(events, source_tools)},
+    }
+    if meter.measure_text(canonical(full)) <= token_limit:
+        return full, "FULL_V6_SOURCE_PROPOSITIONS"
+
+    compact = {
+        "stage": "cp-construction-experiment",
+        "input": {"sources": organize_sources(events, source_tools, compact=True)},
+    }
+    if meter.measure_text(canonical(compact)) > token_limit:
+        raise ValueError("CP_CONSTRUCTION_INPUT_EXCEEDS_CONTEXT")
+    return compact, "COMPACT_COMPLETE_SOURCE_CLOCKS"
+
+
 @dataclasses.dataclass(frozen=True)
 class EpisodePilotAuthorization:
     """Local run authorization anchored to the existing request ledger."""
@@ -703,7 +724,9 @@ class LiveCase:
         if execution is not None and budget is not None:
             raise ValueError("CHOOSE_ONE_EPISODE_EXECUTION_PROFILE")
         self.execution = execution or EpisodeExecutionProfile.for_production(
-            budget or DEFAULT_EPISODE_BUDGET, http_max_attempts=gateway.max_attempts)
+            budget or DEFAULT_EPISODE_BUDGET, http_max_attempts=gateway.max_attempts,
+            adapter=gateway.adapter, model=model,
+        )
         self.development = development = self.execution.development
         self.normalization = protocol == "1.2"
         budget = self.execution.budget
@@ -1401,9 +1424,15 @@ class LiveCase:
             raise ValueError("UNKNOWN_CONSTRUCTION_INPUT_ORDER")
         if events is None:
             events = translate(self.result["model_inputs"]["domain-projection"]["events"], self.handles)
-        payload = ({"sources": organize_sources(events, self.source_tools)}
-                   if input_order == "organized" else {"clinical_events": events})
-        task_input = {"stage": "cp-construction-experiment", "input": payload}
+        if input_order == "organized":
+            task_input, input_representation = construction_task_input(
+                events, self.source_tools, self.task_input_token_limit,
+            )
+        else:
+            task_input = {"stage": "cp-construction-experiment", "input": {"clinical_events": events}}
+            input_representation = "ORIGINAL_DISCOVERY_EVENTS"
+            if TokenMeter().measure_text(canonical(task_input)) > self.task_input_token_limit:
+                raise ValueError("CP_CONSTRUCTION_INPUT_EXCEEDS_CONTEXT")
         if incremental_repair and (historical is None or not review_targets or not original_issues):
             raise ValueError("V6_REPAIR_REQUIRES_EXPLICIT_CANDIDATES_AND_ISSUES")
         incremental_v6 = historical is None or incremental_repair
@@ -1419,7 +1448,9 @@ class LiveCase:
             "input": task_input, "validation_events": events,
             "validation_events_sha256": digest(events),
             "skill": skill_body, "skill_sha256": digest(skill_body),
-            "model": self.model, "input_order": input_order, "discovery_sha256": digest(events),
+            "model": self.model, "input_order": input_order,
+            "input_representation": input_representation,
+            "discovery_sha256": digest(events),
         })
         write("handle_bindings", self.source_tools.reverse)
         # The gateway budgets the assembled focused request. The full index is archived for citation binding.

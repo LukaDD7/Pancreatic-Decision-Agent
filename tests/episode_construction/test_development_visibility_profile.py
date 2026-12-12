@@ -481,6 +481,7 @@ def test_freeze_general_user_inputs_uses_unified_question_without_decision_call(
     assert frozen["decision_model_called"] is False
     assert frozen["scope"] == scope
     assert [turn["cp"] for turn in frozen["turns"]] == [turn["cp"] for turn in turns]
+    runner._check_turns(frozen["turns"], frozen["scope"], sequential=True)
     assert all(
         json.loads(turn["user"])["decision_question"] == GENERAL_QUESTION
         for turn in turns

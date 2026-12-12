@@ -98,22 +98,21 @@ class ProviderCapacity:
     model: str
     context_tokens: int
     output_tokens: int
+    temperature: float
     evidence: str
 
     def __post_init__(self):
         if (type(self.context_tokens) is not int or type(self.output_tokens) is not int
-                or not 0 < self.output_tokens <= self.context_tokens or not self.evidence):
+                or not 0 < self.output_tokens <= self.context_tokens or not self.evidence
+                or type(self.temperature) not in {int, float}
+                or not math.isfinite(self.temperature) or not 0 <= self.temperature <= 2):
             raise ValueError("INVALID_PROVIDER_CAPACITY")
-
-    @property
-    def temperature(self):
-        return 0.7
 
     @classmethod
     def for_route(cls, adapter, model):
         endpoint, thinking = _route(adapter)
         if endpoint == "offline-fixture":
-            return cls(endpoint, thinking, model, 1_048_576, 393_216, "SYNTHETIC_CONTROL_ONLY")
+            return cls(endpoint, thinking, model, 1_048_576, 393_216, 0.7, "SYNTHETIC_CONTROL_ONLY")
         rows = json.loads(PROVIDER_CAPABILITIES_PATH.read_text(encoding="utf-8"))
         for row in rows:
             if (row["endpoint"], row["thinking"], row["model"]) == (endpoint, thinking, model):
@@ -178,10 +177,10 @@ class EpisodeExecutionProfile:
         steps = overrides.pop("max_steps_per_turn", None)
         requested_temperature = overrides.pop("temperature", None)
         legacy_discovery_temperature = overrides.pop("discovery_temperature", None)
-        if any(value is not None and value != 0.7 for value in (
+        if any(value is not None and value != capacity.temperature for value in (
             requested_temperature, legacy_discovery_temperature,
         )):
-            raise ValueError("EPISODE_HARNESS_TEMPERATURE_FIXED_AT_0_7")
+            raise ValueError("EPISODE_HARNESS_TEMPERATURE_MISMATCH_FOR_VERIFIED_MODEL")
         effective = overrides.pop("effective_request_tokens", capacity.context_tokens)
         output = overrides.pop("max_output_tokens", capacity.output_tokens)
         budget = EpisodeBudget(
@@ -192,8 +191,12 @@ class EpisodeExecutionProfile:
         return cls("development", budget, timeout, attempts, steps, capacity, warnings)
 
     @classmethod
-    def for_production(cls, budget=DEFAULT_EPISODE_BUDGET, *, http_max_attempts=1):
-        return cls("production", budget, 240.0, http_max_attempts, 12)
+    def for_production(cls, budget=DEFAULT_EPISODE_BUDGET, *, http_max_attempts=1,
+                       adapter=None, model=None):
+        if (adapter is None) != (model is None):
+            raise ValueError("PROVIDER_ROUTE_REQUIRES_ADAPTER_AND_MODEL")
+        capacity = ProviderCapacity.for_route(adapter, model) if adapter is not None else None
+        return cls("production", budget, 240.0, http_max_attempts, 12, capacity)
 
     @property
     def request_input_tokens(self):
@@ -210,16 +213,19 @@ class EpisodeExecutionProfile:
 
     @property
     def temperature(self):
-        return 0.7
+        if self.provider_capacity is None:
+            raise ValueError("PROVIDER_ROUTE_REQUIRED_FOR_TEMPERATURE")
+        return self.provider_capacity.temperature
 
     def validate_gateway(self, gateway, model):
         self.budget.validate_provider(gateway.provider_profile, model)
         if self.http_max_attempts != gateway.max_attempts:
             raise ValueError("EPISODE_GATEWAY_RETRY_CONFIG_MISMATCH")
-        if self.provider_capacity is not None:
-            expected = (self.provider_capacity.endpoint, self.provider_capacity.thinking, self.provider_capacity.model)
-            if (*_route(gateway.adapter), model) != expected:
-                raise ValueError("PROVIDER_CONTEXT_CAPACITY_PROFILE_MISMATCH")
+        if self.provider_capacity is None:
+            raise ValueError("PROVIDER_ROUTE_REQUIRED_FOR_TEMPERATURE")
+        expected = (self.provider_capacity.endpoint, self.provider_capacity.thinking, self.provider_capacity.model)
+        if (*_route(gateway.adapter), model) != expected:
+            raise ValueError("PROVIDER_CONTEXT_CAPACITY_PROFILE_MISMATCH")
 
     def run_config(self, *, task_input_token_limit=None, wait_for_provider_after_send=False):
         return {
@@ -230,7 +236,7 @@ class EpisodeExecutionProfile:
             "request_input_token_limit": self.request_input_tokens,
             "request_output_policy": ("REMAINING_CONTEXT_UP_TO_CONFIGURED_MAX" if self.development
                                       else "FIXED_OUTPUT_RESERVATION"),
-            "temperature": self.temperature,
+            **({"temperature": self.temperature} if self.provider_capacity else {}),
             "provider_capacity": asdict(self.provider_capacity) if self.provider_capacity else None,
             "timeout_seconds": self.timeout_seconds,
             "timeout_policy": ("CONNECT_ONLY_NO_LOCAL_READ_OR_ATTEMPT_DEADLINE"

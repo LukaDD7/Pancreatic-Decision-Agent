@@ -64,7 +64,7 @@ def freeze_general_user_inputs(episode_path, construction_path, output_path, epi
         expected=episode_sha256,
         general_question=GENERAL_QUESTION,
     )
-    _check_turns(turns, scope, sequential=True, require_review_clear=False)
+    _check_turns(turns, scope, sequential=True)
     if not turns or any(
         json.loads(turn["user"]).get("decision_question") != GENERAL_QUESTION
         for turn in turns
@@ -110,7 +110,7 @@ def write_pre_run_freeze(output, case, profile, model):
         "patient_alias": case.alias,
         "model": model,
         "provider_profile": case.gateway.provider_profile,
-        "temperature": 0.7,
+        "temperature": profile.temperature,
         "delivery_file_sha256": case.ingress["delivery_file_sha256"],
         "source_filter_sha256": case.ingress["source_filter_sha256"],
         "run_config_sha256": digest(run_config),

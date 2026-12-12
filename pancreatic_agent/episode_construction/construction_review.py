@@ -59,8 +59,8 @@ def source_timeline(handle, source):
             "index_time_role": primary.raw["role"] if primary else None, "recorded_clocks": clocks}
 
 
-def organize_sources(events, source_tools):
-    """Group Discovery propositions while leaving source detail retrievable by handle."""
+def organize_sources(events, source_tools, *, compact=False):
+    """Group complete propositions, compacting only when the input exceeds its limit."""
     grouped = defaultdict(list)
     for event in events:
         metadata = event.get("source_metadata") or []
@@ -69,15 +69,18 @@ def organize_sources(events, source_tools):
         source = metadata[0]["source_handle"] if metadata else None
         if source is None and event["evidence"]:
             source = event["evidence"][0]["source_handle"]
-        proposition = {
-            "candidate_handle": event["candidate_handle"],
-            "discovery_statement": event["discovery_statement"],
-            "evidence": [
-                {key: evidence[key] for key in ("evidence_ref", "source_handle", "occurrence")
-                 if key in evidence}
-                for evidence in event["evidence"]
-            ],
-        }
+        if compact:
+            proposition = {
+                "candidate_handle": event["candidate_handle"],
+                "discovery_statement": event["discovery_statement"],
+                "evidence": [
+                    {key: evidence[key] for key in ("evidence_ref", "source_handle", "occurrence")
+                     if key in evidence}
+                    for evidence in event["evidence"]
+                ],
+            }
+        else:
+            proposition = event
         grouped[source].append(proposition)
     rows = []
     for handle, propositions in grouped.items():
@@ -85,7 +88,8 @@ def organize_sources(events, source_tools):
             rows.append({"source_handle": None, "propositions": propositions})
             continue
         timeline = source_timeline(handle, source_tools.source(handle))
-        timeline.pop("recorded_clocks")
+        if compact:
+            timeline["clock_meaning"] = "UNVERIFIED_DOCUMENT_CLOCKS_NOT_CLINICAL_AVAILABILITY"
         rows.append({**timeline, "propositions": propositions})
     return sorted(rows, key=lambda row: (
         (row.get("index_time") or "~").replace(" ", "T"), row["source_handle"] or "",

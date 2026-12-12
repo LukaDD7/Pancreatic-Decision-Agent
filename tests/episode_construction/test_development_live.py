@@ -274,7 +274,9 @@ def test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request(develop
 @pytest.mark.parametrize("model, temperature, context, output_limit, discovery_temperature", [
     ("deepseek-v4-pro-0813", 0.7, 1_000_000, 393_216, None),
     ("deepseek-v4-pro-0813", 0.7, 1_000_000, 393_216, 0.7),
-    ("kimi-k3.1-pro", 0.7, 351_897, 131_072, None),
+    ("z-ai/glm-5.3", 0.7, 1_048_576, 131_072, None),
+    ("kimi-k3.1-pro", 0.6, 351_897, 131_072, None),
+    ("kimi-k3.1-pro", 0.6, 351_897, 131_072, 0.6),
     ("kimi-k2.6", 0.7, 170_000, 131_072, None),
 ])
 def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
@@ -311,8 +313,8 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     async def respond(request):
         loops.append(asyncio.get_running_loop())
         bodies.append(json.loads(request.content))
-        if bodies[-1]["temperature"] != 0.7:
-            return httpx.Response(400, json={"error": {"message": "only 0.7 is allowed"}})
+        if bodies[-1]["temperature"] != temperature:
+            return httpx.Response(400, json={"error": {"message": "unexpected route temperature"}})
         if len(bodies) == 1:
             raise httpx.ConnectError("synthetic TLS failure")
         if len(bodies) == 2:
@@ -360,7 +362,7 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
         temperature
     }
     assert {body["temperature"] for body in bodies[4:]} == {temperature}
-    assert config["temperature"] == temperature == 0.7
+    assert config["temperature"] == config["provider_capacity"]["temperature"] == temperature
     assert config["budget"]["effective_request_tokens"] == context
     assert config["request_input_token_limit"] == context - 2_001
     assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == output_limit
@@ -817,6 +819,19 @@ def test_ep12_profile_002_provider_bounds_and_output_reservation(development_cli
     with pytest.raises(ValueError, match="EPISODE_PROVIDER_ROUTE_NOT_VERIFIED"):
         EpisodeExecutionProfile.for_development(
             SimpleNamespace(base_url="https://other.invalid/v1", thinking="disabled"), DEFAULT_DEVELOPMENT_MODEL)
+    kimi = EpisodeExecutionProfile.for_development(adapter, "kimi-k3.1-pro", temperature=0.6,
+                                                    discovery_temperature=0.6)
+    assert kimi.temperature == kimi.provider_capacity.temperature == 0.6
+    production_kimi = EpisodeExecutionProfile.for_production(
+        adapter=adapter, model="kimi-k3.1-pro",
+    )
+    assert production_kimi.temperature == production_kimi.run_config()["temperature"] == 0.6
+    with pytest.raises(ValueError, match="PROVIDER_ROUTE_REQUIRES_ADAPTER_AND_MODEL"):
+        EpisodeExecutionProfile.for_production(adapter=adapter)
+    with pytest.raises(ValueError, match="EPISODE_HARNESS_TEMPERATURE_MISMATCH_FOR_VERIFIED_MODEL"):
+        EpisodeExecutionProfile.for_development(adapter, "kimi-k3.1-pro", temperature=0.7)
+    with pytest.raises(ValueError, match="EPISODE_HARNESS_TEMPERATURE_MISMATCH_FOR_VERIFIED_MODEL"):
+        EpisodeExecutionProfile.for_development(adapter, "kimi-k3.1-pro", discovery_temperature=0.7)
 
     # Simulate a full prompt, including the skill and the tool descriptions.
     overrides = tmp_path / "budget.json"
