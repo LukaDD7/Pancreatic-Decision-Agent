@@ -25,6 +25,7 @@ from pancreatic_agent.sequential.model_gateway import (
 from pancreatic_agent.sequential.persistence import (
     ArtifactRepository, ModelInvocationUnresolved, RunRepository,
 )
+from scripts.cohort_construction.p2_checkpoint_harness.agent import REPLY_PROTOCOL, _read_reply
 from scripts.cohort_construction.p2_checkpoint_harness import run_episode_live as cli
 from test_normalization_v12 import adjudication, no_network, observation
 
@@ -240,6 +241,16 @@ def test_ev015_construction_skill_question_examples():
     assert "是否确定次日全麻下实施胰体癌根治术" in skill
     assert "当前证据是否支持形成根治性切除的正式实施计划" in skill
     assert "不能据此把当前尚待判断的“是否正式安排手术”写成已经决定" in skill
+
+
+def test_ep12_construction_013_generic_reply_protocol_preserves_stage_final_fields():
+    assert "字段必须符合当前阶段的任务和 Schema" in REPLY_PROTOCOL
+    assert "不要默认只填写 `note`" in REPLY_PROTOCOL
+    final = {"final": {"items": [{"candidate": "CP01"}], "note": "已完成本阶段任务。"}}
+    parsed, problem, shape = _read_reply(json.dumps(final), set())
+    assert problem is None
+    assert shape == "final"
+    assert parsed["final"] == final["final"]
 
 
 @pytest.mark.parametrize("named_sibling", [False, True])

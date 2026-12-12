@@ -243,6 +243,24 @@
       ]
     },
     {
+      "id": "EP12-CONSTRUCTION-013",
+      "problem": "Construction returned raw empty JSON objects after source retrieval and exhausted format repair. The generic Agent reply instructions showed a note-only final shape that conflicted with the stage's required final.items submission.",
+      "first_observed_stage": "SCALE-01_kimi_k2.6_clean_run_construction",
+      "root_cause_layer": "generic_reply_protocol_conflicts_with_stage_submission_contract",
+      "real_counterexample": {
+        "run": "private/episode-harness-autonomous-20261212/stage1-kimi-k2.6-occurrence-repair/SCALE-01-a8rx6f55",
+        "session": "harness/sessions/cp-construction-experiment.jsonl",
+        "provider_observation": "Three Construction replies after source-list/read calls had raw_content={} and parsed_json={}; the final format-repair request also returned {}."
+      },
+      "implementation": "Make the generic reply protocol defer final payload fields to the active task and Schema, with an explicit instruction not to substitute note alone for required output fields.",
+      "positive_control": "A final payload containing task-required items and note fields is accepted by the ordinary Agent reply parser.",
+      "negative_control": "A note-only payload is not documented as sufficient when the active task requires candidate items; the runtime does not fabricate or infer missing clinical items.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_construction_013_generic_reply_protocol_preserves_stage_final_fields"
+      ],
+      "status": "prompt_fix_implemented_clean_run_pending"
+    },
+    {
       "id": "NSD-CONT-001",
       "problem": "Projection omissions and question-relative masks reset the Decision dialogue and removed lawful history.",
       "first_observed_stage": "natural_evidence_delta_and_message_assembly",
