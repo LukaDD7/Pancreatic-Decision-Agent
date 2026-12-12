@@ -25,9 +25,9 @@ from test_development_live import FixtureAdapter
 from test_evidence_visibility import PATIENT, clock, record
 
 
-def visibility_archive(tmp_path, source, *, item_fields=None):
+def visibility_archive(tmp_path, source, *, item_fields=None, task=None):
     path = tmp_path / "archive"
-    task = {"input": {"clinical_events": []}}
+    task = task or {"input": {"clinical_events": []}}
     artifacts = {
         "ingress_receipt": {
             "patient_alias": PATIENT,
@@ -150,8 +150,9 @@ def test_ep12_profile_008_archive_rejects_tampered_discovery_evidence_sidecar(tm
 
 def execute_visibility(
     tmp_path, monkeypatch, source, *args, assertions=(), item_fields=None, responses=None,
+    task=None,
 ):
-    archive = visibility_archive(tmp_path, source, item_fields=item_fields)
+    archive = visibility_archive(tmp_path, source, item_fields=item_fields, task=task)
     reply = json.dumps({"final": {"assertions": list(assertions)}}, ensure_ascii=False)
     adapter = FixtureAdapter(responses or [ProviderObservation(status="SUCCESS", raw_content=reply)])
     settings = SimpleNamespace(api_key="SYNTHETIC", thinking=None, model="synthetic",
@@ -164,6 +165,63 @@ def execute_visibility(
     request = adapter.calls[0]
     payload = next(json.loads(m.content) for m in request.messages if m.role == "user")
     return status, out, request, payload, adapter
+
+
+def test_ev016_ambiguous_selection_quote_is_repaired_with_exact_occurrence(
+    tmp_path, monkeypatch,
+):
+    source = record(
+        "repeated-note", "临床文书 · 合成",
+        "重复片段。\n临床管理计划已决定。\n重复片段。",
+        clock("DOCUMENTED_IN_BODY", "2020-01-02T10:00:00"),
+    )
+    task = {"input": {"clinical_events": [{"evidence": [{
+        "evidence_ref": "E01", "source_handle": "S0001", "quote": source.text,
+    }]}]}}
+    initial = {
+        "final": {"assertions": [{
+            "operation": "SELECT_SOURCE", "source_handle": "S0001",
+            "release": [{"quote": "重复片段。", "reason": "保留合成客观证据。"}],
+            "withhold": [{"quote": "临床管理计划已决定。", "reason": "遮蔽当前管理答案。"}],
+            "reason": "按当前问题分别保留证据并遮蔽管理答案。",
+        }]},
+    }
+    repaired = {
+        "final": {"assertions": [{
+            "operation": "SELECT_SOURCE", "source_handle": "S0001",
+            "release": [{"quote": "重复片段。", "occurrence": 1,
+                         "reason": "保留第一次出现的合成客观证据。"}],
+            "withhold": [{"quote": "临床管理计划已决定。", "reason": "遮蔽当前管理答案。"}],
+            "reason": "仅补充重复引文定位。",
+        }]},
+    }
+
+    status, run, _, _, adapter = execute_visibility(
+        tmp_path, monkeypatch, source, responses=[
+            ProviderObservation(status="SUCCESS", raw_content=json.dumps(initial, ensure_ascii=False)),
+            ProviderObservation(status="SUCCESS", raw_content=json.dumps(repaired, ensure_ascii=False)),
+        ],
+        item_fields={"trigger_refs": ["E01"]}, task=task,
+    )
+
+    assert status == 0
+    assert len(adapter.calls) == 2
+    repair = json.loads((run / "research/CP01/automatic-repair.json").read_text())
+    assert repair["status"] == "REPAIRED"
+    assert any(
+        row.get("reason") == "DEEP-B09: quote ambiguous; occurrence required"
+        and row.get("excerpt", {}).get("quote") == "重复片段。"
+        for row in repair["initial_validation"]
+    )
+    assert "occurrence" in repair["feedback"]
+    assertions = json.loads((run / "research/CP01/agent-assertions-02.json").read_text())
+    release, = assertions["assertions"][0]["release"]
+    assert release["occurrence"] == 1
+    assert release["quote"] == "重复片段。"
+    memory = json.loads((run / "memory/CP01.json").read_text())
+    memory_text = json.dumps(memory, ensure_ascii=False)
+    assert "重复片段。" in memory_text
+    assert "临床管理计划已决定。" not in memory_text
 
 
 @pytest.mark.parametrize(("role", "recorded_at", "mask", "requires_mask"), [

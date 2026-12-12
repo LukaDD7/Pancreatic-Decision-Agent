@@ -36,6 +36,19 @@
       ]
     },
     {
+      "id": "EV-016",
+      "problem": "A real Visibility Repair retained two rejected release excerpts because a source-level PARTIAL_SOURCE_SELECTION summary hid the exact DEEP-B09 duplicate-quote binding error from the Agent feedback.",
+      "first_observed_stage": "SCALE-01_kimi_filter_v2_CP01_visibility_repair",
+      "root_cause_layer": "visibility_validation_feedback_projection",
+      "implementation": "Include each rejected source-selection excerpt and its exact binding reason in the local repair feedback. When DEEP-B09 occurs, state that occurrence is required and define its source-text ordinal without changing the excerpt or clinical interpretation.",
+      "positive_control": "A real duplicate quote missing occurrence is repaired in the ordinary Visibility flow, binds the exact requested occurrence, and leaves valid sibling selections intact.",
+      "negative_control": "The feedback does not choose an occurrence, change quote text or clinical semantics. A repair that retains an ambiguous quote remains rejected and recorded as unresolved.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev016_ambiguous_selection_quote_is_repaired_with_exact_occurrence"
+      ],
+      "status": "local_feedback_fix_implemented_pending_clean_run"
+    },
+    {
       "id": "EP12-E2E-001",
       "problem": "The formal new-construction entry stopped after Construction and required private orchestration scripts, independent review files and a sealing step before producing final Episode and downstream User inputs.",
       "first_observed_stage": "formal_episode_execution_entry",

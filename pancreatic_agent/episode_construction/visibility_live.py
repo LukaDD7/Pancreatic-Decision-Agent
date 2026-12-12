@@ -101,7 +101,7 @@ sources 列出待审来源及程序的默认投影，完整来源目录和其余
   "reason": "结合当前临床问题说明晚发文书与具体临床活动的先后"
 }
 
-锚点或定向复核的文书，其 release 是该来源的完整合法范围。仅在 supplemental_narrative_sources 中的文书，release 补充本轮默认之外的合法范围，withhold 扣除不合法的原文。对 current_note_sources，若局部释放，提交具体的答案遮蔽区段。整份扣留用 release: [] 并给出整体理由。所有 quote 按原文连续引用，保留标点、空白及换行。重复引文用 occurrence（从 1 起）。不要提交相互重叠的 release 和 withhold。相邻且同一时序依据的原文可合并。保留每段临床内容及其理由。
+锚点或定向复核的文书，其 release 是该来源的完整合法范围。仅在 supplemental_narrative_sources 中的文书，release 补充本轮默认之外的合法范围，withhold 扣除不合法的原文。对 current_note_sources，若局部释放，提交具体的答案遮蔽区段。整份扣留用 release: [] 并给出整体理由。所有 quote 按原文连续引用，保留标点、空白及换行。若同一来源中完整 quote 出现多次，必须填写 occurrence，按完全相同连续文本从原文起始位置计数。例如原文为“所见甲。所见乙。所见甲。”时，“所见甲。”的第一次引用填写 occurrence: 1，第二次填写 occurrence: 2；不要猜测唯一位置。不要提交相互重叠的 release 和 withhold。相邻且同一时序依据的原文可合并。保留每段临床内容及其理由。
 
 report_anchor_selection_sources 是检查已经实施、报告形成时刻即为本次重新评价信息边界的来源。结合当前问题，从其原文中选出报告形成时已经可用的发现与结论。检查报告若不在该列表中，继续使用下述增量断言处理。
 
@@ -689,6 +689,39 @@ def run_agent(
     return assertions, receipt
 
 
+def selection_validation_issues(state):
+    """Return source-selection failures with their rejected excerpt and binding reason."""
+    issues = [
+        {**row, "operation": "SELECT_SOURCE"}
+        for row in state.get("source_selection_issues", [])
+    ]
+    for row in state.get("assertions", []):
+        assertion = row.get("assertion") or {}
+        if assertion.get("operation") != "SELECT_SOURCE":
+            continue
+        for excerpt in row.get("excerpt_receipts", []):
+            if excerpt.get("application") == "REJECTED":
+                issues.append({
+                    "assertion_index": row.get("assertion_index"),
+                    "source_handle": assertion.get("source_handle"),
+                    "operation": "SELECT_SOURCE",
+                    "excerpt": excerpt.get("excerpt"),
+                    "reason": excerpt.get("reason"),
+                })
+    issues.extend(
+        {
+            "assertion_index": row.get("assertion_index"),
+            "operation": (row.get("assertion") or {}).get("operation"),
+            "source_handle": (row.get("assertion") or {}).get("source_handle"),
+            "evidence": row.get("evidence"),
+            "reason": row.get("reason"),
+        }
+        for row in state.get("assertions", [])
+        if row.get("application") in {"REJECTED", "CONFLICT"}
+    )
+    return issues
+
+
 def run_case(
     archive,
     selected,
@@ -782,20 +815,7 @@ def run_case(
                     required_selection_handles=required_selections,
                     supplemental_selection_handles=supplemental,
                 )
-                local_issues = [
-                    {**row, "operation": "SELECT_SOURCE"}
-                    for row in state.get("source_selection_issues", [])
-                ] + [
-                    {
-                        "assertion_index": row.get("assertion_index"),
-                        "operation": (row.get("assertion") or {}).get("operation"),
-                        "source_handle": (row.get("assertion") or {}).get("source_handle"),
-                        "evidence": row.get("evidence"),
-                        "reason": row.get("reason"),
-                    }
-                    for row in state["assertions"]
-                    if row.get("application") in {"REJECTED", "CONFLICT"}
-                ]
+                local_issues = selection_validation_issues(state)
                 run_succeeded = True
             except VisibilityLocalValidationError as exc:
                 assertions, run_receipt, local_issues = exc.assertions, exc.receipt, exc.issues
@@ -836,6 +856,12 @@ def run_case(
                     "不要扩大范围或新增临床判断。请返回本 CP 完整的 final.assertions。\n"
                     + json.dumps(local_issues, ensure_ascii=False, indent=2)
                 )
+                if any("DEEP-B09" in str(issue.get("reason", "")) for issue in local_issues):
+                    feedback += (
+                        "\nDEEP-B09 的处理：被拒绝的完整 quote 在同一来源正文中出现多次。"
+                        "保留 quote 原文不变，并在该 release 或 withhold 项中填写 occurrence，"
+                        "按完全相同连续文本在原文中的顺序从 1 起计数。可核对已读取来源，不要改变临床区段。"
+                    )
                 repair_record = {
                     "status": "STARTED",
                     "feedback": feedback,
@@ -861,20 +887,7 @@ def run_case(
                         required_selection_handles=required_selections,
                         supplemental_selection_handles=supplemental,
                     )
-                    repaired_issues = [
-                        {**row, "operation": "SELECT_SOURCE"}
-                        for row in repaired_state.get("source_selection_issues", [])
-                    ] + [
-                        {
-                            "assertion_index": row.get("assertion_index"),
-                            "operation": (row.get("assertion") or {}).get("operation"),
-                            "source_handle": (row.get("assertion") or {}).get("source_handle"),
-                            "evidence": row.get("evidence"),
-                            "reason": row.get("reason"),
-                        }
-                        for row in repaired_state["assertions"]
-                        if row.get("application") in {"REJECTED", "CONFLICT"}
-                    ]
+                    repaired_issues = selection_validation_issues(repaired_state)
                     repair_record.update(
                         status="REPAIRED" if not repaired_issues else "ISSUES_REMAIN",
                         response_receipt=repair_receipt,
