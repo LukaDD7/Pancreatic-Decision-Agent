@@ -271,6 +271,43 @@ def test_ep12_reply_001_unnamed_tool_cannot_corrupt_next_gateway_request(develop
     assert sum(row["status"] == "SUCCESS" for row in map(json.loads, (root / "calls.jsonl").read_text().splitlines())) == 2
 
 
+def test_ep12_discovery_003_bare_tool_array_continues_discovery(development_cli):
+    run, _, _ = development_cli
+    raw = json.dumps([{"name": "read_source", "arguments": {"source_handle": "S0001"}}])
+    tool_reply = ProviderObservation(status="SUCCESS", raw_content=raw)
+    root, adapter = run([tool_reply, observation([DISCOVERY])], "--stop-after", "discovery")
+
+    assert len(adapter.calls) == 2
+    assert any(message.role == "tool" and BODY in message.content
+               for message in adapter.calls[1].messages)
+    assert json.loads((root / "result.json").read_text())["completed_through"] == "discovery"
+    session, = (root / "harness/sessions").glob("discovery-*.jsonl")
+    events = [json.loads(row) for row in session.read_text().splitlines()]
+    assert any(event.get("payload", {}).get("shape") == "bare_tool_array" for event in events)
+    results = [json.loads(file.read_text()) for file in (root / "requests").glob("*.result.json")]
+    assert any(result["raw_content"] == raw and result["error_code"] == "PROVIDER_OUTPUT_NOT_OBJECT"
+               for result in results)
+
+
+@pytest.mark.parametrize("raw", [
+    "[]",
+    json.dumps([DISCOVERY]),
+    '[{"name":"read_source","arguments":{}},{"name":"unknown","arguments":{}}]',
+    '[{"name":"read_source","arguments":"{}"}]',
+    '[{"name":"unknown","name":"read_source","arguments":{}}]',
+])
+def test_ep12_discovery_003_other_arrays_require_valid_final(development_cli, raw):
+    run, _, _ = development_cli
+    malformed = ProviderObservation(status="SUCCESS", raw_content=raw)
+    root, adapter = run([malformed, malformed], "--stop-after", "discovery", expected_status=2)
+
+    assert len(adapter.calls) == 2
+    assert not any(message.role == "tool" for message in adapter.calls[1].messages)
+    assert json.loads((root / "failure.json").read_text())["error"] == (
+        "STAGE_NOT_COMPLETE:discovery:format_failed"
+    )
+
+
 @pytest.mark.parametrize("model, temperature, context, output_limit, discovery_temperature", [
     ("deepseek-v4-pro-0813", 0.7, 1_000_000, 393_216, None),
     ("deepseek-v4-pro-0813", 0.7, 1_000_000, 393_216, 0.7),

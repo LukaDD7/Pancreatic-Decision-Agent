@@ -34,6 +34,8 @@ import json
 import re
 from dataclasses import dataclass, field
 
+from pancreatic_agent.sequential.contracts import parse_json_bytes
+
 from . import session as S
 
 from itertools import count
@@ -424,7 +426,7 @@ class Agent:
         log, from a model that got the protocol right — so the next reader
         cannot tell whether the instruction is still needed.
         """
-        if shape in ("bare_call", "wire_calls"):
+        if shape in ("bare_call", "bare_tool_array", "wire_calls"):
             self.session.append(S.POLICY_EVENT, dict(
                 kind="reply_normalized", shape=shape, repair=repair),
                 turn=turn, step=step)
@@ -589,13 +591,13 @@ def _read_reply(text, tools):
     to the model before its one repair attempt. ``shape`` names how the reply
     was read, so the log records normalisation instead of hiding it.
 
-    Two shapes are *normalised* rather than refused, because each has exactly
-    one reading:
+    Tool call shorthand is normalised when it has exactly one reading:
 
     * ``tool_calls: [{function: {name, arguments}}]`` — the wire shape, which a
       model may echo back
     * a bare ``{name, arguments}`` whose ``name`` is a registered tool — one call
       with no wrapper
+    * a nonempty array of complete ``{name, arguments}`` calls to registered tools
 
     Everything else — ``{"skill": "discovery"}``, ``{"status": "ok"}``,
     ``{"thinking": "..."}``, or a reply with no usable field at all — is a
@@ -605,9 +607,22 @@ def _read_reply(text, tools):
     """
     parsed = _parse(text)
     if parsed is None:
-        # ``_parse`` accepts only a bare object or one fenced block, so this
-        # covers both "not JSON" and "JSON that is not an object".
         return None, "上一条回复不是可解析的 JSON 对象。", "unparseable"
+
+    if isinstance(parsed, list):
+        if parsed and all(
+            isinstance(call, dict)
+            and set(call) == {"name", "arguments"}
+            and isinstance(call["name"], str)
+            and call["name"] in tools
+            and isinstance(call["arguments"], dict)
+            for call in parsed
+        ):
+            return dict(tool_calls=parsed), None, "bare_tool_array"
+        return None, (
+            "上一条回复是顶层数组。请按本阶段契约明确提交工具调用或 final 对象；"
+            "如需提交结果，把数组放入 final 中相应的字段。"
+        ), "unsupported_array"
 
     if isinstance(parsed.get("tool_calls"), list) and parsed["tool_calls"]:
         calls, rejected, nested = [], [], False
@@ -649,7 +664,7 @@ def _read_reply(text, tools):
 
 
 def _parse(text):
-    """Accept a bare JSON object, or one wrapped in a single fenced block."""
+    """Read a JSON object or candidate tool array from the reply."""
     if not isinstance(text, str) or not text.strip():
         return None
     stripped = text.strip()
@@ -660,8 +675,10 @@ def _parse(text):
             if stripped.startswith("json"):
                 stripped = stripped[4:].lstrip()
     try:
+        if stripped.startswith("["):
+            return parse_json_bytes(stripped.encode("utf-8"))
         value = json.loads(stripped)
-    except ValueError:
+    except (ValueError, UnicodeError):
         return None
     return value if isinstance(value, dict) else None
 

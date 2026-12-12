@@ -345,6 +345,59 @@ def test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan():
     assert "不要把“手术计划”一概扣留" in visibility_live.SYSTEM_PROMPT
 
 
+def test_ev017_later_heading_repair_keeps_earlier_evidence_and_masks_current_consent(
+    tmp_path, monkeypatch,
+):
+    heading = "2020-01-02 10:04 术前小结"
+    known = "2020-01-02 08:00 影像提示胰头局部占位。"
+    signed = "手术知情同意书：已签署"
+    scheduled = "团队决定次日手术。"
+    source = record(
+        "late-note", "临床文书 · 术前小结", "\n".join([heading, known, signed, scheduled]),
+        clock("DOCUMENTED_IN_BODY", "2020-01-02T10:04:00"),
+    )
+    selection = {
+        "operation": "SELECT_SOURCE",
+        "source_handle": "S0001",
+        "reason": "按当前问题区分原文的时间和作用。",
+        "release": [{"quote": "\n".join([heading, known, signed]), "reason": "术前小结。"}],
+        "withhold": [{"quote": scheduled, "reason": "当前实施决定。"}],
+    }
+    repaired = {
+        **selection,
+        "release": [{"quote": known, "reason": "此前已取得的检查所见。"}],
+        "withhold": [*selection["withhold"], {"quote": signed, "reason": "回答本次同意问题。"}],
+    }
+    responses = [
+        ProviderObservation(status="SUCCESS", raw_content=json.dumps({
+            "final": {"assertions": [candidate]},
+        }, ensure_ascii=False))
+        for candidate in (selection, repaired)
+    ]
+    status, out, _, _, adapter = execute_visibility(
+        tmp_path, monkeypatch, source, responses=responses, item_fields={
+            "decision_window_end": "2020-01-02T09:02:00",
+            "decision_question": "应如何取得本次知情同意并决定是否实施手术？",
+            "new_citations": [{"source_handle": "S0001", "quote": known, "role": "reconstruction"}],
+        },
+    )
+
+    assert status == 0
+    assert len(adapter.calls) == 2
+    for request in adapter.calls:
+        system = next(message.content for message in request.messages if message.role == "system")
+        assert "即使该行未写明术式或日期，也将它单独 withhold" in system
+        assert "此前已形成的条件性计划" in system
+    repair = json.loads((out / "research/CP01/automatic-repair.json").read_text())
+    assert repair["status"] == "REPAIRED"
+    assert any(row["reason"] == "NARRATIVE_SELECTION_CONTAINS_EXPLICIT_FUTURE_DATE"
+               for row in repair["initial_validation"])
+    assert "避开更晚的文书标题时间" in repair["feedback"]
+    memory = (out / "memory/CP01.json").read_text()
+    assert known in memory
+    assert all(text not in memory for text in (heading, signed, scheduled))
+
+
 def test_visibility_local_validation_feedback_repairs_with_same_agent_session(tmp_path, monkeypatch):
     source = record("lab", "检验 · 合成", "[检验结果值]\n18",
                     clock("SAMPLED", "2020-01-01 10:00:00"),

@@ -25,13 +25,15 @@
         "case": "SCALE-01",
         "source": "S0018",
         "historical_artifact": "release-review-c62204ac8874.json",
+        "recurrence": "At SCALE-01 K3.1-Pro CP03, the Visibility reply released the signing status in the preparation checklist even though the current question explicitly asked about consent. The bound range reached the frozen User input.",
         "construction_questions": ["CP03 includes the formal operation arrangement and patient acceptance of risk", "CP04 presupposes scheduled surgery and no contraindication"]
       },
-      "implementation": "Add bounded positive and negative question examples to the retained V6 Skill and Visibility Prompt. Keep same-time objective evidence releasable, withhold only the current target decision, and allow a plan established at an earlier decision point as history when the later question evaluates that plan.",
+      "implementation": "Use bounded current-versus-prior examples in the retained V6 Skill and Visibility prompt. Split a same-decision signing status from otherwise eligible preparation facts when obtaining consent is part of the current question. Keep a prior plan available as history when the later question evaluates that plan.",
       "positive_control": "A current preoperative discussion can retain objective findings while withholding its current operation decision. An already documented earlier conditional plan remains eligible as historical context at a later reassessment.",
       "negative_control": "Do not withhold every source that mentions a surgical plan, and do not present the current discussion's new decision as an earlier plan.",
       "required_tests": [
         "tests/episode_construction/test_development_visibility_profile.py::test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev017_later_heading_repair_keeps_earlier_evidence_and_masks_current_consent",
         "tests/episode_construction/test_development_live.py::test_ev015_construction_skill_question_examples"
       ]
     },
@@ -47,6 +49,18 @@
         "tests/episode_construction/test_development_visibility_profile.py::test_ev016_ambiguous_selection_quote_is_repaired_with_exact_occurrence"
       ],
       "status": "local_feedback_fix_implemented_pending_clean_run"
+    },
+    {
+      "id": "EV-017",
+      "problem": "SCALE-01 K3.1-Pro CP03 release included a later note heading with earlier clinical facts in one excerpt. The future-date guard correctly rejected the whole excerpt and the local repair repeated it.",
+      "first_observed_stage": "SCALE-01_k3.1-pro_CP03_visibility_repair",
+      "root_cause_layer": "visibility_excerpt_selection_and_temporal_repair_feedback",
+      "implementation": "Explain in the initial prompt and local repair that earlier evidence from a later note needs its own verbatim excerpt, excluding the later heading and findings. Retain the existing temporal guard.",
+      "positive_control": "The repaired excerpt retains the evidenced earlier finding and does not release the current decision or later heading.",
+      "negative_control": "The original release containing an explicit later heading remains rejected.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev017_later_heading_repair_keeps_earlier_evidence_and_masks_current_consent"
+      ]
     },
     {
       "id": "EP12-E2E-001",
@@ -101,6 +115,19 @@
       "required_tests": [
         "tests/episode_construction/test_development_live.py::test_ep12_discovery_002_verifies_archived_cache_origin",
         "tests/episode_construction/test_development_live.py::test_ep12_discovery_002_rejects_truncation_as_the_final_reply"
+      ]
+    },
+    {
+      "id": "EP12-DISCOVERY-003",
+      "problem": "SCALE-10 DeepSeek Discovery stopped after format repair returned the same complete bare tool-call array. Of the ten non-object responses, eight were bare tool arrays in batch 007.",
+      "first_observed_stage": "SCALE-10_deepseek-v4-pro-0813_discovery",
+      "root_cause_layer": "agent_reply_envelope_parsing",
+      "implementation": "Recognize complete arrays of registered named tool calls and send them through existing tool schema, batch and source-scope checks. Keep the raw gateway observation and record the normalized shape in the session.",
+      "positive_control": "A bare named read call executes, and the following request receives its source-bound tool result. A separately declared final completes Discovery.",
+      "negative_control": "An empty array, event array, unknown tool, duplicate key or malformed argument does not execute or complete Discovery.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ep12_discovery_003_bare_tool_array_continues_discovery",
+        "tests/episode_construction/test_development_live.py::test_ep12_discovery_003_other_arrays_require_valid_final"
       ]
     },
     {
