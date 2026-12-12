@@ -76,6 +76,19 @@
       ]
     },
     {
+      "id": "EV-019",
+      "problem": "A first Visibility response described the contemporaneous contraindication conclusion as a target answer in its source-level rationale, then selected the same conclusion together with objective findings in a release excerpt.",
+      "first_observed_stage": "visibility_initial_source_selection",
+      "root_cause_layer": "question_relative_selection_and_construction_presupposition",
+      "implementation": "Give paired excerpt examples for objective observations and the contemporaneous eligibility conclusion. Instruct the Agent to compare the submitted release with its own stated mask reasons. The Construction Skill clarifies the treatment of same-decision consent as a premise.",
+      "positive_control": "Objective results and independently supported prior management can remain visible at the appropriate checkpoint.",
+      "negative_control": "A note that repeats the current contraindication conclusion cannot release that sentence together with the objective findings.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan",
+        "tests/episode_construction/test_development_live.py::test_ev015_construction_skill_question_examples"
+      ]
+    },
+    {
       "id": "EP12-E2E-001",
       "problem": "The formal new-construction entry stopped after Construction and required private orchestration scripts, independent review files and a sealing step before producing final Episode and downstream User inputs.",
       "first_observed_stage": "formal_episode_execution_entry",

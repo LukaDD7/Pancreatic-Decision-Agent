@@ -241,6 +241,7 @@ def test_ev015_construction_skill_question_examples():
     assert "是否确定次日全麻下实施胰体癌根治术" in skill
     assert "当前证据是否支持形成根治性切除的正式实施计划" in skill
     assert "不能据此把当前尚待判断的“是否正式安排手术”写成已经决定" in skill
+    assert "「家属已签字同意后」属于该决定已完成的组成部分时，写入 observed_management" in skill
 
 
 def test_ep12_construction_013_generic_reply_protocol_preserves_stage_final_fields():

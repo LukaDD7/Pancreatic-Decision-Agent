@@ -343,6 +343,8 @@ def test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan():
     assert "属于当前管理答案，应 withhold" in visibility_live.SYSTEM_PROMPT
     assert "此前已形成的条件性计划" in visibility_live.SYSTEM_PROMPT
     assert "不要把“手术计划”一概扣留" in visibility_live.SYSTEM_PROMPT
+    assert "「术前检查未见明确手术禁忌症」是团队综合检查后对本次实施条件的结论，应单独 withhold" in visibility_live.SYSTEM_PROMPT
+    assert "提交前逐条对照 release 原文和扣留理由" in visibility_live.SYSTEM_PROMPT
 
 
 def test_ev017_later_heading_repair_keeps_earlier_evidence_and_masks_current_consent(
