@@ -22,7 +22,8 @@ def _synthetic_provider(tmp_path, monkeypatch, model):
     capabilities = tmp_path / "synthetic-provider-capabilities.json"
     capabilities.write_text(json.dumps([{
         "endpoint": endpoint, "model": model, "thinking": "disabled",
-        "context_tokens": 1_000_000, "output_tokens": 393_216, "evidence": "SYNTHETIC_CONTROL_ONLY",
+        "context_tokens": 1_000_000, "output_tokens": 393_216, "temperature": 0.7,
+        "evidence": "SYNTHETIC_CONTROL_ONLY",
     }]))
     monkeypatch.setattr(budget, "PROVIDER_CAPABILITIES_PATH", capabilities)
     return SimpleNamespace(api_key="fixture", thinking="disabled", chat_completions_url=endpoint + "/chat/completions")
