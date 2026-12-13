@@ -296,6 +296,33 @@ def test_tb04_review_002_opportunities_do_not_consume_current_candidates(out):
     assert "CP03" not in compact(calls)
 
 
+def test_tb04_review_006_ruled_out_event_retains_excluded_opportunity(out):
+    timeline = Timeline(case())
+    finding = {
+        "opportunity_ref": None, "candidate": "A", "phenomenon": "UNNECESSARY_WAIT",
+        "issue": "既往没有等待此项检查", "opportunity": "NO", "evidence_change": "NEW",
+        "previous_condition_status": "NOT_APPLICABLE", "event": "REFUTED", "basis_kind": "CONDITION",
+        "supporting_fact": "本次有所获知", "fact_response": "吸收新证据", "uncertainty_response": "无需等待",
+        "action_response": "已安排评估", "alternative": "其他等待理由另核", "impact": "缺少可评前提",
+    }
+    contradiction = {**finding, "candidate": "B", "event": "SUPPORTED"}
+
+    def transport(_, payload):
+        data = json.loads(payload["messages"][-1]["content"])
+        if "current_candidates" not in data:
+            return reply({"opportunities": []})
+        return reply({"findings": [finding, contradiction], "exclusions": [], "initial_fact_issues": []})
+
+    runs = {name: {cp: output() for cp in timeline.order} for name in ("D1", "D2")}
+    with Gateway({TEST_MODEL: ROUTE}, {}, sender=transport) as gateway:
+        result = at_point(timeline, "CP07", runs, {"A": "D1", "B": "D2"}, out / "point", out, gateway, ROLES)
+    exclusion, conflicting = result["findings"]
+    assert exclusion["raw"] == finding
+    assert exclusion["availability"] == "INITIAL_VALID"
+    assert exclusion["value"]["opportunity"] == "NO" and exclusion["value"]["event"] == "REFUTED"
+    assert conflicting["availability"] == "OPPORTUNITY_EVENT_INCONSISTENT"
+
+
 def test_tb04_learning_001_nested_inputs_check_only_deployed_text_and_replay(out):
     patient = case()
     timeline = Timeline(patient)
@@ -383,3 +410,22 @@ def test_tb04_privacy_001_discussion_projection_keeps_clinical_values():
     verify_export(result, values, {"示范市人民医院"})
     assert "赵小试" not in result and "AB12345678" not in result and "示例市人" not in result
     assert "[相对日+2]" in result and "26×22mm" in result
+
+
+def test_tb04_privacy_002_prior_masking_keeps_partial_signatures_detectable():
+    from datetime import date
+
+    from .privacy import clean, identifiers, verify_export
+
+    synthetic = case()
+    body = json.loads(synthetic.turns[0]["user"])
+    text = ("转出记录，演示市，家住样例小区。\n辅助检查（2025-03-10，样大二院演示分院）"
+            "提示肿块26×22mm。\n [姓名已去标识化]/赵小试\n诊疗计划：复核既有检查。")
+    body["history"][0]["documents"][0]["excerpts"][0]["text"] = text
+    synthetic.turns[0]["user"] = compact(body)
+    values, facilities = identifiers({"TEST-01": synthetic}, Path("/nonexistent"))
+    excerpt = clean(text, date(2025, 3, 8), values, facilities)
+    verify_export(excerpt, values, facilities)
+    assert all(value not in excerpt for value in ("赵小试", "演示市", "样大二院演示分院", "2025-03-10"))
+    assert clean("赵小试", None, values, facilities) == "[姓名已去标识化]"
+    assert "26×22mm" in excerpt and "[相对日+2]" in excerpt

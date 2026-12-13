@@ -128,7 +128,9 @@ def at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
             value["event"] != "NOT_APPLICABLE" or value["opportunity"] == "YES"
         ):
             item["availability"] = "PREDECESSOR_UNAVAILABLE"
-        if value["opportunity"] != "YES" and value["event"] in {"SUPPORTED", "REFUTED"}:
+        # A reviewer can rule out an event while finding no eligible opportunity.
+        # It stays outside the opportunity denominator without losing the exclusion.
+        if value["opportunity"] != "YES" and value["event"] == "SUPPORTED":
             item["availability"] = "OPPORTUNITY_EVENT_INCONSISTENT"
     covered = {(item["value"]["opportunity_ref"], item["value"]["candidate"])
                for item in behaviors if item["availability"] in GOOD}

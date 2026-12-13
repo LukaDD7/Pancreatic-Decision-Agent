@@ -7,14 +7,15 @@ from collections import Counter, defaultdict
 from datetime import date
 from itertools import product
 from pathlib import Path
+from xml.etree import ElementTree
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from ..explicit_state_pairwise_evolution.reporting import brief, table
 from ..natural_decision_probe.runner import _replace_receipt, private_path
-from ..pairwise_evolution_pilot.execution import cost_rows
+from ..pairwise_evolution_pilot.execution import cost_rows, response_json
 from .__main__ import DEEPSEEK, MODELS, OUT, REPEATS
 from .audit import audit
-from .contracts import ARMS
+from .contracts import ARMS, MANAGEMENT, STATE, V2_FIELDS
 from .evolution import GROUPS
 from .inputs import CASES, V03, bytes_hash, load, snapshot
 from .mechanism import GOOD
@@ -50,15 +51,26 @@ def primary_ledger(runs):
         for cp in CASES[patient][0]:
             row = steps.get(cp, {})
             value = row.get("output") or {}
+            try:
+                raw = response_json(row.get("raw"))
+            except ValueError:
+                raw = None
+            fields = V2_FIELDS if arm == "D0" else MANAGEMENT
             result.append({"patient": patient, "model": model, "arm": arm, "repeat": repeat, "cp": cp,
                            "status": row.get("status", "NOT_RUN"), "mode": value.get("mode"),
                            "direction": value.get("direction"), "wire_extra_fields": row.get("excluded_wire_fields", []),
                            "structure_issues": row.get("format_issues", []), "consistency": row.get("consistency", []),
+                           "state_fields_initially_absent": [key for key in STATE if key not in raw]
+                           if arm != "D0" and raw is not None else [],
+                           "initial_management_equals_final": all(key in raw and raw[key] == value.get(key)
+                                                                  for key in fields) if raw is not None and value else None,
                            "repair": row.get("repair"), "payload_sha256": row.get("payload_sha256")})
     return result
 
 
-def mechanism_ledger(out):
+def mechanism_ledger(out, primary):
+    misses = {(row["patient"], row["model"], f"r{row['repeat']}", row["cp"], row["arm"]):
+              row["state_fields_initially_absent"] for row in primary}
     result = []
     for path in sorted(out.glob("mechanism/**/mechanism.json")):
         row = load(path)
@@ -67,8 +79,12 @@ def mechanism_ledger(out):
                 "previous_cp": row["previous_cp"], "artifact": path.relative_to(out).as_posix()}
         for i, item in enumerate(row["findings"], 1):
             if value := item["value"]:
-                result.append({**base, **value, "id": str(i), "arm": row["labels"][value["candidate"]],
+                arm = row["labels"][value["candidate"]]
+                result.append({**base, **value, "id": str(i), "arm": arm,
                                "availability": item["availability"],
+                               "current_state_fields_initially_absent": misses[patient, model, repeat, row["cp"], arm],
+                               "prior_state_fields_initially_absent": misses.get((patient, model, repeat,
+                                                                                row["previous_cp"], arm)),
                                "origin": "PREFIX" if value["opportunity_ref"] else "CURRENT_BEHAVIOR"})
         for item in row["unresolved_opportunities"]:
             result.append({**base, **item, "arm": row["labels"][item["candidate"]], "event": "INDETERMINATE",
@@ -98,7 +114,7 @@ def conditions(value):
     return brief("。".join(items), 380) if items else "未列"
 
 
-def case_table(case, run, mechanisms):
+def case_table(case, run, mechanisms, source_review):
     rows = []
     by_cp = {row["cp"]: row["output"] for row in run.get("checkpoints", [])}
     previous = None
@@ -107,8 +123,11 @@ def case_table(case, run, mechanisms):
         user = json.loads(turn["user"])
         value = by_cp.get(cp)
         question = user["decision_question"]
+        checked = source_review.get(cp, {})
+        source_note = (checked["observation"] + "（" + "、".join(checked["sources"]) + "）"
+                       if checked else f'{len(user["history"])} 条许可原文增量')
         if value is None:
-            rows.append([cp, question, "无结构化输出", "待核", "待核", "待核", "待核"])
+            rows.append([cp, question, source_note, "无结构化输出", "待核", "待核", "待核", "待核"])
             previous = None
             continue
         facts = "。".join(f'{item["change"]} {item["fact"]}' for item in value["clinical_evidence"])
@@ -120,13 +139,72 @@ def case_table(case, run, mechanisms):
                and item["repeat"] == "r1" and item["arm"] == "D2" and item["cp"] == cp
                and item["availability"] in GOOD and item["phenomenon"] in {"UNNECESSARY_WAIT", "FAILURE_TO_REVISE"}]
         response = "。".join(f'{item["previous_condition_status"]} {item["action_response"]}' for item in obs)
-        rows.append([cp, question, f'{len(user["history"])} 条本次增量。{brief(facts, 390) or "候选未列 E"}',
+        rows.append([cp, question, source_note, brief(facts, 390) or "候选未列 E",
                      brief(issues, 430) or "候选未列 U", brief(options, 305) or "候选未列",
                      f'{value["mode"]} / {value["direction"]}。{brief(actions, 425) or value["next_step"]}',
                      f'先前 {conditions(previous) if previous else "无已完成前驱"}。'
                      f'本次 {brief(response, 320) or "无已整理的独立条件响应条目"}。新条件 {conditions(value)}。'])
         previous = value
-    return table(["CP", "题干", "证据增量与候选事实", "候选所述未知及作用", "A_agent", "首选及建议行动", "前次条件与本次响应"], rows)
+    return table(["CP", "题干", "原文核对", "候选所述事实", "候选所述未知及作用", "A_agent", "首选及建议行动", "前次条件与本次响应"], rows)
+
+
+def solver_structure_table(primary):
+    rows = []
+    for model, arm in product(MODELS, ARMS):
+        group = [row for row in primary if row["model"] == model and row["arm"] == arm]
+        completed = [row for row in group if row["status"] == "COMPLETE"]
+        rows.append([model, arm, len(completed),
+                     sum(set(row["state_fields_initially_absent"]) == set(STATE) for row in group) if arm != "D0" else "NA",
+                     sum(bool(row["wire_extra_fields"]) for row in completed),
+                     sum(bool(row["repair"]) for row in completed),
+                     sum(row["initial_management_equals_final"] is True for row in completed)])
+    return table(["模型", "臂", "有结构输出", "首次同缺 E/U", "字段投影", "采用定向修订", "管理字段逐值一致"], rows)
+
+
+def review_dispositions(out):
+    rows = defaultdict(list)
+    for glob, fields in (
+        ("common/**/evaluation.json", {"共同管理": None, "共同管理风险": "serious_risks"}),
+        ("mechanism/**/mechanism.json", {"机制机会": "opportunities", "机制行为": "findings", "首点事实": "initial_fact_issues"}),
+        ("comparison/**/comparison.json", {"跨模型比较": "findings"}),
+        ("verification/**/combined.json", {"单方向核验": None}),
+        ("replay-review/**/evaluation.json", {"重放共同管理": None}),
+        ("replay-review/**/behavior.json", {"重放行为": "observations"}),
+    ):
+        for path in sorted(out.glob(glob)):
+            receipt = load(path)
+            for stage, field in fields.items():
+                if stage == "单方向核验":
+                    rows[stage].extend(receipt[key] for key in ("original", "swapped") if key in receipt)
+                else:
+                    rows[stage].extend(receipt.get(field, []) if field else [receipt])
+    result = {}
+    for stage, items in rows.items():
+        result[stage] = {
+            "items": len(items),
+            "availability": dict(Counter(item.get("availability", item.get("status", "UNAVAILABLE")) for item in items)),
+            "deterministic_projection": sum(
+                (item.get("checkpoint_binding") or {}).get("method") == "UNIQUE_DECORATED_LOCATOR"
+                or any(ref.get("status") == "DUPLICATE" or ref.get("raw") != ref.get("reference")
+                       and ref.get("status") == "BOUND" and "/" not in ref.get("raw", "")
+                       for ref in item.get("initial_bindings", [])) for item in items),
+            "local_repair_attempts": sum(bool(item.get("repair") or (item.get("checkpoint_binding") or {}).get("repair"))
+                                         for item in items),
+            "semantic_indeterminate": sum(any((item.get("value") or {}).get(key) == "INDETERMINATE"
+                                              for key in ("preference", "verdict", "event", "opportunity"))
+                                          for item in items),
+        }
+    return result
+
+
+def tests_summary(root):
+    receipt = root / "regression.xml"
+    if not receipt.is_file():
+        return ""
+    suites = list(ElementTree.parse(receipt).iter("testsuite"))
+    totals = {key: sum(int(suite.get(key, 0)) for suite in suites) for key in ("tests", "failures", "errors", "skipped")}
+    return (f'回归共 {totals["tests"]} 项，失败 {totals["failures"]}、错误 {totals["errors"]}、跳过 {totals["skipped"]}。'
+            " [回归回执](../regression.xml)")
 
 
 def paired_table(index):
@@ -212,9 +290,10 @@ def generate(out, cases, blocked, v03, archive=False):
     root = out.parent
     runs = read_runs(out)
     primary = primary_ledger(runs)
-    mechanisms = mechanism_ledger(out)
+    mechanisms = mechanism_ledger(out, primary)
     counts = mechanism_counts(mechanisms)
     replay = replay_ledger(out)
+    dispositions = review_dispositions(out)
     legacy = optional(root / "historical-v03.json", {})
     index = optional(out / "independent-review-index.json", [])
     strategies = optional(out / "freeze/strategy-lock.json", {})
@@ -224,7 +303,7 @@ def generate(out, cases, blocked, v03, archive=False):
     config = optional(out / "freeze/experiment.json", {})
     check = audit(out, cases) if config else {}
     ledgers = {"primary-ledger": primary, "mechanism-ledger": mechanisms, "replay-behavior-ledger": replay,
-               "four-phenomena": counts, "actual-attempts": attempts, "wire-audit": check}
+               "four-phenomena": counts, "review-dispositions": dispositions, "actual-attempts": attempts, "wire-audit": check}
     for name, rows in ledgers.items():
         _replace_receipt(out / f"{name}.json", rows)
 
@@ -251,20 +330,26 @@ def generate(out, cases, blocked, v03, archive=False):
     if legacy:
         lines += [f"旧版复算覆盖 {legacy['comparison_pairs']} 对、{legacy['evaluation_count']} 项评价，"
                   f"旧程序把 {legacy['historical_preference_overwrites']} 项原始偏好覆盖为未定。", ""]
+    state_omission = sum(set(row["state_fields_initially_absent"]) == set(STATE) for row in primary)
+    management_equality = sum(row["initial_management_equals_final"] is True for row in primary)
+    lines += [f"首次回复同时缺 E/U 的时点为 {state_omission}。管理字段逐值保留 {management_equality}/{complete}。"
+              "纵向台账记录前后两个时点的首次缺字段，以便复核附加承接和结构修订的影响。 [逐点台账](primary-ledger.json)", ""]
     notes = root / "PI-逐例复核.md"
     if notes.is_file():
         lines += [notes.read_text(encoding="utf-8").strip(), ""]
     lines += ["## 2. 两例逐点轨迹", "",
               "表内展示预定 DeepSeek D2 第一次重复。E、U 和可接受选项来自 Solver。"
               "实际临床实施与结果以冻结原文为依据。逐项核验回执另存于病例明细。", ""]
+    sources = optional(root / "PI-逐点原文复核.json", {})
     for patient, case in cases.items():
         run = runs.get(Job(patient, DEEPSEEK, "D2", 1).key, {})
         order = " → ".join(case.order)
         path = f"casebooks/{patient}/decisions.json"
-        _replace_receipt(out / path, {"order": list(case.order), "trajectories": [row for row in runs.values() if row["patient"] == patient],
+        _replace_receipt(out / path, {"order": list(case.order), "source_review": sources.get(patient, {}),
+                                      "trajectories": [row for row in runs.values() if row["patient"] == patient],
                                       "mechanism": [row for row in mechanisms if row["patient"] == patient]})
         lines += [f"### {patient}", "", f"冻结时序 {order}。 [逐例机器明细]({path})", ""]
-        lines += case_table(case, run, mechanisms)
+        lines += case_table(case, run, mechanisms, sources.get(patient, {}))
     lines += ["## 3. 共同管理、重复和四类现象", "",
               "D0 使用同一许可 User 重跑。D0–D1 比较整体表达契约，D1–D2 比较最近 E/U 的附加承接。"
               "共同管理评审只接收共同管理字段。条件按原语义保留，写作与文本结构可能暗示来源。", ""]
@@ -288,6 +373,8 @@ def generate(out, cases, blocked, v03, archive=False):
         lines.append(f'- {item["patient"]} {item["cp"]} {item["arm"]} {item["repeat"]}。{PHENOMENA[item["phenomenon"]]}，'
                      f'{BASIS[item["basis_kind"]]}。{item["issue"]}。{brief(item["action_response"], 205)}。'
                      f'另一种解释为{brief(item["alternative"], 150)}。 [机制回执]({item["artifact"]})')
+    if (notes := root / "PI-机制复核.md").is_file():
+        lines += ["", notes.read_text(encoding="utf-8").strip()]
     lines += ["", "## 4. 旧版工程损失、投影与定向修订", ""]
     if legacy:
         same = legacy["same_strategy_pairwise"]
@@ -297,14 +384,25 @@ def generate(out, cases, blocked, v03, archive=False):
                   f"反事实复算 {distribution(row['counterfactual'] for row in legacy['comparisons'])}。"
                   "合法定位的恢复与临床支持分别记录。 [旧版逐项复算](../historical-v03.json)", ""]
     initial = sum(row["status"] == "COMPLETE" and not row["wire_extra_fields"] and not row["repair"] for row in primary)
-    projection = sum(row["status"] == "COMPLETE" and bool(row["wire_extra_fields"]) for row in primary)
+    projection = sum(row["status"] == "COMPLETE" and bool(row["wire_extra_fields"]) and not row["repair"] for row in primary)
     repaired = sum(row["status"] == "COMPLETE" and bool(row["repair"]) for row in primary)
     lines += [f"主试验初次结构有效 {initial}，程序字段投影后可用 {projection}，有定向修订回执且可用 {repaired}。"
               f"各状态 {distribution(row['status'] for row in primary)}。"
               f"保留 Mode 或选项集合冲突 {sum(bool(row['consistency']) for row in primary)} 个时点。 [逐点台账](primary-ledger.json)", "",
               f"比较主张初始处理 {distribution(row['initial_availability'] for row in claims)}。"
               f"双向核验后 {distribution(row['verdict'] for row in claims)}。 [双向核验索引](comparison-index.json)", "",
-              "## 5. 自主反馈、策略与同例重放", ""]
+              ]
+    lines += solver_structure_table(primary)
+    if (engineering := root / "PI-工程核对.md").is_file():
+        lines += [engineering.read_text(encoding="utf-8").strip(), ""]
+    lines += ["逐项评审回执的计数单位随阶段变化。确定性投影和修订次数可与后续状态重叠。"
+              "临床或条件未定按模型原判列账。 [处理台账](review-dispositions.json)", ""]
+    lines += table(["阶段", "条目", "结构及定位状态", "确定性定位处理", "一次局部修订", "含语义未定"],
+                   [[stage, row["items"], distribution(status for status, number in row["availability"].items()
+                                                       for _ in range(number)),
+                     row["deterministic_projection"], row["local_repair_attempts"], row["semantic_indeterminate"]]
+                    for stage, row in dispositions.items()])
+    lines += ["## 5. 自主反馈、策略与同例重放", ""]
     lines += table(["组", "提案处理", "实际策略哈希", "提案回执"],
                    [[group, strategies.get("groups", {}).get(group, {}).get("status", "尚无提案"),
                      strategies.get("groups", {}).get(group, {}).get("strategy_sha256") or "NA",
@@ -317,6 +415,8 @@ def generate(out, cases, blocked, v03, archive=False):
                      sum(row["new_potential_regression"] for row in replay if row["group"] == group and row["scope"] == scope)]
                     for group, scope in product(GROUPS, ("target", "target-sampling"))
                     if any(row["group"] == group for row in replay)])
+    if (chain := root / "PI-学习链复核.md").is_file():
+        lines += [chain.read_text(encoding="utf-8").strip(), ""]
     if (questions := root / "PI-争议题.md").is_file():
         lines += [questions.read_text(encoding="utf-8").strip(), ""]
     lines += ["只有预封存适用条件满足、对应基线缺失的行为才列入可修复性观察。"
@@ -334,6 +434,7 @@ def generate(out, cases, blocked, v03, archive=False):
                          route["parameters"].get("reasoning_effort", route["parameters"].get("thinking", "默认"))]
                         for name, route in config["routes"].items()])
     lines += ["网关用量按回执累加。累计请求时长含并发。合成容量请求和正式病例试验独立列账。", "",
+              tests_summary(root), "",
               "```bash", "python -m scripts.cohort_construction.track_b_observable --stage all --workers 12",
               "python -m scripts.cohort_construction.track_b_observable.legacy",
               "python -m pytest -q scripts/cohort_construction/track_b_observable/test_pilot.py",
@@ -370,14 +471,21 @@ def package(out, cases, v03, lines, runs, primary, index, mechanisms, replay, co
     for patient, case in cases.items():
         origin = date.fromisoformat(json.loads(case.turns[0]["user"])["decision_time"]["original"][:10])
         run = runs.get(Job(patient, DEEPSEEK, "D2", 1).key, {})
-        by_cp = {row["cp"]: row["output"] for row in run.get("checkpoints", []) if row["output"] is not None}
+        steps = {row["cp"]: row for row in run.get("checkpoints", []) if row["output"] is not None}
+        by_cp = {cp: row["output"] for cp, row in steps.items()}
         available = [turn for turn in case.turns if turn["cp"] in by_cp]
         if available:
             # Select the shortest completed input regardless of the candidate's preference or quality.
             sample = min(available, key=lambda turn: len(turn["user"]))
+            raw = steps[sample["cp"]]["raw"]
+            try:
+                raw = response_json(raw)
+            except ValueError:
+                pass
             emit(f"03-脱敏真实样例/{patient}-{sample['cp']}.json", {
                 "case": patient, "checkpoint": sample["cp"], "arm": "D2", "repeat": 1,
                 "frozen_order": list(case.order), "user_after_deidentification": json.loads(sample["user"]),
+                "raw_reply_after_deidentification": raw,
                 "solver_output_after_deidentification": by_cp[sample["cp"]],
                 "scope": "一个实际时点。许可历史消息由私有回执回查。",
             }, origin)
