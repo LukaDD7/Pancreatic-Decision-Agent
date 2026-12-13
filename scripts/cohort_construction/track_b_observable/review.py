@@ -144,10 +144,12 @@ def store_review(path, result, gateway):
 
 def invoke(role, data, folder, out, gateway, roles, *, model=None, single=False, audit_task=None):
     model = model or roles[role]
+    version = "v06" if "track-b-v06" in gateway.prompts else None
     system = configured_review_system(role, gateway, audit_task)
     suffix = "-independent-audit" if audit_task is not None else ""
     with SYSTEM_WRITE_LOCK:
-        write_text(out / "freeze" / f"{role}{suffix}.system.txt", system)
+        system_name = f"{role}-v06.system.txt" if role == "evolver" and version == "v06" else f"{role}{suffix}.system.txt"
+        write_text(out / "freeze" / system_name, system)
     messages = [{"role": "system", "content": system}, {"role": "user", "content": compact(data)}]
     route = gateway.routes[model]
     compatible = messages

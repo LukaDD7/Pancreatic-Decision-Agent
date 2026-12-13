@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
@@ -436,6 +437,38 @@ def test_v06_evolver_prompt_matches_the_runtime_proposal_contract():
         "proposed_strategy": "合成通用策略",
     })
     assert proposal.proposed_strategy == "合成通用策略"
+
+
+def test_v06_evolver_system_receipt_preserves_the_first_generation_prompt(out, monkeypatch):
+    from . import review
+
+    freeze = out / "freeze"
+    freeze.mkdir()
+    old_system = freeze / "evolver.system.txt"
+    old_system.write_text("First-generation frozen evolver prompt.", encoding="utf-8")
+    response = {
+        "analysis": {
+            "observed_behavior": "合成观察",
+            "learning_opportunity": "没有足够依据",
+            "mechanism_hypothesis": "合成假设",
+            "supporting_material": [],
+            "uncertainty": "合成未知",
+        },
+        "strategy_update": None,
+        "proposed_strategy": None,
+    }
+    monkeypatch.setattr(review, "completion", lambda *args: {
+        "status": "COMPLETE", "raw_assistant_text": json.dumps(response, ensure_ascii=False),
+    })
+    gateway = SimpleNamespace(prompts={"track-b-v06": "0.6"}, routes={TEST_MODEL: ROUTE})
+
+    receipt = review.invoke("evolver", {}, out / "proposal", out, gateway, {"evolver": TEST_MODEL}, single=True)
+
+    assert receipt["status"] == "COMPLETE"
+    assert old_system.read_text(encoding="utf-8") == "First-generation frozen evolver prompt."
+    versioned = (freeze / "evolver-v06.system.txt").read_text(encoding="utf-8")
+    assert '"observed_behavior"' in versioned
+    assert '"proposed_strategy"' in versioned
 
 
 def test_v06_frozen_v05_recount_reproduces_45_pairs_and_7_1_mode_changes(out):
