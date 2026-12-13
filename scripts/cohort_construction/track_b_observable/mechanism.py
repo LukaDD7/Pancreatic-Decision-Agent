@@ -131,6 +131,26 @@ def items_for(role, schema, field, response, cp, timeline, data, folder, out, ga
     return results
 
 
+def conclusion_candidates(conclusions, labels):
+    if isinstance(conclusions, dict):
+        return conclusions
+    candidates = {}
+    if isinstance(conclusions, list):
+        for candidate in conclusions:
+            label = candidate.get("candidate") if isinstance(candidate, dict) else None
+            if isinstance(label, str) and label in labels:
+                candidates[label] = None if label in candidates else candidate
+    return candidates
+
+
+def summary_fields(item):
+    if isinstance(item, dict):
+        return item
+    if isinstance(item, str) and item in get_args(Event):
+        return {"event": item}
+    return {}
+
+
 def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
     points = timeline.prefix(cp)
     previous = points[-2] if len(points) > 1 else None
@@ -149,15 +169,15 @@ def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
         result["review_call"] = first
         status = first["status"]
     raw = first.get("raw") or {}
-    original_conclusions = raw.get("conclusions")
-    by_candidate = original_conclusions if isinstance(original_conclusions, dict) else {}
+    by_candidate = conclusion_candidates(raw.get("conclusions"), labels)
     missing = {}
     for label in labels:
         cells = {}
         candidate = by_candidate.get(label)
         for kind in get_args(Phenomenon):
             item = candidate.get(kind) if isinstance(candidate, dict) else None
-            value, issues = validated(Summary, item) if label in available else (None, [])
+            fields = summary_fields(item)
+            value, issues = validated(Summary, fields) if label in available else (None, [])
             no_predecessor = data["prior_candidates"][label] is None and kind == "FAILURE_TO_REVISE"
             outside_scope = value is not None and no_predecessor and value["event"] != "NOT_APPLICABLE"
             cell_status = ("NO_LEGAL_PREDECESSOR" if outside_scope else
@@ -167,9 +187,8 @@ def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
                            "availability": cell_status, "initial_format_issues": issues}
             if cell_status == "STRUCTURE_UNRESOLVED":
                 # A valid event or reason in a damaged cell is still an adopted sibling.
-                fields = {error["field"][0] for error in issues if error["field"]}
-                known = {key: val for key, val in item.items() if key in Summary.model_fields and key not in fields
-                         } if isinstance(item, dict) else {}
+                broken = {error["field"][0] for error in issues if error["field"]}
+                known = {key: val for key, val in fields.items() if key in Summary.model_fields and key not in broken}
                 missing.setdefault(label, {})[kind] = {"原值": item, "保留": known}
         result["conclusions"][label] = cells
     if missing:
@@ -179,15 +198,16 @@ def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
                     "原值中的保留字段无需重写，不新增详细发现，证据不足可记未定。"}},
             folder / "conclusions-repair", out, gateway, roles)
         result["repair"] = fixed
-        revised = (fixed["raw"] or {}).get("conclusions")
+        revised = conclusion_candidates((fixed["raw"] or {}).get("conclusions"), labels)
         for label, kinds in missing.items():
-            candidate = revised.get(label) if isinstance(revised, dict) else None
+            candidate = revised.get(label)
             for kind, repair_scope in kinds.items():
                 item = candidate.get(kind) if isinstance(candidate, dict) else None
-                if not isinstance(item, dict):
+                fields = summary_fields(item)
+                if not fields:
                     continue
                 saved = repair_scope["保留"]
-                value, issues = validated(Summary, item | saved)
+                value, issues = validated(Summary, fields | saved)
                 cell = result["conclusions"][label][kind]
                 outside_scope = (value is not None and kind == "FAILURE_TO_REVISE"
                                  and data["prior_candidates"][label] is None and value["event"] != "NOT_APPLICABLE")

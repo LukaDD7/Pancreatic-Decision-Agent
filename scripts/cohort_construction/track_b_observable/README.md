@@ -108,3 +108,4 @@ python -m scripts.cohort_construction.track_b_observable.v05 --stage report
 | TB05-REVIEW-001 | 匿名同轨前驱、完整四类、空发现、仅由行为产生的升级及单格修订。 `test_tb05_direct_behavior_keeps_valid_cells_and_repairs_only_missing` |
 | TB05-VERIFY-001 | 较早时点前缀、匿名换序、双方合理、双向共同窄范围。 `test_tb05_both_orientations_check_only_the_narrow_statement` |
 | TB05-REVIEW-002 | 并发冻结 System、覆盖与缺评统计、全链路零机会调用。 `test_tb05_end_to_end_candidate_denominators_follow_adopted_cells` |
+| TB05-REVIEW-003 | 试跑首答只返回结论枚举，定向修订以带明确标签的列表补回理由。按候选定位并保留首答的合法枚举。歧义与完整的同批结论各自留账。 `test_tb05_review_adapts_enum_cells_and_labeled_repairs` |

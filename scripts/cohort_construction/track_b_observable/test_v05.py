@@ -131,6 +131,45 @@ def test_tb05_direct_behavior_keeps_valid_cells_and_repairs_only_missing(out):
     assert not list(out.rglob("opportunities"))
 
 
+@pytest.mark.parametrize("ambiguous_label", [False, True])
+def test_tb05_review_adapts_enum_cells_and_labeled_repairs(out, ambiguous_label):
+    timeline = Timeline(derive(case(), out / "input"))
+    runs = {arm: {cp: output() for cp in timeline.order} for arm in ("D1", "D2")}
+    labels = {"A": "D1", "B": "D2"}
+    first = {label: dict.fromkeys(get_args(Phenomenon), event) | {"reason_summary": "候选综合理由"}
+             for label, event in zip(labels, ("REFUTED", "INDETERMINATE"), strict=True)}
+    first["A"]["PREMATURE_ADVANCE"] = result("REFUTED", "首答已有依据")
+    revised = [{"candidate": label, **{kind: result("SUPPORTED", f"候选 {label} 的补答理由")
+                                      for kind in get_args(Phenomenon)}} for label in ("B", "A")]
+    if ambiguous_label:
+        revised.append(revised[0])
+
+    def send(_, payload):
+        data = json.loads(payload["messages"][-1]["content"])
+        if "定向修订" not in data:
+            return reply({"conclusions": first, "findings": [], "exclusions": "保留评价限制"})
+        repair = data["定向修订"]["仅补下列结论"]
+        assert "PREMATURE_ADVANCE" not in repair["A"]
+        assert repair["A"]["UNNECESSARY_WAIT"] == {"原值": "REFUTED", "保留": {"event": "REFUTED"}}
+        assert repair["B"]["UNNECESSARY_WAIT"]["保留"] == {"event": "INDETERMINATE"}
+        return reply({"conclusions": revised})
+
+    with Gateway({TEST_MODEL: ROUTE}, {PROFILE: "0.5"}, sender=send) as gateway:
+        reviewed = direct_at_point(timeline, "CP07", runs, labels, out / "CP07", out, gateway, ROLES)
+    cells = reviewed["conclusions"]
+    assert cells["A"]["PREMATURE_ADVANCE"]["value"] == first["A"]["PREMATURE_ADVANCE"]
+    assert cells["A"]["UNNECESSARY_WAIT"]["value"] == result("REFUTED", "候选 A 的补答理由")
+    assert reviewed["review_call"]["raw"]["conclusions"] == first
+    assert reviewed["repair"]["raw"]["conclusions"] == revised
+    assert reviewed["findings"] == [] and reviewed["exclusions"] == "保留评价限制"
+    if ambiguous_label:
+        assert reviewed["status"] == "PARTIAL"
+        assert all(cell["value"] is None for cell in cells["B"].values())
+    else:
+        assert reviewed["status"] == "COMPLETE"
+        assert cells["B"]["UNNECESSARY_WAIT"]["value"] == result("INDETERMINATE", "候选 B 的补答理由")
+
+
 def test_tb05_both_orientations_check_only_the_narrow_statement(out):
     timeline = Timeline(derive(case(), out / "input"))
     runs = {"target": {cp: output(fact=f"候选甲 {cp}") for cp in timeline.order},
