@@ -21,6 +21,7 @@ class Job:
     arm: str
     repeat: int
     stage: str = "main"
+    history_in_user: bool = False
 
     @property
     def key(self):
@@ -30,7 +31,14 @@ class Job:
 def messages_for(case, job, system, position, prior):
     require(case.patient == job.patient and len(prior) == position < len(case.turns), "SOLVER_IDENTITY")
     messages = [{"role": "system", "content": system}]
-    for index, turn in enumerate(case.turns[:position + 1]):
+    start = case.segment_start(position)
+    management = []
+    for index in range(start, position + 1):
+        turn = case.turns[index]
+        if index == position and management:
+            state = (prior[index - 1].get("native_state") or None) if job.arm == "D2" else None
+            messages.append({"role": "user", "content": compact({"既往 Agent 记录": {
+                "prior_management": management, "previous_patient_state": state}})})
         messages.append({"role": "user", "content": turn["user"]})
         if index == position:
             break
@@ -38,6 +46,9 @@ def messages_for(case, job, system, position, prior):
         require(previous["trajectory"] == job.key and previous["cp"] == turn["cp"]
                 and previous["output"] is not None, "SOLVER_PREDECESSOR")
         fields = V2_FIELDS if job.arm == "D0" else MANAGEMENT
+        if job.history_in_user:
+            management.append({key: previous["output"][key] for key in fields})
+            continue
         if job.arm == "D2" and index == position - 1:
             fields += STATE
         projected = {key: previous["output"][key] for key in fields}
@@ -104,15 +115,24 @@ def apply_edits(original, paths, edits):
     return result
 
 
+def valid_fields(value, problems, fields):
+    if not isinstance(value, dict) or any(not path for path in problems):
+        return {}
+    invalid = {path[0] for path in problems}
+    return {key: value[key] for key in fields if key in value and key not in invalid}
+
+
 def normalize_reply(receipt, job, turn, position, case, messages, folder, gateway):
     raw = receipt.get("raw_assistant_text")
     if receipt["status"] != "COMPLETE":
-        return None, [], None, []
+        return None, [], None, [], {}, {}
     projected, removed = project_output(raw, job.arm)
     value, issues = parse_output(projected, job.arm)
     initial = [list(path) for path in issues]
+    native = valid_fields(value, issues, STATE) if job.history_in_user else {}
+    remaining = issues
     repair = None
-    if issues:
+    if issues and (not job.history_in_user or value is not None and () not in issues):
         feedback = repair_payload(value if value is not None else raw, issues)
         key = f"{job.key}/{turn['cp']}/repair"
         messages_with_feedback = [*messages, {"role": "assistant", "content": raw},
@@ -137,8 +157,12 @@ def normalize_reply(receipt, job, turn, position, case, messages, folder, gatewa
             except (KeyError, TypeError, ValueError):
                 remaining = issues
             repair["remaining"] = [list(path) for path in remaining]
-            return value if not remaining else None, initial, repair, removed
-    return value if not issues else None, initial, repair, removed
+    if job.history_in_user and job.arm != "D0":
+        management = valid_fields(value, remaining, MANAGEMENT)
+        supplemental = {k: v for k, v in valid_fields(value, remaining, STATE).items() if k not in native}
+        return (management | native if len(management) == len(MANAGEMENT) else None,
+                initial, repair, removed, native, supplemental)
+    return value if not remaining else None, initial, repair, removed, native, {}
 
 
 def inspect_run(case, job, folder, system, route, rows):
@@ -146,7 +170,8 @@ def inspect_run(case, job, folder, system, route, rows):
     reports = []
     for index, row in enumerate(rows):
         if row["status"] == "MISSING_PREDECESSOR":
-            require(index > 0 and rows[index - 1]["output"] is None, "MISSING_PREDECESSOR_RECEIPT")
+            require(index > case.segment_start(index) and rows[index - 1]["output"] is None,
+                    "MISSING_PREDECESSOR_RECEIPT")
             continue
         cp = case.turns[index]["cp"]
         messages = messages_for(case, job, system, index, rows[:index])
@@ -163,7 +188,8 @@ def trajectory(case, job, output, gateway, strategy=BASE_STRATEGY):
     require(case.patient == job.patient, "SOLVER_CASE")
     folder = output / job.key
     route = gateway.routes[job.model]
-    system = solver_system(case.system, job.arm, strategy)
+    system = solver_system(case.system, job.arm, strategy, history_in_user=job.history_in_user,
+                           clarify_commitment=job.history_in_user)
     freeze_file(folder / "run.json", {
         "identity": job.key, "patient": job.patient, "arm": job.arm, "model": job.model,
         "repeat": job.repeat, "stage": job.stage, "case_sha256": case.bytes_sha256, "order": list(case.order),
@@ -175,13 +201,14 @@ def trajectory(case, job, output, gateway, strategy=BASE_STRATEGY):
     for index, turn in enumerate(case.turns):
         cp = turn["cp"]
         row = {"trajectory": job.key, "cp": cp, "output": None}
-        if index and rows[-1]["output"] is None:
+        if index > case.segment_start(index) and rows[-1]["output"] is None:
             rows.append({**row, "status": "MISSING_PREDECESSOR"})
             continue
         messages = messages_for(case, job, system, index, rows)
         directory = folder / cp
         receipt = call(directory / "primary", f"{job.key}/{cp}/primary", gateway, job.model, messages)
-        value, paths, repair, removed = normalize_reply(receipt, job, turn, index, case, messages, directory, gateway)
+        value, paths, repair, removed, native, supplemental = normalize_reply(
+            receipt, job, turn, index, case, messages, directory, gateway)
         future = case.turns[-1]["source_index"]
         status = "COMPLETE" if value is not None else (
             "FORMAT_INVALID" if receipt["status"] == "COMPLETE" else receipt["status"])
@@ -194,6 +221,8 @@ def trajectory(case, job, output, gateway, strategy=BASE_STRATEGY):
                    usage=receipt.get("usage"), seconds=receipt.get("elapsed_seconds"),
                    completion_id=receipt.get("completion_id"), started=now(),
                    payload_sha256=digest({**route["parameters"], "messages": messages}))
+        if job.history_in_user:
+            row.update(native_state=native, supplemental_state=supplemental, segment_start=index == case.segment_start(index))
         rows.append(row)
         artifact = directory / "decision.json"
         if artifact.is_file():

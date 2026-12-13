@@ -22,7 +22,8 @@ class Timeline:
         return self.case.turns[self.order.index(cp)]
 
     def prefix(self, cp):
-        return self.order[:self.order.index(cp) + 1]
+        position = self.order.index(cp)
+        return self.order[self.case.segment_start(position):position + 1]
 
     def packet(self, cp):
         """Past User increments appear once. Source-audit and raw future Users stay private."""
@@ -49,7 +50,8 @@ class Timeline:
                 rows.append({"raw": raw, "status": "UNKNOWN_CP", "bindings": []})
                 continue
             if claimed not in prefix:
-                rows.append({"raw": raw, "status": "FUTURE_CP", "bindings": []})
+                status = "FUTURE_CP" if self.order.index(claimed) > self.order.index(cp) else "OUTSIDE_SEGMENT"
+                rows.append({"raw": raw, "status": status, "bindings": []})
                 continue
             row = source_resolution([ref], self.turn(claimed)["source_index"], latest)[0]
             identity = (claimed, row["reference"])

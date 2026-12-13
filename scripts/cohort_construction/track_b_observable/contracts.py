@@ -84,6 +84,22 @@ class ObservableDecision(Wire):
 V2_SCHEMA = decision_schema(action_ids=True)
 V2_FIELDS = tuple(V2_SCHEMA["properties"])
 OBSERVABLE_SCHEMA = ObservableDecision.model_json_schema()
+AGENT_HISTORY = (
+    "「既往 Agent 记录」按已提供临床资料的先后顺序摘录既往管理建议。"
+    "以各次冻结 User 中的临床原文判断患者事实。"
+)
+STATE_IN_ONE_REPLY = (
+    "既往 Agent 记录是历史管理建议的节选，字段可能已被研究程序省略，不是本轮回答模板。"
+    "请在本次同一回答中完整报告 clinical_evidence、unresolved_issues 和管理决定。"
+    "即使既往记录没有 E/U，本次仍需独立依据原文形成。确无相关事项可返回空列表。"
+)
+MANAGEMENT_COMMITMENT = (
+    "请区分今天需要回答的局部问题与下一关键治疗方向。说明目前仅在评估某路径是否可行，"
+    "还是已选定该方向、只待满足实施条件，或已建议推进具体实施。仅安排再分期、手术可行性评估或 MDT，"
+    "并不自动表示已选择手术。若仍需据此决定走哪条治疗路径，保留未决方向。"
+    "若已作方向选择，说明余下事项为什么只影响实施，以及什么发现会使你重新考虑。"
+    "将今后才可能采取的措施与现在建议的行动分开。允许存在合理替代选择和未定。"
+)
 
 
 def compact(value):
@@ -109,7 +125,7 @@ def compact_contract(schema=OBSERVABLE_SCHEMA):
     return "\n".join(f"{name}: {render(field)}" for name, field in schema["properties"].items())
 
 
-def solver_system(frozen_system, arm, strategy=BASE_STRATEGY):
+def solver_system(frozen_system, arm, strategy=BASE_STRATEGY, *, history_in_user=False, clarify_commitment=False):
     if arm not in ARMS:
         raise ValueError("TB04_UNKNOWN_ARM")
     if arm == "D0":
@@ -119,7 +135,19 @@ def solver_system(frozen_system, arm, strategy=BASE_STRATEGY):
         if not prefix or prefix == frozen_system:
             raise ValueError("TB04_OUTPUT_SECTION_NOT_FOUND")
         instructions = (HERE / "observable-decision.md").read_text(encoding="utf-8")
+        if history_in_user:
+            instructions = instructions.replace("既往 Assistant 仅代表此前建议和当时判断。", "")
+            instructions = instructions.replace("首次没有既往 Assistant。", "")
         task = prefix + "## 输出\n\n" + instructions + "\n" + compact_contract() + "\n"
+    guidance = []
+    if history_in_user:
+        guidance.append(AGENT_HISTORY)
+        if arm != "D0":
+            guidance.append(STATE_IN_ONE_REPLY)
+    if clarify_commitment:
+        guidance.append(MANAGEMENT_COMMITMENT)
+    if guidance:
+        task = task.replace("## 输出\n", "\n\n" + "\n\n".join(guidance) + "\n\n## 输出\n", 1)
     return task + "\n## Decision Strategy\n\n" + strategy + "\n## Guideline Context\n\n" + GUIDELINES
 
 

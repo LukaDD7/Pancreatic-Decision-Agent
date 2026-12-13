@@ -59,10 +59,15 @@ class Case:
     scope: dict
     system: str
     bytes_sha256: str
+    segment_starts: tuple = ()
 
     @property
     def order(self):
         return tuple(turn["cp"] for turn in self.turns)
+
+    def segment_start(self, position):
+        return next((index for index in range(position, 0, -1)
+                     if index in self.segment_starts or self.turns[index].get("reset")), 0)
 
 
 @contextmanager

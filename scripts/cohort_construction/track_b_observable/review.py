@@ -14,7 +14,9 @@ from ..explicit_state_pairwise_evolution.review import (
 from ..explicit_state_pairwise_evolution.review import (
     swap_labels as swap_v03_labels,
 )
-from ..natural_decision_probe.runner import _checked_attempt, completion
+from pancreatic_agent.episode_construction.runtime import digest
+
+from ..natural_decision_probe.runner import _checked_attempt, _replace_receipt, completion
 from ..pairwise_evolution_pilot.comparison import mapping, mask
 from ..pairwise_evolution_pilot.execution import freeze_file, response_json, write_text
 from .contracts import GUIDELINES, HERE, V03_PROMPTS, Text, Wire, compact
@@ -87,10 +89,36 @@ def review_system(role):
     return base + "\n" + additions + "\n" + SOURCES_GUIDE + "\n\n## Guideline Context\n\n" + GUIDELINES
 
 
-def invoke(role, data, folder, out, gateway, roles, *, model=None, single=False):
-    model = model or roles[role]
+def configured_review_system(role, gateway, audit_task=None):
     system = review_system(role)
-    write_text(out / "freeze" / f"{role}.system.txt", system)
+    commitment = gateway.prompts.get("track-b-commitment", "")
+    if audit_task is not None:
+        system = audit_task + "\n\n" + GUIDELINES
+    if commitment and role in {"comparator", "verifier", "evaluator", "opportunity", "mechanism"}:
+        system += "\n\n" + commitment
+    if commitment and role in {"opportunity", "mechanism"}:
+        system += ("\n\n原条件是否满足要核对当时的检查、结果或实施记录。会诊建议或择期计划表达临床团队意向，"
+                   "不能证明待取病理或待核分期已经取得。区分条件满足和有依据地修订条件。"
+                   "候选缺少某个状态字段表示首答没有可用表达，显式空列表另作观察。"
+                   "如果空列表或泛泛表述遗漏了会改变管理的重要事实或未知，请在现有理由中指出。")
+    return system
+
+
+def store_review(path, result, gateway):
+    if "track-b-commitment" in gateway.prompts and path.is_file():
+        previous = load(path)
+        if previous != result:
+            freeze_file(path.with_name(f"{path.stem}-before-{digest(previous)[:16]}.json"), previous)
+            _replace_receipt(path, result)
+        return
+    freeze_file(path, result)
+
+
+def invoke(role, data, folder, out, gateway, roles, *, model=None, single=False, audit_task=None):
+    model = model or roles[role]
+    system = configured_review_system(role, gateway, audit_task)
+    suffix = "-independent-audit" if audit_task is not None else ""
+    write_text(out / "freeze" / f"{role}{suffix}.system.txt", system)
     messages = [{"role": "system", "content": system}, {"role": "user", "content": compact(data)}]
     route = gateway.routes[model]
     compatible = messages
@@ -293,7 +321,7 @@ def comparator(timeline, runs, repeat, out, gateway, roles, seed):
             findings.append({"id": ref, **item})
     result = {"patient": timeline.case.patient, "repeat": repeat, "labels": labels, "call": response,
               "status": "COMPLETE" if isinstance(output, list) else "COMPARISON_UNAVAILABLE", "findings": findings}
-    freeze_file(folder / "comparison.json", result)
+    store_review(folder / "comparison.json", result, gateway)
     return result
 
 
@@ -331,7 +359,7 @@ def verify_orientation(timeline, runs, comparison, item, direction, out, gateway
     item_review = repair_item("verifier", Verification, called["raw"], cp, timeline, data,
                               folder / "repair", out, gateway, roles)
     result = {"call": called, **item_review}
-    freeze_file(folder / "verification.json", result)
+    store_review(folder / "verification.json", result, gateway)
     return result
 
 
@@ -381,5 +409,5 @@ def evaluation(timeline, cp, candidates, labels, folder, out, gateway, roles, *,
                 result["evidence_support"] = ("REVIEWER_FACT_WITH_LOCATOR" if any(
                     ref["status"] == "BOUND" for ref in item["binding"]) else "REVIEWER_FACT_WITHOUT_LOCATOR")
     result["usable"] = result["evidence_support"] != "UNDETERMINED" and result["preference"] is not None
-    freeze_file(folder / "evaluation.json", result)
+    store_review(folder / "evaluation.json", result, gateway)
     return result

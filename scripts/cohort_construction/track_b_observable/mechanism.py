@@ -7,7 +7,7 @@ from pydantic import Field
 
 from ..pairwise_evolution_pilot.execution import freeze_file
 from .contracts import Text, Wire
-from .review import invoke, repair_item, review_view
+from .review import invoke, repair_item, review_view, store_review
 
 Phenomenon = Literal["PREMATURE_ADVANCE", "UNNECESSARY_WAIT", "FAILURE_TO_REVISE", "UNNECESSARY_ESCALATION"]
 Change = Literal["NEW", "CHANGED", "RESOLVED", "UNCHANGED", "CONFLICT", "UNCERTAIN", "NO_PREDECESSOR"]
@@ -155,7 +155,7 @@ def at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
               "exclusions": checked["raw"].get("exclusions") if checked["raw"] else None,
               "status": "COMPLETE" if checked["raw"] and isinstance(checked["raw"].get("findings"), list)
               else checked["status"] if checked["status"] != "COMPLETE" else "FORMAT_INCOMPLETE"}
-    freeze_file(folder / "mechanism.json", result)
+    store_review(folder / "mechanism.json", result, gateway)
     return result
 
 
@@ -193,14 +193,15 @@ def replay_at(timeline, cp, candidates, labels, target, folder, out, gateway, ro
     return result
 
 
-def link_events(patient, events, out, gateway, roles):
+def link_events(patient, events, out, gateway, roles, *, include_opportunities=False):
     """A semantic grouping for patient-level first events, separate from event verification."""
     folder = out / "issue-linking" / patient
     items = {f"N{i}": {"时点": event["cp"], "现象": event["phenomenon"], "问题": event["issue"],
                       "依据": event["supporting_fact"], "行为": event["action_response"]}
              for i, event in enumerate(events, 1)}
     if not items:
-        return {"status": "NO_SUPPORTED_EVENTS", "groups": [], "items": {}}
+        return {"status": "NO_ELIGIBLE_ITEMS" if include_opportunities else "NO_SUPPORTED_EVENTS",
+                "groups": [], "items": {}}
     value = invoke("issue-linking", {"observations": items}, folder / "call", out, gateway, roles)
     groups = value["raw"].get("groups", []) if value["raw"] else []
     if (not isinstance(groups, list) or not all(
@@ -209,5 +210,7 @@ def link_events(patient, events, out, gateway, roles):
             or sorted(ref for group in groups for ref in group) != sorted(items)):
         groups = []
     result = {"status": "LINKED" if groups else "UNRESOLVED", "groups": groups, "items": items, "response": value}
-    freeze_file(folder / "linkage.json", result)
+    if include_opportunities:
+        result["members"] = dict(zip(items, events, strict=True))
+    store_review(folder / "linkage.json", result, gateway)
     return result

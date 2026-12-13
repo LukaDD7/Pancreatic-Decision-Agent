@@ -54,3 +54,23 @@ python -m pytest -q \
 ```
 
 完整 PI 指令、真实病例、逐项模型原件、局部修订、阶段索引、哈希回执与中文报告保存在私有目录。讨论包使用病例研究短号和相对时间，附内部 SHA-256 清单。旧版回执只用于离线工程反事实。两个开发病例内的重放评价可观察行为与波动。
+
+## Track B v0.4.1
+
+使用独立的 `pdac/track-b-v041-feedback-validity` 工作树。旧 v0.4 的输入、输出、策略及回放仍用原目录。v0.4.1 在冻结临床 User 原文、顺序及许可范围下，将历史管理建议放入单独的上下文。D2 承接最近时点的首答 E/U，D1 的既往状态为空。可用管理字段、原生状态、确定性投影和单次局部修订分别保存。管理表达冲突交由共同管理和机制评审按实际行动解释。
+
+```bash
+python -m scripts.cohort_construction.track_b_observable.v041 --stage inventory
+python -m scripts.cohort_construction.track_b_observable.v041 --stage diagnose --workers 16
+python -m scripts.cohort_construction.track_b_observable.v041 --stage anchors --workers 28
+python -m scripts.cohort_construction.track_b_observable.v041 --stage expand --workers 28
+python -m scripts.cohort_construction.track_b_observable.v041_reporting
+```
+
+`anchors` 在同一入口执行领跑、全部三臂、共同管理、纵向评价、跨模型核验和遮蔽复判。`solve`、`review` 与 `audit` 可分别接续。历史 Evolver 及回放只读复核。发现、双向核验、独立复判、提案证据和行为表现按归因顺序留账。
+
+`--old` 切换 v0.4 私有回执根路径，`--output` 指向本工作树 `private/` 内的输出根。增量执行沿用同一命令和输出根。`--track-a` 可指向 Track A 的私有运行根，`--track-a-verifier` 可指定含 Track A 离线核验入口的工作树。程序依据正式批次与授权来源接收首个可消费交付，逐段核对冻结文件及各 User 前缀。必要时从 Track B 私有临时目录运行上游离线核验器。它使用本地传输桩。试验版本提交并锁定后接续新增。原两例重建件仅供离线接口核对。分段重置止于已有明确的来源限制，前段的证据及管理记录均留在前段。
+
+### 定向回归
+
+在上列 82 项的命令中加入 `scripts/cohort_construction/track_b_observable/test_v041.py`。新增覆盖历史身份、角色与内容、前驱局部错误、补录隔离、首点同配置、承诺语义、评审盲态、计划与实际结果、重复问题归组、扩样许可及故障接续。

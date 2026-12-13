@@ -18,6 +18,7 @@ from .review import (
     evaluation,
     review_system,
     shared_scope,
+    store_review,
     verify_orientation,
 )
 from .solver import Job, inspect_run, trajectory
@@ -25,10 +26,10 @@ from .solver import Job, inspect_run, trajectory
 PAIRS = (("D0", "D1"), ("D1", "D2"))
 
 
-def main_runs(out, cases, gateway):
+def main_runs(out, cases, gateway, *, history_in_user=False, arms=ARMS):
     rows = {}
-    for patient, model, arm, repeat in product(cases, MODELS, ARMS, REPEATS):
-        job = Job(patient, model, arm, repeat)
+    for patient, model, arm, repeat in product(cases, MODELS, arms, REPEATS):
+        job = Job(patient, model, arm, repeat, history_in_user=history_in_user)
         path = out / job.key / "trajectory.json"
         if not path.is_file():
             continue
@@ -36,7 +37,7 @@ def main_runs(out, cases, gateway):
         case = cases[patient]
         require(value["identity"] == job.key and [row["cp"] for row in value["checkpoints"]] == list(case.order)
                 and value["strategy_sha256"] == text_hash(BASE_STRATEGY), "SOLVER_INPUT_IDENTITY")
-        system = solver_system(case.system, arm)
+        system = solver_system(case.system, arm, history_in_user=history_in_user, clarify_commitment=history_in_user)
         require(value["system_sha256"] == text_hash(system), "SOLVER_INPUT_SYSTEM")
         inspect_run(case, job, path.parent, system, gateway.routes[model], value["checkpoints"])
         rows[patient, model, arm, repeat] = value
@@ -51,26 +52,29 @@ def arm_cases(runs, patient, model, repeat, arms):
     return {arm: by_checkpoint(runs.get((patient, model, arm, repeat), {})) for arm in arms}
 
 
-def independent_review(out, timelines, runs, gateway, roles, seed, workers):
+def independent_review(out, timelines, runs, gateway, roles, seed, workers, *, pairs=PAIRS,
+                       mechanism_arms=("D1", "D2"), link_opportunities=False):
     task = {}
     for patient, model, repeat in product(timelines, MODELS, REPEATS):
         timeline = timelines[patient]
         for cp in timeline.order:
-            for left, right in PAIRS:
+            for left, right in pairs:
                 arms = (left, right)
                 key = f"{patient}/{model}/r{repeat}/{left}-vs-{right}/{cp}"
                 task["common", key] = (timeline, cp, arm_cases(runs, patient, model, repeat, arms), arms)
             key = f"{patient}/{model}/r{repeat}/{cp}"
-            arms = ("D1", "D2")
-            task["mechanism", key] = (timeline, cp, arm_cases(runs, patient, model, repeat, arms), arms)
+            task["mechanism", key] = (timeline, cp, arm_cases(runs, patient, model, repeat, mechanism_arms),
+                                      mechanism_arms)
 
     def run(job):
         kind, key = job
         timeline, cp, trajectories, arms = task[job]
-        labels = mapping(seed, f"{kind}/{key}", *arms)
+        labels = mapping(seed, f"{kind}/{key}", *arms) if len(arms) == 2 else {"A": arms[0]}
         folder = out / kind / key
-        if not all(cp in result for result in trajectories.values()):
+        available = {label: arm for label, arm in labels.items() if cp in trajectories[arm]}
+        if not available or available != labels and (kind == "common" or not link_opportunities):
             return {"cp": cp, "status": "CANDIDATE_UNAVAILABLE", "labels": labels}
+        labels = available
         if kind == "common":
             return evaluation(timeline, cp, {arm: value[cp] for arm, value in trajectories.items()}, labels,
                               folder, out, gateway, roles)
@@ -87,27 +91,56 @@ def independent_review(out, timelines, runs, gateway, roles, seed, workers):
     print(f"Independent review jobs accounted for: {len(outputs)}/{len(task)}", flush=True)
     events = {}
     for (kind, key), result in sorted(outputs.items()):
-        if kind != "mechanism":
+        if kind != "mechanism" or "findings" not in result:
             continue
-        patient = key.split("/")[0]
-        for item in result.get("findings", []):
-            if item["availability"] in GOOD and item["value"]["event"] == "SUPPORTED":
-                events.setdefault(patient, []).append({"cp": result["cp"], **item["value"]})
+        patient, model, repeat, cp = key.split("/")
+        for item in result["findings"]:
+            value = item.get("value") or {}
+            supported = value.get("event") == "SUPPORTED"
+            if item["availability"] in GOOD and (supported or link_opportunities
+                                                   and value["opportunity"] != "NO"):
+                scope = {"cp": cp, "model": model, "repeat": repeat,
+                         "arm": result["labels"][value["candidate"]]} if link_opportunities else {"cp": cp}
+                events.setdefault(patient, []).append({**scope, **value})
+        if link_opportunities:
+            for item in result["unresolved_opportunities"]:
+                original = result["confirmed_opportunities"][item["opportunity_ref"]]
+                events.setdefault(patient, []).append({**item, "cp": cp, "model": model, "repeat": repeat,
+                    "arm": result["labels"][item["candidate"]], "event": "UNREVIEWED",
+                    "supporting_fact": original["supporting_fact"], "action_response": "本次行为缺少可用评审。"})
     def link(patient):
         order = timelines[patient].order
         ordered = sorted(events.get(patient, []), key=lambda row: order.index(row["cp"]))
-        return link_events(patient, ordered, out, gateway, roles)
+        return link_events(patient, ordered, out, gateway, roles, include_opportunities=link_opportunities)
 
     linked = parallel(list(timelines), link, workers)
-    _replace_receipt(out / "issue-linking-index.json", {
-        patient: {"status": result["status"], "supports": len(result.get("items", [])),
-                  "group_count": len(result.get("groups", [])),
-                  "first_occurrence": [{"phenomenon": result["items"][group[0]]["现象"],
-                                        "cp": min((result["items"][ref]["时点"] for ref in group),
-                                                  key=timelines[patient].order.index)}
-                                       for group in result.get("groups", [])]}
-        for patient, result in linked.items()
-    })
+
+    def group_summary(patient, result):
+        items = result.get("items", {})
+        members = result.get("members", {})
+        groups = result.get("groups", [])
+        supports = set(items) if not link_opportunities else {ref for ref, item in members.items()
+                                                              if item["event"] == "SUPPORTED"}
+        supported = [[ref for ref in group if ref in supports] for group in groups]
+        supported = [group for group in supported if group]
+        first = [{"phenomenon": items[group[0]]["现象"],
+                  "cp": min((items[ref]["时点"] for ref in group), key=timelines[patient].order.index)}
+                 for group in supported]
+        summary = {"status": result["status"], "supports": len(supports), "group_count": len(groups),
+                   "first_occurrence": first}
+        if link_opportunities:
+            summary["problems"] = [
+                {"phenomenon": items[group[0]]["现象"],
+                 "observations": len({(members[ref]["model"], members[ref]["repeat"], members[ref]["arm"],
+                                       members[ref]["cp"]) for ref in group}),
+                 "opportunity_yes": any(members[ref]["opportunity"] == "YES" for ref in group),
+                 "observed_supported": any(ref in supports for ref in group)}
+                for group in groups
+            ]
+        return summary
+
+    _replace_receipt(out / "issue-linking-index.json",
+                     {patient: group_summary(patient, result) for patient, result in linked.items()})
     return outputs
 
 
@@ -149,12 +182,12 @@ def learning_comparisons(out, timelines, d2, gateway, roles, seed, workers):
             result = {"id": item["id"], "passed": False, "status": item["availability"], "shared_scope": None}
         patient, repeat, ref = identity
         verified[identity] = result
-        freeze_file(out / "verification" / patient / f"r{repeat}" / ref / "combined.json", result)
+        store_review(out / "verification" / patient / f"r{repeat}" / ref / "combined.json", result, gateway)
     _replace_receipt(index, {
-        "planned_pairs": 4, "comparisons": [
+        "planned_pairs": len(timelines) * len(REPEATS), "comparisons": [
             {"patient": patient, "repeat": repeat, "status": comparisons.get((patient, repeat), {}).get(
                 "status", "CANDIDATE_UNAVAILABLE")}
-            for patient, repeat in product(CASES, REPEATS)
+            for patient, repeat in product(timelines, REPEATS)
         ],
         "findings": [{"patient": patient, "repeat": repeat, "id": ref,
                       "initial_availability": items[patient, repeat, ref]["availability"],
