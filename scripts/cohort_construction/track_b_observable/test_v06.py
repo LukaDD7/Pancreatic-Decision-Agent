@@ -404,6 +404,40 @@ def test_v06_route_lock_accepts_only_execution_commits_recorded_in_plan_history(
     assert "unrecorded" not in recorded_execution_commits(frozen)
 
 
+def test_v06_evolver_prompt_matches_the_runtime_proposal_contract():
+    from .evolution import Proposal
+    from .review import review_system
+    from .v06 import needs_proposal_contract_retry
+
+    system = review_system("evolver", version="v06")
+    assert '"observed_behavior"' in system
+    assert '"supporting_material"' in system
+    assert '"applicable_when"' in system
+    assert '"proposed_strategy"' in system
+    assert "提出一项最有研究和迁移价值的策略修改" not in system
+    assert needs_proposal_contract_retry("FORMAT_INVALID", "old-system", "new-system")
+    assert not needs_proposal_contract_retry("FORMAT_INVALID", "new-system", "new-system")
+    assert not needs_proposal_contract_retry("NO_UPDATE", "old-system", "new-system")
+
+    proposal = Proposal.model_validate({
+        "analysis": {
+            "observed_behavior": "合成观察",
+            "learning_opportunity": "合成机会",
+            "mechanism_hypothesis": "合成假设",
+            "supporting_material": ["T02-R1/CP01"],
+            "uncertainty": "合成未知",
+        },
+        "strategy_update": {
+            "applicable_when": "合成条件",
+            "instruction": "合成经验",
+            "expected_behavior": "合成行为",
+            "potential_regression": "合成风险",
+        },
+        "proposed_strategy": "合成通用策略",
+    })
+    assert proposal.proposed_strategy == "合成通用策略"
+
+
 def test_v06_frozen_v05_recount_reproduces_45_pairs_and_7_1_mode_changes(out):
     if not (DEFAULT_PREVIOUS / "batch/anchors/freeze/experiment.json").is_file():
         pytest.skip("frozen v0.5 private handoff is unavailable in this environment")

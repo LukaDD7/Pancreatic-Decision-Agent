@@ -22,7 +22,7 @@ from .evidence import Timeline
 from .evolution import GROUPS, freeze_strategy
 from .inputs import Case, load, require, snapshot, text_hash
 from .mechanism import GOOD, Summary, DirectBehavior, direct_at_point, link_events
-from .review import evaluation, mapping, comparator, verify_orientation, shared_scope
+from .review import evaluation, mapping, comparator, review_system, verify_orientation, shared_scope
 from .solver import Job, trajectory
 from .study import by_checkpoint, learning_comparisons
 from .v05 import derive, disk_case
@@ -499,10 +499,12 @@ def prepare_comparisons(out, cases, runs, routes, roles, seed, workers):
     return timelines, comparisons, verified
 
 
-def propose_folds(out, cases, runs, timelines, comparisons, verified, routes, roles, seed):
+def propose_folds(out, cases, runs, timelines, comparisons, verified, routes, roles, seed,
+                  *, repair_groups=None, proposal_namespace=None):
     results = {}
     with Gateway(routes, {"track-b-v05": "0.5", "track-b-v06": "0.6"}) as gateway:
         for fold, assignment in FOLDS.items():
+            selected_groups = GROUPS if repair_groups is None else repair_groups.get(fold, ())
             learners = assignment["learning"]
             learning_timelines = {patient: timelines[patient] for patient in learners}
             learning_runs = {(patient, model, repeat): runs[patient, model, "D2", repeat]
@@ -512,7 +514,9 @@ def propose_folds(out, cases, runs, timelines, comparisons, verified, routes, ro
             for patient, timeline in learning_timelines.items():
                 require(patient in learners and patient not in assignment["held_out"], "V06_FOLD_LEAKAGE")
             prefix = Path("folds") / fold
-            for group in GROUPS:
+            if proposal_namespace:
+                prefix /= proposal_namespace
+            for group in selected_groups:
                 result = freeze_strategy(group, learning_timelines, learning_runs,
                                          learning_comparisons_rows, learning_verified_rows,
                                          out, gateway, roles, DEEPSEEK, KIMI,
@@ -521,15 +525,27 @@ def propose_folds(out, cases, runs, timelines, comparisons, verified, routes, ro
                 recorded = {"fold": fold, "group": group, **result,
                             "learning_patients": list(learners),
                             "held_out_patients": list(assignment["held_out"]),
-                            "patient_intersection": sorted(set(learners) & set(assignment["held_out"]))}
+                            "patient_intersection": sorted(set(learners) & set(assignment["held_out"])),
+                            "proposal_system_sha256": result.get("response", {}).get("system_sha256"),
+                            "proposal_namespace": proposal_namespace}
                 require(not recorded["patient_intersection"], "V06_PROPOSAL_HOLDOUT_EXPOSURE")
                 results[fold, group] = recorded
                 print(f"fold {fold} {group}: {result['status']} deployed={result['deployed']}", flush=True)
                 record_status(out, completed=[f"折 {fold} 的 {group} 提案及部署核对已落盘。"],
                               running=["剩余折内提案及留出回放。"],
                               next_step="继续按预设折顺序生成提案，不查看留出表现。")
-    freeze_file(out / "folds/strategy-index.json", [results[key] for key in results])
+    if repair_groups is None:
+        freeze_file(out / "folds/strategy-index.json", [results[key] for key in results])
     return results
+
+
+def needs_proposal_contract_retry(previous_status, previous_system_sha256, current_system_sha256):
+    return (previous_status == "FORMAT_INVALID" and bool(previous_system_sha256)
+            and previous_system_sha256 != current_system_sha256)
+
+
+def proposal_system_sha256():
+    return text_hash(review_system("evolver", natural=True, version="v06"))
 
 
 def independent_segment_packets(timeline):
@@ -786,7 +802,44 @@ def main():
             timelines, comparisons, verified = recover_comparisons(out, cases)
         if args.stage in {"strategies", "all"}:
             if (out / "folds/strategy-index.json").is_file():
-                strategies = {(row["fold"], row["group"]): row for row in load(out / "folds/strategy-index.json")}
+                index_path = out / "folds/strategy-index.json"
+                index = load(index_path)
+                repair_groups = {}
+                current_system_hash = proposal_system_sha256()
+                for row in index:
+                    key = row["fold"], row["group"]
+                    strategy_path = out / "folds" / row["fold"] / "strategies" / row["group"] / "strategy.json"
+                    if not strategy_path.is_file():
+                        continue
+                    prior = load(strategy_path)
+                    previous_system_hash = prior.get("response", {}).get("system_sha256")
+                    if needs_proposal_contract_retry(row.get("status"), previous_system_hash,
+                                                     current_system_hash):
+                        repair_groups.setdefault(row["fold"], []).append(row["group"])
+                if repair_groups:
+                    backup = out / "engineering/strategy-index-before-proposal-contract-fix.json"
+                    if not backup.is_file():
+                        freeze_file(backup, index)
+                    repaired = propose_folds(
+                        out, cases, runs, timelines, comparisons, verified, routes, roles, seed,
+                        repair_groups=repair_groups, proposal_namespace="proposal-contract-v2")
+                    merged = {(row["fold"], row["group"]): row for row in index}
+                    for key, row in repaired.items():
+                        prior = merged[key]
+                        row["technical_retry"] = {
+                            "reason": "prior proposal was structurally invalid under the frozen runtime schema",
+                            "prior_status": prior.get("status"),
+                            "prior_system_sha256": load(
+                                out / "folds" / key[0] / "strategies" / key[1] / "strategy.json"
+                            ).get("response", {}).get("system_sha256"),
+                            "new_system_sha256": current_system_hash,
+                            "prior_response_retained_under_original_namespace": True,
+                        }
+                        merged[key] = row
+                    ordered = [merged[row["fold"], row["group"]] for row in index]
+                    _replace_receipt(index_path, ordered)
+                    index = ordered
+                strategies = {(row["fold"], row["group"]): row for row in index}
             else:
                 strategies = propose_folds(out, cases, runs, timelines, comparisons, verified,
                                            routes, roles, seed)

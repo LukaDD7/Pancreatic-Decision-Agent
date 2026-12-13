@@ -6,4 +6,27 @@
 
 每次最多修订三条简短通用经验，也可不更新。若现有材料不支持可靠变化，`strategy_update` 与 `proposed_strategy` 都返回 null。若更新，`proposed_strategy` 必须是从同一基础策略起步后的完整策略正文，更新内容不超过三条，并保留基础任务、Mode、行动定义、输出契约、指南及资料可见范围。
 
-返回既定 Proposal JSON 契约。`analysis` 仅记录观察、学习机会、待检验机制、当前请求中实际存在的依据及未定事项。`supporting_material` 只引用请求中实际给出的轨迹、时点或双向核验短号。不得把分析字段中的例子复制到部署策略。
+返回以下 JSON 对象。字段名和嵌套结构必须照此填写。
+
+```json
+{
+  "analysis": {
+    "observed_behavior": "原始轨迹中观察到的行为",
+    "learning_opportunity": "有依据的具体改进机会或不更新理由",
+    "mechanism_hypothesis": "尚待后续回放检验的机制假设",
+    "supporting_material": ["请求中实际提供的轨迹、时点或双向核验短号"],
+    "uncertainty": "仍未解决的不确定性"
+  },
+  "strategy_update": {
+    "applicable_when": "通用适用条件",
+    "instruction": "不超过三条简短通用经验",
+    "expected_behavior": "预期改变的可观察行为",
+    "potential_regression": "可能出现的退化"
+  },
+  "proposed_strategy": "完整、可供后续回放的通用策略正文"
+}
+```
+
+不更新时仍返回 `analysis` 对象，并将 `strategy_update` 和 `proposed_strategy` 都设为 `null`。不得把 `supporting_material` 放在 `analysis` 以外，也不得用 `strategy_update` 直接替代完整策略正文。
+
+`analysis.supporting_material` 只引用请求中实际给出的轨迹、时点或双向核验短号。不得把分析字段中的例子复制到部署策略。

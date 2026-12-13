@@ -99,7 +99,9 @@ def review_system(role, *, natural=False, version=None):
     if role in {"comparator", "evaluator", "verifier"}:
         markers = {"comparator": "返回一个 JSON 对象。", "evaluator": "focus 指定", "verifier": "返回一个 JSON 对象。"}
         base = base.partition(markers[role])[0]
-    if original == "mechanism":
+    if version == "v06" and role == "evolver":
+        base = ""
+    elif original == "mechanism":
         base = ""
     if original == "evolver":
         base = base.partition("返回一个 JSON 对象。")[0]
