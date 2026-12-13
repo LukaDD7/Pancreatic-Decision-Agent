@@ -12,7 +12,7 @@ import re
 from xml.etree import ElementTree
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from ..natural_decision_probe.runner import private_path
+from ..natural_decision_probe.runner import PRIVATE, private_path
 from ..p2_checkpoint_harness.stages.privacy import deidentify_text
 from ..pairwise_evolution_pilot.execution import cost_rows
 from .audit import audit
@@ -381,10 +381,29 @@ def generate(out):
         wall = (max(end for _, end in window) - min(start for start, _ in window)).total_seconds()
         lines.extend([f"首个主要请求发出至最后一个已记录响应的实际跨度约 {wall / 60:.1f} 分钟，包括各阶段之间的空档。", ""])
     lines.extend(["耗时为并发请求分别计时后相加。provider 未提供可统一核验的硬件用量时，计算量以输入/输出 token 和实际请求耗时报告。", "",
-                  *table(["模型", "temperature", "Thinking", "max_tokens", "响应接口"], [[
-                      model, route["parameters"]["temperature"], route["parameters"].get("thinking", "未传"),
+                  *table(["模型", "temperature", "Thinking / reasoning_effort", "max_tokens", "响应接口"], [[
+                      model, route["parameters"]["temperature"], route["parameters"].get("reasoning_effort", route["parameters"].get("thinking", "供应商默认")),
                       route["parameters"]["max_tokens"], route["parameters"]["response_format"]]
                       for model, route in plan["routes"].items()])])
+    recovery = read(out / "freeze/review-transport-recovery.json")
+    if recovery:
+        interrupted = out.with_name(recovery["original_run_directory"])
+        earlier = [row for row in cost_rows(interrupted) if row["attempt_path"].split("/")[0] in {"comparator", "diagnostics"}]
+        lines.extend([
+            "ES03-GW-001。初批 GLM 比较中，归档的 `thinking=disabled` 声明未生效。已记录的截断回执以 `finish_reason=length` 结束，JSON 内容未完整返回，推理占满 32,768 个输出 token。网关拒绝显式关闭推理并声明支持 `low`、`high`、`max`。无患者数据反事实请求以 `reasoning_effort=low` 返回预期 JSON。",
+            "",
+            f"保留的初批物理结果为 {recovery['original_comparator_physical_outcomes']}。初批比较及诊断合计 {len(earlier)} 次尝试，已报告输入 {sum(row['prompt_tokens'] or 0 for row in earlier):,} token，输出 {sum(row['completion_tokens'] or 0 for row in earlier):,} token。中断时未返回回执的用量未知。",
+            "",
+            "恢复时保留原 A/B 随机种子、同一模型家族、相同证据和 Prompt，核对后承接全部 24 条 Experiment A 轨迹。在任何策略生成和独立回放之前，用 `low` 配置重新运行六对比较。初批比较结果全部留档，本次 Evolver 接收恢复批次的已核验反馈。",
+            "",
+            "[路由修订回执](freeze/review-transport-recovery.json) · "
+            f"[中止的原批比较与无患者数据诊断](../{interrupted.name}/)", "",
+        ])
+    preflight = read(PRIVATE / "route-preflight-v03/qwen/response.json")
+    if preflight:
+        used = preflight.get("usage") or {}
+        lines.extend([f"Qwen 无患者预检 HTTP {preflight['http_status']}，耗时 {preflight['elapsed_seconds']} 秒。"
+                      f"输入 token {used.get('prompt_tokens', '未知')}，输出 token {used.get('completion_tokens', '未知')}。", ""])
     nrepairs = sum(bool(row.get("repair")) for runs in (a_runs, b_runs) for items in runs.values() for run in items.values() for row in run["checkpoints"])
     lines.extend([f"共触发 {nrepairs} 个 Solver 字段修复。每个主请求、原回复、异常和修复保存在对应 CP。运行缓存只复用同一路由、同一阶段和完全相同的请求载荷。", "",
                   "ES03-PRIV-001。源资料核对发现 SCALE-09 的 `资料 1`、`资料 19`、`资料 162` 有外院影像流水号。首见 CP01，后续许可证据中仍出现。冻结请求保留交付内容，讨论 ZIP 对外院流水号、临床团队姓名和可识别机构名再脱敏。此问题涉及标识符暴露，没有观察到它改变许可证据的时间范围。", "",

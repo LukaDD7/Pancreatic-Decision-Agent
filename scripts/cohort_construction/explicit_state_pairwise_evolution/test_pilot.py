@@ -13,7 +13,7 @@ from ..natural_decision_probe.evidence import NeedsReview
 from .__main__ import verify_solver_requests
 from .evolution import evolve, learning_input
 from .inputs import Case, PLAN, compact, materialize, read_manifest, solver_system
-from .review import Timeline, blind, compare, evaluate, verify
+from .review import Evaluation, Timeline, blind, compare, evaluate, invoke, verify
 from .solver import trajectory
 
 PATIENT = "SCALE-01"
@@ -78,6 +78,8 @@ class MockGateway:
     def send(self, route, payload):
         self.sent.append(payload)
         value = next(self.replies)
+        if isinstance(value, httpx.Response):
+            return value
         raw = value if isinstance(value, str) else compact(value)
         return httpx.Response(200, json={"model": route, "choices": [{"finish_reason": "stop", "message": {"content": raw}}]})
 
@@ -224,3 +226,15 @@ def test_es03_priv_001_discussion_redaction_preserves_clinical_measurements():
     assert "3.1cm" in exported and "112×10^9/L" in exported
     assert "X123456789" not in exported and "2000-01-04" not in exported
     assert "张某甲" not in exported and "主治医师查房" in exported
+
+
+def test_es03_gw_001_truncated_review_is_preserved_without_same_payload_regeneration(tmp_path, prompts, monkeypatch):
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    truncated = httpx.Response(200, json={"model": MODEL, "choices": [{"finish_reason": "length", "message": {"content": "{"}}]})
+    gateway = MockGateway([truncated])
+    folder = tmp_path / "review"
+    for _ in range(2):
+        result = invoke("evaluator", {}, folder, tmp_path, gateway, prompts, {"evaluator": MODEL}, Evaluation)
+        assert result["status"] == "ASSISTANT_TURN_INCOMPLETE"
+    assert len(gateway.sent) == 1
+    assert json.loads((folder / "response.json").read_bytes())["raw_assistant_text"] == "{"

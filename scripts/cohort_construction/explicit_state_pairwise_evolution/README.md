@@ -40,6 +40,7 @@ Qwen 预检只发送一个无患者数据的 JSON 请求。正式启动前固定
 | ES03-REVIEW-001 | 早期比较缺少对应时点的材料绑定或换序一致时，不能产生方向性反馈。`test_es03_review_001_independent_swap_and_future_binding` |
 | ES03-BLIND-001 | 评估 A0/A1 或策略回放时，额外 State、身份和未来材料会破坏盲态。`test_es03_blind_001_final_decision_only_at_licensed_time` |
 | ES03-EVOLVE-001 | 学习条件的原始轨迹可能不等量，空策略可能被当作独立干预。`test_es03_evolve_001_nested_inputs_and_null_strategy_reuses_baseline` |
+| ES03-GW-001 | 初批 GLM 路由忽略关闭推理请求并耗尽输出。换用证实可用的 `low`，保留截断回执并跳过相同载荷的无效再生成。`test_es03_gw_001_truncated_review_is_preserved_without_same_payload_regeneration` |
 | ES03-PRIV-001 | SCALE-09 许可证据含外院影像流水号，最早见 CP01。病例及生成文本在讨论包按同一规则再脱敏，研究回执保留冻结输入。`test_es03_priv_001_discussion_redaction_preserves_clinical_measurements` |
 
 ```bash
