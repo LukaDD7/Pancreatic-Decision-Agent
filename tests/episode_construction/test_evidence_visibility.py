@@ -1219,3 +1219,37 @@ def test_track_a_repair_keeps_bound_siblings_after_page_read(tmp_path, monkeypat
     assert len(calls) == 2
     memory = (tmp_path / "memory/CP01.json").read_text()
     assert "继续原治疗。" in memory and "目标管理答案。" not in memory
+
+
+@pytest.mark.parametrize(("start", "end", "relation", "eligible"), [
+    (None, "2020-01-01 11:00:00", "BEFORE", True),
+    ("2020-01-01 11:00:00", "2020-01-03 11:00:00", "OVERLAP", True),
+    (None, "unknown", "UNKNOWN", False),
+    (None, "2020-01-03 11:00:00", "OVERLAP", True),
+])
+def test_track_a_semantic_delivery_span_describes_relation_without_a_new_gate(start, end, relation, eligible):
+    from pancreatic_agent.episode_construction.episode_materialization import episode_candidates
+
+    cp = checkpoint(end, window_start=start, anchor_type="RELATIVE_INTERVAL")
+    scope = ObservationScope.parse({"observation_id": "delivery-span", "start": "2020-01-02", "end": "2020-01-04"})
+    rows, order = episode_candidates(
+        scope, {"CP01": cp}, {"CP01": "verified"}, semantic={"CP01": {"predecessor_cp": None}},
+    )
+    row = rows["CP01"]
+    assert row["observation_relation"] == relation
+    assert order == (["CP01"] if eligible else [])
+    if not eligible:
+        assert row["reason"] == "CP_BOUNDARY_UNKNOWN"
+
+
+def test_track_a_low_cellularity_is_an_original_finding_with_a_report_clock():
+    finding = "标本细胞量少，未能明确诊断。"
+    pathology = record(
+        "sample", "病理 · 细胞学", f"[病理诊断]\n{finding}",
+        clock("SAMPLED", "2020-01-01 09:00:00"), clock("REPORTED", "2020-01-02 09:00:00"),
+    )
+    pool = pool_of(pathology)
+    early = CheckpointVisibility(checkpoint("2020-01-01T12:00:00"), pool).materialize([])[1]
+    final = CheckpointVisibility(checkpoint("2020-01-02T12:00:00"), pool).materialize([])[1]
+    assert not early["evidence"]
+    assert final["evidence"][0]["excerpts"] == [{"field": "病理诊断", "text": finding}]

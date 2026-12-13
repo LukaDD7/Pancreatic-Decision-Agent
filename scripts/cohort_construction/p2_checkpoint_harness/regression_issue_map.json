@@ -5,6 +5,48 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "EV-020",
+      "problem": "An unbound negative opened the repair to unrelated sources, and one successful mask satisfied a different unresolved negative. A page-read failure also removed bound sibling assertions before retry.",
+      "first_observed_stage": "visibility_repair_merge",
+      "root_cause_layer": "scope_and_effective_range_binding",
+      "implementation": "Limit repair edits to the failed operation and applicable source. Settle an exact negative only against its own effective range. Preserve bound sibling assertions during page review and keep the existing quarantine for unresolved restrictions.",
+      "positive_control": "A successful source reread retains the earlier bound mask and the legal sibling text.",
+      "negative_control": "An unrelated edit and another mask, including one in the same source group, cannot clear the failed restriction or release the affected text.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_track_a_repair_cannot_use_another_mask_as_proof",
+        "tests/episode_construction/test_evidence_visibility.py::test_track_a_repair_keeps_bound_siblings_after_page_read"
+      ]
+    },
+    {
+      "id": "EP12-E2E-002",
+      "problem": "An existing file could override the current freeze failure, partial handoff was rejected solely on the Visibility exit code, and the CLI printed COMPLETED for an unsuccessful E2E handoff.",
+      "root_cause_layer": "visibility_process_and_frozen_delivery_reconciliation",
+      "implementation": "Bind and read back the current Episode, Visibility status and frozen turns. Report expected, missing and locally affected checkpoints independently of the process and retain later eligible checkpoints.",
+      "positive_control": "The same downstream reader verifies complete delivery and usable partial delivery after an earlier checkpoint fails.",
+      "negative_control": "A stale file, empty episode or failed freeze contributes no deliverable turns.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_track_a_e2e_requires_verified_current_deliverable"
+      ]
+    },
+    {
+      "id": "EP12-SEGMENTS-001",
+      "status": "existing_behavior_verified",
+      "implementation": "Explicitly withdrawn text starts a new local dialogue governed by its own scope. The flattened order index cannot be passed to the single-scope reader.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_track_a_explicit_withdrawal_starts_a_new_local_dialogue",
+        "scripts/cohort_construction/natural_decision_probe/test_probe.py::test_nsd_cont_001_narrowing_keeps_history_but_bound_revocation_requires_environment_repair"
+      ]
+    },
+    {
+      "id": "EP12-DELIVERY-SPAN-001",
+      "status": "existing_behavior_verified",
+      "implementation": "The semantic E2E delivery span records the relation to delivered clocks without the legacy research-window veto. Unknown checkpoint time is still held. A delayed low-cellularity cytology report follows its own report clock.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_track_a_semantic_delivery_span_describes_relation_without_a_new_gate",
+        "tests/episode_construction/test_evidence_visibility.py::test_track_a_low_cellularity_is_an_original_finding_with_a_report_clock"
+      ]
+    },
+    {
       "id": "ESS-LEAK-001",
       "problem": "A document recorded before the cutoff could release the answer to the same decision by default when the Construction candidate did not cite it. A question or accumulated dialogue could also carry that answer.",
       "first_observed_stage": "SCALE-05_Snapshot_v2_frozen_users",

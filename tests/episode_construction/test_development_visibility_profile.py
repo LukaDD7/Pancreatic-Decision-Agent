@@ -1,6 +1,7 @@
 """Synthetic coverage for the V6 archive's independent visibility execution."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -912,8 +913,8 @@ def test_track_a_e2e_requires_verified_current_deliverable(
         state["agent"]["status"] = "COMPLETED_WITH_SELECTION_ISSUES"
         save_json(state_path, state)
         summary["checkpoints"]["CP01"]["agent"] = "COMPLETED_WITH_SELECTION_ISSUES"
-    if outcome in {"partial", "empty"}:
-        failed = {"CP03"} if outcome == "partial" else set(document["provisional_order"])
+    if outcome == "empty":
+        failed = set(document["provisional_order"])
         document["provisional_order"] = [cp for cp in document["provisional_order"] if cp not in failed]
         document["evidence_comparisons"] = []
         for cp in failed:
@@ -929,9 +930,18 @@ def test_track_a_e2e_requires_verified_current_deliverable(
     if outcome == "stale":
         save_json(archive / "frozen-user-inputs.json", {"turns": ["stale"]})
 
-    def run_visibility(_):
+    live = visibility_live.main
+
+    def run_visibility(args):
+        if outcome == "partial":
+            def review(_archive, visibility, *args, **kwargs):
+                if visibility.cp.label == "CP01":
+                    raise RuntimeError("Synthetic early Visibility failure")
+                return [], {}
+            monkeypatch.setattr(visibility_live, "run_agent", review)
+            return live(args)
         episode.parents[2].rename(visibility)
-        return int(outcome in {"partial", "empty"})
+        return int(outcome == "empty")
 
     monkeypatch.setattr(visibility_live, "main", run_visibility)
     complete = run_episode_live.complete_e2e(archive, PATIENT, "synthetic", options)
@@ -950,8 +960,78 @@ def test_track_a_e2e_requires_verified_current_deliverable(
     if complete:
         assert receipt["frozen_user_turn_count"] == (2 if outcome == "partial" else 3)
         assert receipt["expected_checkpoint_count"] == 3
-        assert receipt["missing_checkpoints"] == ({"CP03": "VISIBILITY_REVIEW_INCOMPLETE"}
+        assert receipt["missing_checkpoints"] == ({"CP01": "VISIBILITY_REVIEW_INCOMPLETE"}
                                                   if outcome == "partial" else {})
+        from scripts.cohort_construction.p2_checkpoint_harness.audit_track_a import verify
+        verified = verify(archive, tmp_path)
+        assert verified["decision_provider_calls"] == 0
+        if outcome == "partial":
+            assert verified["segments"][0]["order"] == ["CP02", "CP03"]
+            current_episode = json.loads(Path(receipt["episode"]).read_bytes())
+            assert current_episode["checkpoints"]["CP03"]["visibility_predecessor_cp"] is None
     if outcome == "stale":
         assert not visibility.exists()
         assert receipt["freeze_error"]["error"] == "E2E_OUTPUT_ALREADY_EXISTS"
+
+
+def test_track_a_explicit_withdrawal_starts_a_new_local_dialogue(semantic_episode, tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    _, archive, _ = semantic_episode
+    plain = ProviderObservation(status="SUCCESS", raw_content='{"final":{"assertions":[]}}')
+    restricted = ProviderObservation(status="SUCCESS", raw_content=json.dumps({
+        "final": {"assertions": [{
+            "operation": "UNAVAILABLE", "evidence": "S0001",
+            "supported_by": [{"source_handle": "S0001", "quote": "18"}],
+            "reason": "合成研究许可撤回。"
+        }]},
+    }))
+    adapter = FixtureAdapter([plain, plain, restricted])
+    monkeypatch.setattr(visibility_live, "OpenAISDKAdapter", lambda **kwargs: adapter)
+    visibility_output = tmp_path / "visibility-withdrawn"
+    assert visibility_live.main([
+        "--archive", str(archive), "--output", str(visibility_output), "--execute",
+        "--observation-scope", str(tmp_path / "observation.json"),
+    ]) == 0
+    run, = visibility_output.iterdir()
+    episode = run / "research/episode.json"
+    output = tmp_path / "frozen-user-inputs.json"
+    turns, scope = freeze_general_user_inputs(episode, archive, output, sha256(episode.read_bytes()).hexdigest())
+    frozen = json.loads(output.read_bytes())
+    assert [t["cp"] for t in turns] == ["CP02", "CP01", "CP03"]
+    assert scope is None
+    first, second = frozen["segments"]
+    assert [[t["cp"] for t in group["turns"]] for group in (first, second)] == [["CP02", "CP01"], ["CP03"]]
+    assert second["restart"]["first_affected_checkpoint"] == "CP01"
+    assert json.loads(first["turns"][-1]["user"])["history"]
+    assert not json.loads(second["turns"][0]["user"])["history"]
+    assert second["turns"][0]["source_index"] == {}
+    assert second["turns"][0]["episode_adjacent_from"] is None
+    with pytest.raises(NeedsReview, match="FROZEN_TURN_SCOPE_MISMATCH"):
+        runner._check_turns(frozen["turns"], first["scope"], sequential=True)
+
+    prompt = "合成决策提示"
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    monkeypatch.setattr(runner, "R1A_PROMPT_SHA256", sha256(prompt.encode()).hexdigest())
+    route = {"provider": "fixture", "endpoint": "https://fixture.invalid/completions",
+             "parameters": {"model": "fixture"}, "reported_model": "fixture"}
+    requests = []
+
+    def send(payload):
+        requests.append(payload["messages"])
+        return httpx.Response(200, json={"model": "fixture", "choices": [{
+            "finish_reason": "stop", "message": {"content": "合成传输回执"},
+        }]})
+
+    for i, group in enumerate((first, second), start=1):
+        start = len(requests)
+        result = runner.run_trajectory(
+            group["turns"], group["scope"], route, prompt, tmp_path / f"local-segment-{i}", send,
+        )
+        assert result["status"] == "COMPLETE"
+        for j, request in enumerate(requests[start:]):
+            users = [row["content"] for row in request if row["role"] == "user"]
+            assert users == [t["user"] for t in group["turns"][:j + 1]]
+    assert len(requests[-1]) == 2
+    assert "合成传输回执" not in requests[-1][-1]["content"]
+    assert "检验结果值" not in requests[-1][-1]["content"]

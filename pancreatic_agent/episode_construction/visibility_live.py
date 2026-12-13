@@ -744,16 +744,15 @@ def effective_masks(visibility, state):
             masks.update((visibility.pool.duplicate_keys[h], None) for h in entry["source_handles"])
     # Source-selection releases and exact masks both appear in the state audit.
     # Match only masks actually absent from the released source projection.
+    released = defaultdict(list)
     for spans in state["memory_projection"]["provenance"].values():
         for span in spans:
-            group = visibility.pool.duplicate_keys[span["source_handle"]]
-            masks = {
-                (key, interval) for key, interval in masks
-                if key != group or interval is not None and (
-                    span["end"] <= interval[0] or interval[1] <= span["start"]
-                )
-            }
-    return masks
+            released[visibility.pool.duplicate_keys[span["source_handle"]]].append((span["start"], span["end"]))
+    return {
+        (group, interval) for group, interval in masks
+        if not any(interval is None or start < interval[1] and interval[0] < end
+                   for start, end in released[group])
+    }
 
 
 def selection_validation_issues(state):
@@ -805,7 +804,7 @@ def merge_repair(visibility, state, proposed, issues):
             failed.setdefault(copies[handle], []).append(issue["operation"])
         if issue["operation"] == UNAVAILABLE and (target := mask_scope(visibility, issue.get("evidence"))):
             owed_masks.add(target)
-    rebuild_final = not state["assertions"] and all(issue["operation"] == "FINAL" for issue in issues)
+    rebuild_final = not state["assertions"] and any(issue["operation"] == "FINAL" for issue in issues)
     accepted = [
         receipt["assertion"] for receipt in state["assertions"]
         if receipt["application"] in {
