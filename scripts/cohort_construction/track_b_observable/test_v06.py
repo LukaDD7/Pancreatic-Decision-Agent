@@ -348,6 +348,46 @@ def test_v06_actual_model_check_uses_physical_attempt_and_reported_model(out):
     assert result["mismatches"][0]["requested_model"] == "kimi-k3.1-pro"
 
 
+def test_v06_longitudinal_grouping_uses_the_shared_validity_statuses(out, monkeypatch):
+    from . import v06
+
+    cases = {patient: case(patient) for patient in PATIENTS}
+    folder = out / "baseline-reviews/longitudinal/SCALE-05/deepseek-v4-pro-0813/r1/CP07"
+    freeze_file(folder / "mechanism.json", {"findings": [
+        {"availability": "INITIAL_VALID", "effective_event": "DEFECT_PRESENT",
+         "value": {"candidate": "A", "phenomenon": "FAILURE_TO_REVISE", "issue": "合成有效发现"}},
+        {"availability": "REPAIR_UNRESOLVED", "effective_event": "DEFECT_PRESENT",
+         "value": {"candidate": "B", "phenomenon": "UNNECESSARY_WAIT", "issue": "合成未解决发现"}},
+        {"availability": "ROLE_REPAIRED", "effective_event": "DEFECT_ABSENT",
+         "value": {"candidate": "A", "phenomenon": "PREMATURE_ADVANCE", "issue": "合成无缺陷发现"}},
+    ]})
+    captured = {}
+
+    class FakeGateway:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def collect(patient, events, *args, **kwargs):
+        captured[patient] = events
+        return {"status": "COMPLETE", "items": {str(i): row for i, row in enumerate(events)}, "groups": []}
+
+    monkeypatch.setattr(v06, "Gateway", FakeGateway)
+    monkeypatch.setattr(v06, "link_events", collect)
+
+    v06.group_longitudinal_findings(out, cases, {}, {})
+
+    assert [row["issue"] for row in captured["SCALE-05"]] == ["合成有效发现"]
+    assert all(not events for patient, events in captured.items() if patient != "SCALE-05")
+    index = json.loads((out / "issue-linking-index.json").read_bytes())
+    assert index["patients"]["SCALE-05"]["items"] == 1
+
+
 def test_v06_frozen_v05_recount_reproduces_45_pairs_and_7_1_mode_changes(out):
     if not (DEFAULT_PREVIOUS / "batch/anchors/freeze/experiment.json").is_file():
         pytest.skip("frozen v0.5 private handoff is unavailable in this environment")

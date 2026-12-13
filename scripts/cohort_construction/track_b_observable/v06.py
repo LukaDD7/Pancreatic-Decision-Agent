@@ -21,7 +21,7 @@ from .contracts import BASE_STRATEGY, solver_system
 from .evidence import Timeline
 from .evolution import GROUPS, freeze_strategy
 from .inputs import Case, load, require, snapshot, text_hash
-from .mechanism import Summary, DirectBehavior, direct_at_point, link_events
+from .mechanism import GOOD, Summary, DirectBehavior, direct_at_point, link_events
 from .review import evaluation, mapping, comparator, verify_orientation, shared_scope
 from .solver import Job, trajectory
 from .study import by_checkpoint, learning_comparisons
@@ -448,8 +448,6 @@ def baseline_reviews(out, cases, previous, routes, roles, seed, workers):
 
 
 def group_longitudinal_findings(out, cases, routes, roles):
-    from .review import GOOD
-
     longitudinal_root = out / "baseline-reviews/longitudinal"
     grouped = {}
     for patient in PATIENTS:
