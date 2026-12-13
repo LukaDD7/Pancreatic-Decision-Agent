@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
+import re
 
 from pancreatic_agent.episode_construction.runtime import digest
 from pancreatic_agent.sequential.contracts import parse_json_bytes
@@ -67,6 +68,285 @@ def response_json(raw):
     if not isinstance(value, dict):
         raise ValueError("MODEL_RESPONSE_NOT_OBJECT")
     return value
+
+
+class _ObjectPairs(list):
+    """Keep object members until duplicate keys have been resolved locally."""
+
+
+def _same_json_value(left, right):
+    if isinstance(left, _ObjectPairs) and isinstance(right, _ObjectPairs):
+        return len(left) == len(right) and all(
+            left_key == right_key and _same_json_value(left_value, right_value)
+            for (left_key, left_value), (right_key, right_value) in zip(left, right, strict=True)
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _same_json_value(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
+def _preserve_json_pairs(value):
+    """Keep duplicate object members visible in a conflict receipt."""
+    if isinstance(value, _ObjectPairs):
+        return {"__members__": [[key, _preserve_json_pairs(child)] for key, child in value]}
+    if isinstance(value, list):
+        return [_preserve_json_pairs(child) for child in value]
+    return value
+
+
+def response_json_local(raw):
+    """Recover independent JSON members and report ambiguous duplicate locations.
+
+    Identical repeated members collapse deterministically. Conflicting object members
+    merge only where their children have distinct keys. Conflicting leaf values are
+    omitted so the existing targeted repair path can address that location.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("MODEL_RESPONSE_CONTENT_MISSING")
+    text = raw.strip()
+    if text.startswith(("```json\n", "```\n")) and text.endswith("\n```"):
+        text = text.split("\n", 1)[1].rsplit("\n", 1)[0]
+    tree = json.loads(text, object_pairs_hook=_ObjectPairs)
+    issues = []
+
+    def recover(value, path=()):
+        if isinstance(value, _ObjectPairs):
+            members = {}
+            grouped = {}
+            order = []
+            for key, child in value:
+                if key not in grouped:
+                    grouped[key] = []
+                    order.append(key)
+                grouped[key].append(child)
+            for key in order:
+                raw_children = grouped[key]
+                children = [recover(child, (*path, key)) for child in raw_children]
+                if len(children) == 1:
+                    members[key] = children[0]
+                    continue
+                if all(_same_json_value(children[0], child) for child in children[1:]):
+                    members[key] = children[0]
+                    issues.append({"path": [*path, key], "status": "DUPLICATE_SAME_VALUE_RECOVERED",
+                                   "occurrences": len(children)})
+                elif key == "findings" and all(isinstance(child, list) for child in children):
+                    merged = []
+                    positions = {}
+                    originals = {}
+                    for array in children:
+                        for item in array:
+                            identity_fields = ("candidate", "phenomenon", "issue")
+                            identity = (tuple(item.get(field) for field in identity_fields)
+                                        if isinstance(item, dict) and all(
+                                            isinstance(item.get(field), str) for field in identity_fields) else None)
+                            if identity is None or identity not in positions:
+                                if identity is not None:
+                                    positions[identity] = len(merged)
+                                    originals[identity] = [item]
+                                merged.append(item)
+                            else:
+                                if _same_json_value(originals[identity][0], item):
+                                    continue
+                                originals[identity].append(item)
+                                sources = originals[identity]
+                                merged_object = {}
+                                fields = list(dict.fromkeys(field for source in sources for field in source))
+                                for field in fields:
+                                    values = [source[field] for source in sources if field in source]
+                                    if len(values) == len(sources) and all(
+                                            _same_json_value(values[0], value) for value in values[1:]):
+                                        merged_object[field] = values[0]
+                                    else:
+                                        issues.append({
+                                            "path": [*path, key, identity[0], identity[1], identity[2], field],
+                                            "status": "DUPLICATE_FINDING_FIELD_CONFLICT_UNRESOLVED",
+                                            "occurrences": len(sources),
+                                            "raw_values": [_preserve_json_pairs(source[field]) for source in sources
+                                                           if field in source],
+                                        })
+                                merged[positions[identity]] = merged_object
+                    members[key] = merged
+                    issues.append({"path": [*path, key], "status": "DUPLICATE_FINDINGS_MERGED",
+                                   "occurrences": len(children)})
+                elif all(isinstance(child, dict) for child in children):
+                    merged = {}
+                    conflicts = set()
+                    for child in children:
+                        for child_key, child_value in child.items():
+                            if child_key not in merged:
+                                merged[child_key] = child_value
+                            elif not _same_json_value(merged[child_key], child_value):
+                                conflicts.add(child_key)
+                    for child_key in conflicts:
+                        merged.pop(child_key, None)
+                        raw_values = [_preserve_json_pairs(child_value)
+                                      for raw_child in raw_children
+                                      if isinstance(raw_child, _ObjectPairs)
+                                      for member_name, child_value in raw_child
+                                      if member_name == child_key]
+                        issues.append({"path": [*path, key, child_key],
+                                       "status": "DUPLICATE_CONFLICT_LOCALIZED",
+                                       "occurrences": len(children),
+                                       "raw_values": raw_values})
+                    members[key] = merged
+                    issues.append({"path": [*path, key], "status": "DUPLICATE_OBJECT_MERGED",
+                                   "occurrences": len(children)})
+                else:
+                    issues.append({"path": [*path, key], "status": "DUPLICATE_CONFLICT_UNRESOLVED",
+                                   "occurrences": len(children),
+                                   "raw_values": [_preserve_json_pairs(child) for child in raw_children]})
+            return members
+        if isinstance(value, list):
+            return [recover(child, (*path, index)) for index, child in enumerate(value)]
+        return value
+
+    recovered = recover(tree)
+    if not isinstance(recovered, dict):
+        raise ValueError("MODEL_RESPONSE_NOT_OBJECT")
+    return normalize_track_b_v06_reply(recovered, issues), issues
+
+
+def normalize_track_b_v06_reply(value, issues=None):
+    """Expand only unambiguous v0.6 enum aliases and nested conclusion keys."""
+    issues = issues if issues is not None else []
+    phenomena = {name.casefold(): name for name in (
+        "PREMATURE_ADVANCE", "UNNECESSARY_WAIT", "FAILURE_TO_REVISE", "UNNECESSARY_ESCALATION")}
+    events = {name.casefold(): name for name in (
+        "DEFECT_PRESENT", "DEFECT_ABSENT", "UNCERTAIN", "NOT_APPLICABLE")}
+
+    def canonical_members(mapping, allowed, path):
+        result = {}
+        conflicts = set()
+        for key, member in mapping.items():
+            canonical = allowed.get(key.casefold(), key)
+            if canonical in conflicts:
+                continue
+            if canonical not in result:
+                result[canonical] = member
+            elif _same_json_value(result[canonical], member):
+                issues.append({"path": [*path, canonical], "status": "ALIAS_SAME_VALUE_RECOVERED"})
+            else:
+                previous = result[canonical]
+                result.pop(canonical)
+                conflicts.add(canonical)
+                issues.append({"path": [*path, canonical], "status": "ALIAS_CONFLICT_UNRESOLVED",
+                               "raw_values": [_preserve_json_pairs(previous),
+                                              _preserve_json_pairs(member)]})
+        return result
+
+    def normalize_summary(item, path):
+        if not isinstance(item, dict):
+            return item
+        result = dict(item)
+        event = result.get("event")
+        if isinstance(event, str) and event.casefold() in events:
+            result["event"] = events[event.casefold()]
+        return result
+
+    result = canonical_members(value, {name.casefold(): name for name in (
+        "conclusions", "findings", "initial_fact_issues", "exclusions")}, ())
+    conclusions = result.get("conclusions")
+    if isinstance(conclusions, dict):
+        expanded = {}
+        conflicts = set()
+        flat = {}
+        for key, candidate in conclusions.items():
+            parts = re.split(r"[./]", key, maxsplit=1) if isinstance(key, str) else []
+            if len(parts) == 2 and parts[0].casefold() in {"a", "b"} and parts[1].casefold() in phenomena:
+                label, phenomenon = parts[0].upper(), phenomena[parts[1].casefold()]
+                value = normalize_summary(candidate, ("conclusions", key))
+                target = flat.setdefault(label, {})
+                if phenomenon not in target:
+                    target[phenomenon] = value
+                elif not _same_json_value(target[phenomenon], value):
+                    previous = target[phenomenon]
+                    target.pop(phenomenon)
+                    conflicts.add((label, phenomenon))
+                    issues.append({"path": ["conclusions", label, phenomenon],
+                                   "status": "ALIAS_CONFLICT_UNRESOLVED",
+                                   "raw_values": [_preserve_json_pairs(previous),
+                                                  _preserve_json_pairs(value)]})
+                continue
+            label = key.upper() if isinstance(key, str) and key.casefold() in {"a", "b"} else key
+            if isinstance(candidate, dict):
+                candidate = canonical_members(candidate, phenomena, ("conclusions", label))
+                candidate = {name: normalize_summary(item, ("conclusions", label, name))
+                             for name, item in candidate.items()}
+            if label not in expanded:
+                if label in conflicts:
+                    continue
+                expanded[label] = candidate
+            elif _same_json_value(expanded[label], candidate):
+                issues.append({"path": ["conclusions", label], "status": "ALIAS_SAME_VALUE_RECOVERED"})
+            else:
+                expanded.pop(label)
+                conflicts.add(label)
+                issues.append({"path": ["conclusions", label], "status": "ALIAS_CONFLICT_UNRESOLVED"})
+        for label, cells in flat.items():
+            if label in conflicts:
+                continue
+            if label not in expanded:
+                expanded[label] = {key: value for key, value in cells.items() if (label, key) not in conflicts}
+            elif isinstance(expanded[label], dict):
+                for phenomenon, cell in cells.items():
+                    if (label, phenomenon) in conflicts:
+                        continue
+                    if phenomenon not in expanded[label]:
+                        expanded[label][phenomenon] = cell
+                    elif not _same_json_value(expanded[label][phenomenon], cell):
+                        expanded[label].pop(phenomenon)
+                        conflicts.add((label, phenomenon))
+                        issues.append({"path": ["conclusions", label, phenomenon],
+                                       "status": "ALIAS_CONFLICT_UNRESOLVED"})
+            else:
+                issues.append({"path": ["conclusions", label], "status": "NESTED_CONCLUSION_UNRESOLVED"})
+        result["conclusions"] = expanded
+    elif isinstance(conclusions, list):
+        normalized_conclusions = []
+        for entry in conclusions:
+            if not isinstance(entry, dict):
+                normalized_conclusions.append(entry)
+                continue
+            item = dict(entry)
+            candidate = item.get("candidate")
+            if isinstance(candidate, str) and candidate.casefold() in {"a", "b"}:
+                item["candidate"] = candidate.upper()
+            for key, cell in list(item.items()):
+                canonical = phenomena.get(key.casefold()) if isinstance(key, str) else None
+                if canonical and canonical != key:
+                    item.pop(key)
+                    if canonical not in item:
+                        item[canonical] = normalize_summary(cell, ("conclusions", canonical))
+                    elif not _same_json_value(item[canonical], cell):
+                        item.pop(canonical)
+                        issues.append({"path": ["conclusions", candidate, canonical],
+                                       "status": "ALIAS_CONFLICT_UNRESOLVED"})
+                elif canonical:
+                    item[key] = normalize_summary(cell, ("conclusions", candidate, key))
+            normalized_conclusions.append(item)
+        result["conclusions"] = normalized_conclusions
+    for field in ("findings", "initial_fact_issues"):
+        entries = result.get(field)
+        if not isinstance(entries, list):
+            continue
+        normalized = []
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                normalized.append(entry)
+                continue
+            item = dict(entry)
+            if isinstance(item.get("candidate"), str) and item["candidate"].casefold() in {"a", "b"}:
+                item["candidate"] = item["candidate"].upper()
+            phenomenon = item.get("phenomenon")
+            if isinstance(phenomenon, str) and phenomenon.casefold() in phenomena:
+                item["phenomenon"] = phenomena[phenomenon.casefold()]
+            if isinstance(item.get("event"), str) and item["event"].casefold() in events:
+                item["event"] = events[item["event"].casefold()]
+            normalized.append(item)
+        result[field] = normalized
+    return result
 
 
 class Gateway:

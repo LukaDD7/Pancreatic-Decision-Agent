@@ -84,9 +84,13 @@ SOURCES_GUIDE = (
 )
 
 
-def review_system(role, *, natural=False):
-    path = REVIEW_PROMPTS / (f"v05-{role}.md" if natural and role in {"mechanism", "comparator", "verifier"}
-                            else f"{role}.md")
+def review_system(role, *, natural=False, version=None):
+    if version == "v06":
+        specific = REVIEW_PROMPTS / f"v06-{role}.md"
+        path = specific if specific.is_file() else REVIEW_PROMPTS / f"{role}.md"
+    else:
+        path = REVIEW_PROMPTS / (f"v05-{role}.md" if natural and role in {"mechanism", "comparator", "verifier"}
+                                else f"{role}.md")
     additions = path.read_text(encoding="utf-8") if path.is_file() else ""
     original = role if role not in {"opportunity", "issue-linking", "replay-review"} else "mechanism"
     base_path = V03_PROMPTS / f"{original}.md"
@@ -99,16 +103,20 @@ def review_system(role, *, natural=False):
         base = ""
     if original == "evolver":
         base = base.partition("返回一个 JSON 对象。")[0]
-    if natural and role != "issue-linking":
+    if version == "v06" and role not in {"issue-linking", "evolver", "strategy-check"}:
+        additions += "\n" + (REVIEW_PROMPTS / "v06-common.md").read_text(encoding="utf-8")
+    elif natural and role != "issue-linking":
         additions += "\n" + (REVIEW_PROMPTS / "v05-common.md").read_text(encoding="utf-8")
     return base + "\n" + additions + "\n" + SOURCES_GUIDE + "\n\n## Guideline Context\n\n" + GUIDELINES
 
 
 def configured_review_system(role, gateway, audit_task=None):
-    natural = "track-b-v05" in gateway.prompts
-    if natural and role not in {"mechanism", "evaluator", "comparator", "verifier", "issue-linking"}:
-        raise ValueError("V05_REVIEW_ROLE_OUTSIDE_PROTOCOL")
-    system = review_system(role, natural=natural)
+    version = "v06" if "track-b-v06" in gateway.prompts else None
+    natural = version is not None or "track-b-v05" in gateway.prompts
+    if natural and role not in {"mechanism", "evaluator", "comparator", "verifier", "issue-linking",
+                                "evolver", "strategy-check"}:
+        raise ValueError("TRACK_B_REVIEW_ROLE_OUTSIDE_PROTOCOL")
+    system = review_system(role, natural=natural, version=version)
     commitment = gateway.prompts.get("track-b-commitment", "")
     if audit_task is not None:
         system = audit_task + "\n\n" + GUIDELINES
@@ -169,16 +177,21 @@ def invoke(role, data, folder, out, gateway, roles, *, model=None, single=False,
         result = send(folder, messages)
         compatibility_recovery = {"reason": "PROVIDER_JSON_KEYWORD_REQUIRED", "http_status": 400,
                                   "rejected_response_sha256": rejected["response_sha256"]}
-    raw, status = None, result["status"]
+    raw, status, parse_issues = None, result["status"], []
     if status == "COMPLETE":
         try:
-            raw = response_json(result["raw_assistant_text"])
+            if "track-b-v06" in gateway.prompts:
+                from ..pairwise_evolution_pilot.execution import response_json_local
+                raw, parse_issues = response_json_local(result["raw_assistant_text"])
+            else:
+                raw = response_json(result["raw_assistant_text"])
         except ValueError:
             status = "FORMAT_INVALID"
     # The raw response body remains in the transport receipt, including malformed JSON.
     receipt = {"status": status, "transport_status": result["status"], "raw": raw,
                "model": model, "system_sha256": text_hash(messages[0]["content"]),
-               "response_sha256": result.get("response_sha256"), "call": folder.relative_to(out).as_posix(),
+               "response_sha256": result.get("response_sha256"), "parse_issues": parse_issues,
+               "call": folder.relative_to(out).as_posix(),
                "malformed_text": result.get("raw_assistant_text") if status == "FORMAT_INVALID" else None}
     if compatibility_recovery:
         receipt["compatibility_recovery"] = compatibility_recovery
@@ -223,7 +236,8 @@ def prefix_candidates(timeline, cp, trajectories, labels, phrases=()):
                     for point in timeline.prefix(cp)] for label, key in labels.items()}
 
 
-def repair_item(role, schema, raw, cp, timeline, data, folder, out, gateway, roles, *, model=None, allow_repair=True):
+def repair_item(role, schema, raw, cp, timeline, data, folder, out, gateway, roles, *, model=None,
+                allow_repair=True, parse_issues=None):
     """Localize structural or locator errors and allow at most one role response."""
     value, format_issues = validated(schema, raw)
     refs = value.get("evidence_refs", []) if value else raw.get("evidence_refs", []) if isinstance(raw, dict) else []
@@ -254,6 +268,7 @@ def repair_item(role, schema, raw, cp, timeline, data, folder, out, gateway, rol
         **data, "定向修订": {
             "原项": raw,
             "结构问题": format_issues,
+            "JSON 重复键局部冲突": parse_issues or [],
             "定位问题": [{"原引用": row["raw"], "原因": row["status"]} for row in bad],
             "合法定位提示": suggestions,
             "允许修改字段": sorted(scope or universe),

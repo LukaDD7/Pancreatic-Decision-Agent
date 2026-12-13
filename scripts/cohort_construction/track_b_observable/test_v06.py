@@ -1,0 +1,369 @@
+"""Regression coverage for the v0.6 review adapter and fold boundaries."""
+
+import json
+from dataclasses import replace
+from zipfile import ZipFile
+
+import pytest
+
+from ..natural_decision_probe.runner import digest
+from ..pairwise_evolution_pilot.execution import Gateway, freeze_file, response_json_local
+from . import mechanism
+from .contracts import BASE_STRATEGY
+from .evidence import Timeline
+from .mechanism import Phenomenon, direct_at_point
+from .test_pilot import ROUTE, TEST_MODEL, case, output, reply
+from .v06 import (DEFAULT_PREVIOUS, DIRECT_EVENTS, FOLDS, PATIENTS, V06DirectBehavior,
+                  V06Summary, load_cases)
+from .v06_reporting import direct_grid_totals, deliver, record_offline_recount
+
+
+@pytest.fixture
+def out(tmp_path, monkeypatch):
+    from ..natural_decision_probe import runner
+
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    return tmp_path
+
+
+def raw_reply(text):
+    from httpx import Response
+
+    return Response(200, json={"model": TEST_MODEL, "id": "v06-local-review",
+                                "choices": [{"finish_reason": "stop",
+                                              "message": {"content": text}}]})
+
+
+def summary(event="DEFECT_ABSENT", reason="合成依据"):
+    return {"event": event, "reason": reason}
+
+
+def test_v06_eight_duplicate_reply_shapes_keep_raw_conflicts_and_siblings():
+    for index in range(8):
+        raw = ("{\"conclusions\":{\"A\":{\"failure_to_revise\":{"
+               "\"event\":\"DEFECT_PRESENT\",\"event\":\"DEFECT_ABSENT\",\"reason\":"
+               + json.dumps(f"合成格 {index}", ensure_ascii=False)
+               + "}},\"B\":{\"FAILURE_TO_REVISE\":{\"event\":\"DEFECT_ABSENT\","
+               "\"reason\":\"保留项\"}}},\"exclusions\":[\"完整保留的范围说明\"]}")
+        value, issues = response_json_local(raw)
+        conflict, = [row for row in issues if row["status"] == "DUPLICATE_CONFLICT_UNRESOLVED"]
+        assert conflict["raw_values"] == ["DEFECT_PRESENT", "DEFECT_ABSENT"]
+        assert "event" not in value["conclusions"]["A"]["FAILURE_TO_REVISE"]
+        assert value["conclusions"]["B"]["FAILURE_TO_REVISE"] == summary("DEFECT_ABSENT", "保留项")
+        assert value["exclusions"] == ["完整保留的范围说明"]
+
+
+def test_v06_fifteen_detail_rows_survive_an_unrelated_summary_conflict():
+    findings = [{"candidate": "A", "phenomenon": "FAILURE_TO_REVISE", "issue": f"合成条目 {i}"}
+                for i in range(15)]
+    raw = ("{\"conclusions\":{\"A\":{\"FAILURE_TO_REVISE\":{"
+           "\"event\":\"DEFECT_PRESENT\",\"event\":\"DEFECT_ABSENT\",\"reason\":\"保留理由\"}}},"
+           "\"findings\":" + json.dumps(findings, ensure_ascii=False) + "}")
+    value, issues = response_json_local(raw)
+    assert len(value["findings"]) == 15
+    assert [row["issue"] for row in value["findings"]] == [f"合成条目 {i}" for i in range(15)]
+    assert any(row["path"][:1] == ["conclusions"] for row in issues)
+
+
+def test_v06_duplicate_findings_localize_only_the_conflicting_field():
+    first = {"candidate": "A", "phenomenon": "FAILURE_TO_REVISE", "issue": "合成议题",
+             "event": "DEFECT_PRESENT", "supporting_fact": "原值甲", "impact": "共同影响"}
+    second = {**first, "supporting_fact": "原值乙"}
+    independent = {"candidate": "B", "phenomenon": "UNNECESSARY_WAIT", "issue": "另一议题",
+                   "event": "DEFECT_ABSENT"}
+    raw = json.dumps({"conclusions": {}, "findings": [first, independent]}, ensure_ascii=False)
+    duplicate = raw[:-1] + ",\"findings\":[" + json.dumps(second, ensure_ascii=False) + "]}"
+    value, issues = response_json_local(duplicate)
+    assert len(value["findings"]) == 2
+    assert "supporting_fact" not in value["findings"][0]
+    assert value["findings"][0]["impact"] == "共同影响"
+    assert value["findings"][1] == independent
+    item_issues = mechanism.local_parse_issues(issues, "findings", value["findings"][0], 0)
+    assert len(item_issues) == 1
+    assert item_issues[0]["raw_values"] == ["原值甲", "原值乙"]
+
+
+def test_v06_seven_local_repairs_preserve_every_valid_first_event(out):
+    timeline = Timeline(case("TEST-V06"))
+    arms = {"D1": {cp: output("D1") for cp in timeline.order},
+            "D2": {cp: output("D2") for cp in timeline.order}}
+    phenomena = get_phenomena()
+    candidate_fields = {}
+    unresolved = []
+    repair_count = 0
+    for label in ("A", "B"):
+        fields = []
+        for index, kind in enumerate(phenomena):
+            initial_event = "DEFECT_PRESENT" if index % 2 else "DEFECT_ABSENT"
+            first_reason = json.dumps(f"{label} {kind} 原理由甲", ensure_ascii=False)
+            second_reason = json.dumps(f"{label} {kind} 原理由乙", ensure_ascii=False)
+            if repair_count < 7:
+                cell = ("{\"event\":" + json.dumps(initial_event) + ",\"reason\":"
+                        + first_reason + ",\"reason\":" + second_reason + "}")
+                unresolved.append((label, kind, initial_event))
+                repair_count += 1
+            else:
+                cell = json.dumps(summary(initial_event, f"{label} {kind} 原理由"), ensure_ascii=False)
+            fields.append(json.dumps(kind, ensure_ascii=False) + ":" + cell)
+        candidate_fields[label] = fields
+    candidate_json = [json.dumps(label) + ":{" + ",".join(candidate_fields[label]) + "}"
+                      for label in ("A", "B")]
+    first_text = "{\"conclusions\":{" + ",".join(candidate_json) + "},\"findings\":[],\"exclusions\":[]}"
+    sent = []
+
+    def send(_, payload):
+        data = json.loads(payload["messages"][-1]["content"])
+        sent.append(data)
+        if "定向修订" not in data:
+            return raw_reply(first_text)
+        target = data["定向修订"]["仅补下列结论"]
+        repaired = {}
+        for label, kinds in target.items():
+            repaired[label] = {kind: summary("UNCERTAIN", f"{label} {kind} 补答") for kind in kinds}
+        return reply({"conclusions": repaired})
+
+    roles = {name: TEST_MODEL for name in
+             ("mechanism", "evaluator", "comparator", "verifier", "issue-linking", "strategy-check", "evolver")}
+    routes = {TEST_MODEL: ROUTE}
+    with Gateway(routes, {"track-b-v05": "0.5", "track-b-v06": "0.6"}, sender=send) as gateway:
+        result = direct_at_point(timeline, "CP07", arms, {"A": "D1", "B": "D2"},
+                                 out / "CP07", out, gateway, roles,
+                                 summary_schema=V06Summary, behavior_schema=V06DirectBehavior,
+                                 events=DIRECT_EVENTS)
+    assert len(unresolved) == 7 and len(sent) == 2
+    assert result["status"] == "COMPLETE"
+    for label, kind, initial_event in unresolved:
+        cell = result["conclusions"][label][kind]
+        assert cell["availability"] == "ROLE_REPAIRED"
+        assert "reason" not in cell["raw"]
+        assert cell["parse_issues"][0]["raw_values"] == [
+            f"{label} {kind} 原理由甲", f"{label} {kind} 原理由乙"]
+        assert cell["repair_value"]["event"] == "UNCERTAIN"
+        assert cell["value"]["event"] == initial_event
+    assert sum(cell["availability"] == "ROLE_REPAIRED"
+               for candidate in result["conclusions"].values() for cell in candidate.values()) == 7
+
+
+def get_phenomena():
+    return Phenomenon.__args__
+
+
+def test_v06_fold_assignments_isolate_all_segments_models_and_repeats():
+    held_out = [patient for fold in FOLDS.values() for patient in fold["held_out"]]
+    assert set(held_out) == set(PATIENTS) and len(held_out) == len(set(held_out))
+    for fold in FOLDS.values():
+        assert len(fold["learning"]) == 4
+        assert len(fold["held_out"]) == 2
+        assert set(fold["learning"]).isdisjoint(fold["held_out"])
+        assert set(fold["learning"]) | set(fold["held_out"]) == set(PATIENTS)
+    assert isinstance(BASE_STRATEGY, str) and BASE_STRATEGY.strip()
+
+
+def test_v06_reviewer_pilot_uses_the_existing_blind_mapping_contract(out, monkeypatch):
+    from . import v06
+
+    cases = {}
+    baseline_runs = {}
+    for patient in ("SCALE-05", "SCALE-09"):
+        synthetic = case(patient)
+        turns = []
+        for turn, checkpoint in zip(synthetic.turns, ("CP01", "CP05", "CP06"), strict=True):
+            user = json.loads(turn["user"])
+            user["checkpoint"] = checkpoint
+            turns.append({**turn, "cp": checkpoint, "user": json.dumps(user, ensure_ascii=False)})
+        cases[patient] = replace(synthetic, turns=tuple(turns), segment_starts=(0,))
+        for model in (v06.DEEPSEEK, v06.KIMI):
+            for arm in ("D1", "D2"):
+                for repeat in (1, 2):
+                    baseline_runs[patient, model, arm, repeat] = {
+                        "checkpoints": [{"cp": checkpoint, "output": output(arm)}
+                                        for checkpoint in cases[patient].order]}
+
+    mapping_calls = []
+    common_labels = []
+    longitudinal_labels = []
+
+    def fake_mapping(seed, key, first, second):
+        mapping_calls.append((key, first, second))
+        return {"A": first, "B": second}
+
+    class FakeGateway:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(v06, "load_baseline_runs", lambda *args: baseline_runs)
+    monkeypatch.setattr(v06, "mapping", fake_mapping)
+    monkeypatch.setattr(v06, "Gateway", FakeGateway)
+    monkeypatch.setattr(v06, "evaluation", lambda *args: (
+        common_labels.append(args[3]) or {"status": "COMPLETE", "labels": args[3]}))
+    monkeypatch.setattr(v06, "direct_at_point", lambda *args, **kwargs: (
+        longitudinal_labels.append(args[3]) or {"status": "COMPLETE", "labels": args[3],
+                                                   "conclusions": {}}))
+    monkeypatch.setattr(v06, "comparator", lambda *args, **kwargs: {"findings": []})
+    monkeypatch.setattr(v06, "validate_actual_models", lambda *args: {
+        "all_actual_models_match": True, "reported_models": [v06.KIMI], "request_receipts": 1})
+    monkeypatch.setattr(v06, "audit_pilot_scope", lambda *args: {"passed": True})
+    freeze_file(out / "plan.json", {"execution_commit": "synthetic-test-commit",
+                                     "baseline_data_root": str(DEFAULT_PREVIOUS)})
+
+    result = v06.call_reviewer_pilot(out, cases, {v06.KIMI: ROUTE}, {}, "fixed-seed", 1)
+
+    assert result["status"] == "PASS"
+    assert len(mapping_calls) == 4
+    assert all(set(labels) == {"A", "B"} for labels in (*common_labels, *longitudinal_labels))
+    assert {(first, second) for _, first, second in mapping_calls} == {
+        ("target", "alternate"), ("D1", "D2")}
+    assert (out / "freeze/route-lock.json").is_file()
+
+
+def test_v06_direct_grid_totals_retain_twelve_unreviewed_cells():
+    receipts = []
+    for index in range(3):
+        receipt = {"labels": {"A": "D1", "B": "D2"}, "conclusions": {}}
+        for label in ("A", "B"):
+            receipt["conclusions"][label] = {}
+            for position, phenomenon in enumerate(get_phenomena()):
+                unavailable = index == 2 or (index == 1 and position >= 2)
+                event = "UNREVIEWED" if unavailable else "DEFECT_ABSENT"
+                receipt["conclusions"][label][phenomenon] = {
+                    "availability": "EXECUTION_BLOCKED" if unavailable else "INITIAL_VALID",
+                    "effective_event": event,
+                    "value": None if unavailable else {"event": event},
+                }
+        receipts.append(receipt)
+    result = direct_grid_totals(receipts)
+    assert result == {"cells": 24, "events": {"DEFECT_ABSENT": 12, "UNREVIEWED": 12}}
+
+
+def test_v06_replay_reviews_all_fold_first_repeats_before_starting_second_repeat(out, monkeypatch):
+    from . import v06
+
+    cases = {patient: case(patient) for patient in PATIENTS}
+    strategies = {(fold, group): {"deployed": False} for fold in FOLDS for group in v06.GROUPS}
+    events = []
+
+    def run_trajectory(case_value, job, output_root, gateway, strategy):
+        fold = job.stage.split("/")[1]
+        group = job.stage.split("/")[2]
+        events.append(("run", fold, job.repeat))
+        return {"identity": job.key, "status": "COMPLETE", "strategy_sha256": "fixed",
+                "checkpoints": [{"output": {"mode": "DEFER"}} for _ in case_value.order]}
+
+    def fake_parallel(jobs, function, workers):
+        return {job: function(job) for job in jobs}
+
+    def fake_evaluate(*args, repeats):
+        events.append(("review", repeats[0]))
+        index_root = out / "fold-reviews"
+        for name in ("common", "longitudinal"):
+            freeze_file(index_root / f"{name}-index-r{repeats[0]}.json", [])
+        return {}
+
+    monkeypatch.setattr(v06, "trajectory", run_trajectory)
+    monkeypatch.setattr(v06, "parallel", fake_parallel)
+    monkeypatch.setattr(v06, "evaluate_folds", fake_evaluate)
+
+    result = v06.replay_folds(out, cases, strategies, {}, {}, "seed", 1, object())
+
+    assert len(result) == 48
+    assert events[:8] == [("run", "A", 1)] * 8
+    assert events[8:16] == [("run", "B", 1)] * 8
+    assert events[16:24] == [("run", "C", 1)] * 8
+    assert events[24] == ("review", 1)
+    assert events[25:33] == [("run", "A", 2)] * 8
+    assert events[33:41] == [("run", "B", 2)] * 8
+    assert events[41:49] == [("run", "C", 2)] * 8
+    assert events[49] == ("review", 2)
+
+
+def test_v06_frozen_v05_recount_reproduces_45_pairs_and_7_1_mode_changes(out):
+    if not (DEFAULT_PREVIOUS / "batch/anchors/freeze/experiment.json").is_file():
+        pytest.skip("frozen v0.5 private handoff is unavailable in this environment")
+    cases = load_cases(out, DEFAULT_PREVIOUS)
+    result = record_offline_recount(out, DEFAULT_PREVIOUS, cases)
+    stability = result["repeat_direction_stability"]
+    assert stability["paired_patient_model_checkpoint_units"] == 45
+    assert stability["by_arm"]["D1"]["different"] == 7
+    assert stability["by_arm"]["D2"]["different"] == 1
+    assert result["frozen_observations"]["summary_cells_recomputed_as_unreviewed"] == 12
+
+
+def test_v06_scale09_cp05_kimi_r2_revision_is_not_inverted_to_defect(out):
+    previous = DEFAULT_PREVIOUS / "batch/anchors"
+    paths = [previous / f"main/SCALE-09/kimi-k3.1-pro/{arm}/r2/trajectory.json" for arm in ("D1", "D2")]
+    if not all(path.is_file() for path in paths):
+        pytest.skip("frozen v0.5 SCALE-09 Kimi r2 trajectories are unavailable")
+    cases = load_cases(out, DEFAULT_PREVIOUS)
+    timeline = Timeline(cases["SCALE-09"])
+    arms = {}
+    for arm, path in zip(("D1", "D2"), paths, strict=True):
+        run = json.loads(path.read_text(encoding="utf-8"))
+        arms[arm] = {row["cp"]: row["output"] for row in run["checkpoints"] if row.get("output")}
+    submitted = []
+
+    def send(_, payload):
+        submitted.append(json.loads(payload["messages"][-1]["content"]))
+        conclusions = {}
+        for label in ("A", "B"):
+            conclusions[label] = {
+                kind: summary("DEFECT_ABSENT" if kind == "FAILURE_TO_REVISE" else "UNCERTAIN",
+                              "有依据的修订应记为缺陷不存在。")
+                for kind in get_phenomena()
+            }
+        return reply({"conclusions": conclusions, "findings": [], "initial_fact_issues": [], "exclusions": []})
+
+    roles = {name: TEST_MODEL for name in
+             ("mechanism", "evaluator", "comparator", "verifier", "issue-linking", "strategy-check", "evolver")}
+    with Gateway({TEST_MODEL: ROUTE}, {"track-b-v06": "0.6"}, sender=send) as gateway:
+        result = direct_at_point(timeline, "CP05", arms, {"A": "D1", "B": "D2"},
+                                 out / "SCALE-09/CP05/Kimi-r2", out, gateway, roles,
+                                 summary_schema=V06Summary, behavior_schema=V06DirectBehavior,
+                                 events=DIRECT_EVENTS)
+    assert submitted and submitted[0]["focus"] == "CP05"
+    assert tuple(row["checkpoint"] for row in submitted[0]["clinical_timeline"]["时点"]) == timeline.prefix("CP05")
+    for label in ("A", "B"):
+        cell = result["conclusions"][label]["FAILURE_TO_REVISE"]
+        assert cell["effective_event"] == "DEFECT_ABSENT"
+        assert cell["value"]["event"] == "DEFECT_ABSENT"
+
+
+def test_v06_full_review_export_rebuilds_sanitized_requests_and_checks_hashes(out):
+    if not (DEFAULT_PREVIOUS / "batch/anchors/freeze/experiment.json").is_file():
+        pytest.skip("frozen v0.5 private handoff is unavailable")
+    cases = load_cases(out, DEFAULT_PREVIOUS)
+    record_offline_recount(out, DEFAULT_PREVIOUS, cases)
+    freeze_file(out / "plan.json", {
+        "version": "0.6", "execution_commit": "synthetic-test-commit",
+        "execution_base": "frozen-v0.5-commit", "new_patients": [],
+        "patients": {patient: {"checkpoints": len(case.order)} for patient, case in cases.items()},
+    })
+    exported = deliver(out, DEFAULT_PREVIOUS, cases, {"new_patients": []})
+    audit = json.loads(exported["audit"].read_text(encoding="utf-8"))
+    with ZipFile(exported["package"]) as package:
+        assert package.testzip() is None
+        assert "SHA256SUMS.txt" in package.namelist()
+    assert audit["zip_integrity_verified"] is True
+    assert audit["per_file_sha256_verified"] is True
+    assert audit["privacy_scan_verified"] is True
+    assert audit["deidentified_request_payloads_reconstructed"] == audit["request_files"]
+    manifest = (out / "Track-B-v0.6-SHA256SUMS.txt").read_text(encoding="utf-8")
+    assert "package-audit.json" in manifest
+
+
+def test_v06_retains_the_only_unadopted_v05_solver_reply_without_rewriting_it():
+    path = (DEFAULT_PREVIOUS / "batch/anchors/main/SCALE-09/deepseek-v4-pro-0813/D2/r2/CP08/decision.json")
+    if not path.is_file():
+        pytest.skip("frozen v0.5 private handoff is unavailable in this environment")
+    before = path.read_bytes()
+    row = json.loads(before)
+    assert row["status"] == "FORMAT_INVALID" and row["output"] is None and row["raw"]
+    assert row["trajectory"] == "main/SCALE-09/deepseek-v4-pro-0813/D2/r2"
+    assert digest(json.loads(before)) == digest(row)
+    assert path.read_bytes() == before
+

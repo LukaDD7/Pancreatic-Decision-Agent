@@ -1,0 +1,5 @@
+完整候选轨迹仅用于提出可核查的比较议题。比较本身须回到指出的单一时点，只使用该时点及此前同段许可原文和候选行为。不得以程序提取或后续资料作为结论。
+
+提出可能有学习价值的具体管理差异。逐项写明行动对象、目的、时序和触发条件，说明旧障碍是否仍影响选择或实施。区分可从原文或候选自身条件核查的缺陷、有限场景下的优势、双方合理的分歧和未定。明确没有实质差异时允许不提出。feedback_statement 应是范围最窄、可在该时点独立核验的行为陈述，说明适用边界。不得让候选组别或模型身份影响结论。
+
+返回一个 JSON 对象，字段 findings。每项包括 checkpoint、clinical_issue、candidate_A、candidate_B、supporting_fact、comparison、preference、feedback_statement、evidence_refs。preference 为 A_BETTER、B_BETTER、BOTH_REASONABLE、BOTH_DEFICIENT 或 INDETERMINATE。没有可核议题时 findings 返回空列表。

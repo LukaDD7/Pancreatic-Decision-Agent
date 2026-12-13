@@ -2,6 +2,7 @@
 
 import re
 from difflib import unified_diff
+from pathlib import Path
 
 from pancreatic_agent.episode_construction.runtime import digest
 
@@ -37,7 +38,8 @@ def raw_trace(run, trace_id):
     ]}
 
 
-def learning_input(group, timelines, results, comparisons, verification, deepseek, kimi):
+def learning_input(group, timelines, results, comparisons, verification, deepseek, kimi, *,
+                   clinical_projection=None):
     system = next(iter(timelines.values())).case.system
     decision_contract = system.partition("## 输出\n")[0] + "## 输出\n\n" + compact_contract()
     data = {"固定决策契约": decision_contract, "current_strategy": BASE_STRATEGY,
@@ -45,7 +47,8 @@ def learning_input(group, timelines, results, comparisons, verification, deepsee
             "cases": []}
     references = set()
     for patient, timeline in timelines.items():
-        entry = {"case": patient, "clinical_timeline": timeline.packet(timeline.order[-1]),
+        projection = clinical_projection(timeline) if clinical_projection else timeline.packet(timeline.order[-1])
+        entry = {"case": patient, "clinical_timeline": projection,
                  "target_trajectories": []}
         sources = {f"{patient}/{cp}/{ref}" for cp in timeline.order for ref in timeline.turn(cp)["source_index"]}
         references.update(sources)
@@ -80,9 +83,11 @@ def learning_input(group, timelines, results, comparisons, verification, deepsee
     return data, references
 
 
-def freeze_strategy(group, timelines, results, comparisons, verification, out, gateway, roles, deepseek, kimi):
-    folder = out / "strategies" / group
-    data, refs = learning_input(group, timelines, results, comparisons, verification, deepseek, kimi)
+def freeze_strategy(group, timelines, results, comparisons, verification, out, gateway, roles, deepseek, kimi, *,
+                    clinical_projection=None, folder_prefix=None):
+    folder = out / (folder_prefix or Path()) / "strategies" / group
+    data, refs = learning_input(group, timelines, results, comparisons, verification, deepseek, kimi,
+                                clinical_projection=clinical_projection)
     response = invoke("evolver", data, folder / "proposal", out, gateway, roles, single=True)
     value, errors = validated(Proposal, response["raw"])
     status, proposed, check, authorized = response["status"], None, None, False

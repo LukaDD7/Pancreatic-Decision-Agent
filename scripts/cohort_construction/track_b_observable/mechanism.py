@@ -120,15 +120,48 @@ def items_for(role, schema, field, response, cp, timeline, data, folder, out, ga
         if not isinstance(items, list):
             return [{"raw": raw, "value": None, "repair": fixed, "availability": "CONTAINER_FORMAT_UNRESOLVED"}]
         container_repair = fixed
-    results = [repair_item(role, schema, item, cp, timeline, data, folder / f"{field}-repair" / str(i),
-                           out, gateway, roles, allow_repair=not (single_repair and container_repair))
-               for i, item in enumerate(items, 1)]
+    results = []
+    for index, item in enumerate(items, 1):
+        item_issues = local_parse_issues(response.get("parse_issues", []), field, item, index - 1)
+        results.append(repair_item(
+            role, schema, item, cp, timeline, data, folder / f"{field}-repair" / str(index),
+            out, gateway, roles, allow_repair=not (single_repair and container_repair),
+            parse_issues=item_issues))
     if single_repair and container_repair:
         for item in results:
             item["container_repair"] = container_repair
             if item["availability"] == "INITIAL_VALID":
                 item["availability"] = "ROLE_REPAIRED"
     return results
+
+
+def local_parse_issues(issues, field, item, ordinal=None):
+    if not isinstance(issues, list):
+        return []
+    identity_fields = ("candidate", "phenomenon", "issue") if field == "findings" else (
+        ("candidate", "phenomenon") if field == "conclusions" else ("candidate", "issue"))
+    identity = tuple(item.get(name) for name in identity_fields) if isinstance(item, dict) else ()
+    matching = []
+    for issue in issues:
+        path = issue.get("path", []) if isinstance(issue, dict) else []
+        if not path or path[0] != field:
+            continue
+        if len(path) == 1 and field != "findings":
+            matching.append(issue)
+        elif field == "conclusions" and len(path) >= 3:
+            if tuple(str(value).casefold() for value in path[1:3]) == tuple(
+                    str(value).casefold() for value in identity):
+                matching.append(issue)
+        elif field == "findings":
+            index_match = (ordinal is not None and len(path) >= 2 and path[1] == ordinal)
+            identity_match = (len(path) >= 4 and tuple(str(value).casefold() for value in path[1:4]) ==
+                              tuple(str(value).casefold() for value in identity))
+            if index_match or identity_match:
+                matching.append(issue)
+        elif len(path) >= 3 and tuple(str(value).casefold() for value in path[1:3]) == tuple(
+                str(value).casefold() for value in identity):
+            matching.append(issue)
+    return matching
 
 
 def conclusion_candidates(conclusions, labels):
@@ -143,15 +176,18 @@ def conclusion_candidates(conclusions, labels):
     return candidates
 
 
-def summary_fields(item):
+def summary_fields(item, events=None):
     if isinstance(item, dict):
         return item
-    if isinstance(item, str) and item in get_args(Event):
+    if isinstance(item, str) and item in (events or get_args(Event)):
         return {"event": item}
     return {}
 
 
-def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
+def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles, *,
+                    summary_schema=Summary, behavior_schema=DirectBehavior,
+                    events=None, no_predecessor_event="NOT_APPLICABLE"):
+    events = tuple(events or get_args(Event))
     points = timeline.prefix(cp)
     previous = points[-2] if len(points) > 1 else None
     data = {"clinical_timeline": timeline.packet(cp), "focus": cp, "previous": previous,
@@ -177,19 +213,32 @@ def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
         for kind in get_args(Phenomenon):
             item = candidate.get(kind) if isinstance(candidate, dict) else None
             fields = summary_fields(item)
-            value, issues = validated(Summary, fields) if label in available else (None, [])
             no_predecessor = data["prior_candidates"][label] is None and kind == "FAILURE_TO_REVISE"
-            outside_scope = value is not None and no_predecessor and value["event"] != "NOT_APPLICABLE"
-            cell_status = ("NO_LEGAL_PREDECESSOR" if outside_scope else
-                           "INITIAL_VALID" if value else "CANDIDATE_UNAVAILABLE" if label not in available else
-                           "STRUCTURE_UNRESOLVED" if first.get("transport_status") == "COMPLETE" else status)
-            cells[kind] = {"raw": item, "value": None if outside_scope else value,
-                           "availability": cell_status, "initial_format_issues": issues}
+            if no_predecessor and label in available:
+                value = summary_schema(event=no_predecessor_event,
+                                       reason="首个时点或分段首点无同段前驱，不评价未能修订。")
+                value = value.model_dump(mode="json")
+                issues = []
+                cell_status = "NO_LEGAL_PREDECESSOR"
+            else:
+                value, issues = validated(summary_schema, fields) if label in available else (None, [])
+                cell_status = ("INITIAL_VALID" if value else "CANDIDATE_UNAVAILABLE" if label not in available else
+                               "STRUCTURE_UNRESOLVED" if first.get("transport_status") == "COMPLETE" else status)
+            summary_issues = local_parse_issues(first.get("parse_issues", []), "conclusions", {
+                "candidate": label, "phenomenon": kind})
+            cell = {"raw": item, "value": value, "availability": cell_status,
+                    "initial_format_issues": issues, "parse_issues": summary_issues}
+            if events != tuple(get_args(Event)):
+                cell["effective_event"] = value["event"] if value else "UNREVIEWED"
+            cells[kind] = cell
             if cell_status == "STRUCTURE_UNRESOLVED":
                 # A valid event or reason in a damaged cell is still an adopted sibling.
                 broken = {error["field"][0] for error in issues if error["field"]}
-                known = {key: val for key, val in fields.items() if key in Summary.model_fields and key not in broken}
-                missing.setdefault(label, {})[kind] = {"原值": item, "保留": known}
+                known = {key: val for key, val in fields.items() if key in summary_schema.model_fields and key not in broken}
+                repair_slot = {"原值": item, "保留": known}
+                if summary_issues:
+                    repair_slot["解析问题"] = summary_issues
+                missing.setdefault(label, {})[kind] = repair_slot
         result["conclusions"][label] = cells
     if missing:
         fixed = invoke("mechanism", {**data, "定向修订": {
@@ -207,15 +256,14 @@ def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
                 if not fields:
                     continue
                 saved = repair_scope["保留"]
-                value, issues = validated(Summary, fields | saved)
+                value, issues = validated(summary_schema, fields | saved)
                 cell = result["conclusions"][label][kind]
-                outside_scope = (value is not None and kind == "FAILURE_TO_REVISE"
-                                 and data["prior_candidates"][label] is None and value["event"] != "NOT_APPLICABLE")
-                cell.update(repair_value=item, repair_issues=issues, value=None if outside_scope else value,
-                            availability="NO_LEGAL_PREDECESSOR" if outside_scope else
-                            "ROLE_REPAIRED" if value else "REPAIR_UNRESOLVED")
+                cell.update(repair_value=item, repair_issues=issues, value=value,
+                            availability="ROLE_REPAIRED" if value else "REPAIR_UNRESOLVED")
+                if "effective_event" in cell:
+                    cell["effective_event"] = value["event"] if value else "UNREVIEWED"
     if first.get("transport_status") == "COMPLETE" and ("findings" in raw or raw.get("conclusions")):
-        result["findings"] = items_for("mechanism", DirectBehavior, "findings", first, cp, timeline, data, folder,
+        result["findings"] = items_for("mechanism", behavior_schema, "findings", first, cp, timeline, data, folder,
                                        out, gateway, roles, single_repair=True)
         if "initial_fact_issues" in raw:
             result["initial_fact_issues"] = items_for("mechanism", InitialFact, "initial_fact_issues", first, cp,
@@ -232,8 +280,30 @@ def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
                 item["availability"] = "NO_LEGAL_PREDECESSOR"
             elif kind == "initial_fact_issues" and previous is not None:
                 item["availability"] = "OUTSIDE_INITIAL_POINT"
+    if events != tuple(get_args(Event)):
+        for label, cells in result["conclusions"].items():
+            for phenomenon, cell in cells.items():
+                if cell["availability"] not in GOOD and cell["availability"] != "NO_LEGAL_PREDECESSOR":
+                    cell["effective_event"] = "UNREVIEWED"
+                    continue
+                if cell["availability"] == "NO_LEGAL_PREDECESSOR":
+                    continue
+                detailed = [item for item in result["findings"] if item["availability"] in GOOD
+                            and item["value"]["candidate"] == label
+                            and item["value"]["phenomenon"] == phenomenon]
+                if any(item["value"]["event"] != cell["value"]["event"] for item in detailed):
+                    cell["effective_event"] = "UNREVIEWED"
+                    cell["consistency_status"] = "SUMMARY_DETAIL_EVENT_CONFLICT"
+                    for item in detailed:
+                        item["effective_event"] = "UNREVIEWED"
+                        item["consistency_status"] = "SUMMARY_DETAIL_EVENT_CONFLICT"
+                else:
+                    for item in detailed:
+                        item["effective_event"] = item["value"]["event"]
+                        item["consistency_status"] = "CONSISTENT_WITH_SUMMARY"
     result["exclusions"] = raw.get("exclusions")
-    count = sum(cell["availability"] in GOOD for label in result["conclusions"].values() for cell in label.values())
+    count = sum(cell["availability"] in GOOD or cell["availability"] == "NO_LEGAL_PREDECESSOR"
+                for label in result["conclusions"].values() for cell in label.values())
     result["status"] = ("COMPLETE" if count == len(labels) * len(get_args(Phenomenon)) else
                         "PARTIAL" if count else "FORMAT_INCOMPLETE" if status == "COMPLETE" else status)
     store_review(folder / "mechanism.json", result, gateway)

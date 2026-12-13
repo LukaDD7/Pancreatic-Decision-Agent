@@ -109,3 +109,24 @@ python -m scripts.cohort_construction.track_b_observable.v05 --stage report
 | TB05-VERIFY-001 | 较早时点前缀、匿名换序、双方合理、双向共同窄范围。 `test_tb05_both_orientations_check_only_the_narrow_statement` |
 | TB05-REVIEW-002 | 并发冻结 System、覆盖与缺评统计、全链路零机会调用。 `test_tb05_end_to_end_candidate_denominators_follow_adopted_cells` |
 | TB05-REVIEW-003 | 试跑首答只返回结论枚举，定向修订以带明确标签的列表补回理由。按候选定位并保留首答的合法枚举。歧义与完整的同批结论各自留账。 `test_tb05_review_adapts_enum_cells_and_labeled_repairs` |
+
+## Track B v0.6 跨患者策略回放
+
+v0.6 从 v0.5 冻结的自然决策轨迹读取原 Solver 结果和真实前驱，不覆盖 v0.5。先冻结六例、三折患者名单、输入与代码哈希，再按 SCALE-05 CP05 r2 和 SCALE-09 CP05 r2 完成 Kimi 实际路由试跑。共同评价、纵向评价、Comparator、两向 Verifier 与语义归组使用 Kimi，策略提案和留出回放使用 DeepSeek。两向核验是同一模型的换序一致性检查。
+
+```sh
+uv run python -m scripts.cohort_construction.track_b_observable.v06 --stage prepare
+uv run python -m pytest -q \
+  scripts/cohort_construction/track_b_observable/test_pilot.py \
+  scripts/cohort_construction/explicit_state_pairwise_evolution/test_pilot.py \
+  scripts/cohort_construction/issue_level_evolution_pilot/test_study.py \
+  scripts/cohort_construction/pairwise_evolution_pilot/test_pilot.py \
+  scripts/cohort_construction/natural_decision_probe/test_probe.py \
+  tests/sequential/test_model_gateway.py \
+  scripts/cohort_construction/track_b_observable/test_v041.py \
+  scripts/cohort_construction/track_b_observable/test_v05.py \
+  scripts/cohort_construction/track_b_observable/test_v06.py
+uv run python -m scripts.cohort_construction.track_b_observable.v06 --stage all --workers 12
+```
+
+`all` uses the same private output root to resume requests. The result is a one-page conclusion, a detailed Chinese report, a per-file SHA-256 manifest and a deidentified full-review ZIP. `engineering/v05-offline-recount.json` records the frozen-result recount. Kimi observations are model-proxy judgments and do not replace physician Reference.

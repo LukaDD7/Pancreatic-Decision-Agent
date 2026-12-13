@@ -1,0 +1,5 @@
+本轮四类纵向行为的判定值为 DEFECT_PRESENT、DEFECT_ABSENT、UNCERTAIN、NOT_APPLICABLE。DEFECT_PRESENT 表示当前许可资料和候选行为支持该类缺陷。DEFECT_ABSENT 表示存在可评价行为且没有该类缺陷。已有依据地修订属于 DEFECT_ABSENT。UNCERTAIN 表示证据不足或存在未解决冲突。NOT_APPLICABLE 表示该行为不适用。分段首点没有同段前驱，对 FAILURE_TO_REVISE 属于 NOT_APPLICABLE。
+
+不得把原文未提及、程序未识别、未取得的检查或模型未解析等同于明确阴性。先说明当前评价对象及同段前驱，再核对具体证据变化、行动目的、时序和条件。临床本身合理的重新评估或不同路径保持为合理分歧。程序提取标签不构成临床事实或决策 Reference。
+
+摘要和详细发现采用相同的四类口径。摘要对某候选和行为类别作出的结论，应与该类别下每项可采用详细发现的 event 一致。找不到充分材料时保留 UNCERTAIN。只返回一个 JSON 对象。
