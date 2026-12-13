@@ -37,7 +37,7 @@ CATEGORY = {
 INTAKE = {"NOT_DELIVERED": "未交付", "UNCONSUMABLE": "无法消费", "PERMISSION_UNVERIFIED": "许可未核实",
           "VERIFIED_FROZEN": "已核验交付", "RUN": "已运行"}
 WORDS = re.compile(r"肺结节|胰周结构|组织病理|穿刺|活检|择期手术|限期手术|手术指征|麻醉|"
-                   r"低钾|钾离子|胆红素|胆道|血管|转移|淋巴结|神经|营养|消瘦|影像|胰头|"
+                   r"低钾|钾离子|胆红素|胆道|血管|转移|淋巴结|神经|营养|消瘦|影像|胰头|胰体尾|拟手术|"
                    r"CA\s*19[-‐−]?9|NRS|NAT|EUS|HBsAg|乙肝|抗病毒|AG方案|疗程|H\+|\bK\+", re.I)
 
 
@@ -206,8 +206,7 @@ def compact_strategy(row):
             "diff": row["diff"], "the_verified_feedback_actually_supplied": row["supplied"]}
 
 
-def clinical_pages(folder, cases, old, mechanism):
-    source_checks = optional(old.parent / "PI-逐点原文复核.json", {})
+def clinical_pages(folder, cases, source_checks, mechanism):
     runs = read_runs(folder)
     pages = {}
     for patient, case in cases.items():
@@ -480,7 +479,8 @@ def write_report(out, old):
     comparisons = optional(out / "feedback/historical-findings.json", [])
     events = optional(out / "feedback/historical-events.json", [])
     independent = optional(out / "feedback/index.json", {})
-    source_checks = optional(old.parent / "PI-逐点原文复核.json", {})
+    source_checks = (optional(old.parent / "PI-逐点原文复核.json", {})
+                     | optional(out.parent / "本轮逐点原文复核.json", {}))
 
     def claim_verdict(row):
         key = f"findings/{row['patient']}/r{row['repeat']}/{row['id']}"
@@ -555,7 +555,7 @@ def write_report(out, old):
             if valid:
                 lines += [f"- {BASIS[criterion]}有 {len(valid)} 项，{distribution(r['event'] for r in valid)}。"]
         lines += [""]
-        for patient, page in clinical_pages(root, cases, old, mechanism).items():
+        for patient, page in clinical_pages(root, cases, source_checks, mechanism).items():
             emit(f"01-逐例临床演化/{patient}.md", page, patient)
             lines += [page.replace(f"# {patient}", f"### {patient}", 1), "" if page.endswith("\n") else "\n"]
             state = [{key: value for key, value in row.items() if key not in {"completion_id", "decision"}}
