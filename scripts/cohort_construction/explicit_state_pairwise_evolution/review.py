@@ -126,19 +126,23 @@ class Timeline:
             "checkpoints": rows, "evidence": {ref: self.evidence[ref] for ref in present},
         }
 
-    def bind(self, refs, order, *, cover=False):
+    def bind(self, refs, order, *, presented=None, cover=False):
         if not refs or len(set(refs)) != len(refs):
             return []
+        presented = order if presented is None else presented
+        positions = {cp: index for index, cp in enumerate(self.case.order)}
         bound = []
         for reference in refs:
             cp, _, ref = reference.partition("/")
-            if cp not in order or ref not in self.checkpoints[cp]["available_evidence"]:
+            if cp not in presented or ref not in self.checkpoints[cp]["available_evidence"]:
                 return []
-            if not any(text.strip() for _, text in self.evidence[ref]["excerpts"]):
+            applicable = [focus for focus in order if positions[cp] <= positions[focus]
+                          and ref in self.checkpoints[focus]["available_evidence"]]
+            if not applicable or not any(text.strip() for _, text in self.evidence[ref]["excerpts"]):
                 return []
-            bound.append({"reference": reference, "checkpoint": cp,
+            bound.append({"reference": reference, "checkpoint": cp, "applicable_checkpoints": applicable,
                           "permission_sha256": self.case.release.scope["checkpoint_permissions"][cp], **self.provenance[ref]})
-        if cover and {row["checkpoint"] for row in bound} != set(order):
+        if cover and {cp for row in bound for cp in row["applicable_checkpoints"]} != set(order):
             return []
         return bound
 
@@ -178,7 +182,8 @@ def compare(timeline, runs, label_key, out, gateway, prompts, models, seed):
             findings.append({**entry, "status": "FORMAT_INVALID"})
             continue
         order = value["checkpoints"]
-        bindings = (timeline.bind(value["evidence_refs"], order, cover=value["preference"] in DIRECTION)
+        bindings = (timeline.bind(value["evidence_refs"], order, presented=timeline.case.order,
+                                  cover=value["preference"] in DIRECTION)
                     if order and order == [cp for cp in timeline.case.order if cp in order] else [])
         findings.append({**entry, "status": "BOUND" if bindings else "EVIDENCE_UNBOUND",
                          "finding": value, "bindings": bindings})
@@ -259,7 +264,7 @@ def evaluate(timeline, runs, key, focus, out, gateway, prompts, models, seed, st
                 risk = Risk.model_validate(risk).model_dump(mode="json")
             except ValueError:
                 continue
-            risk_bindings = (timeline.bind(risk["evidence_refs"], [risk["checkpoint"]])
+            risk_bindings = (timeline.bind(risk["evidence_refs"], [risk["checkpoint"]], presented=order)
                              if risk["checkpoint"] in focus else [])
             row["serious_risks"].append({**risk, "arm": labels[risk["candidate"]], "bindings": risk_bindings})
     freeze_file(folder / "evaluation.json", row)

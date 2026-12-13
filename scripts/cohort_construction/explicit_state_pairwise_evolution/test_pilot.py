@@ -238,3 +238,14 @@ def test_es03_gw_001_truncated_review_is_preserved_without_same_payload_regenera
         assert result["status"] == "ASSISTANT_TURN_INCOMPLETE"
     assert len(gateway.sent) == 1
     assert json.loads((folder / "response.json").read_bytes())["raw_assistant_text"] == "{"
+
+
+def test_es03_ref_002_retained_past_reference_binds_to_later_claim(case):
+    timeline = Timeline(case)
+    assert not timeline.bind(["CP01/E001"], ["CP03"])
+    bound, = timeline.bind(["CP01/E001"], ["CP01", "CP03"], presented=case.order, cover=True)
+    assert bound["applicable_checkpoints"] == ["CP01", "CP03"]
+    assert not timeline.bind(["CP03/E001"], ["CP01"], presented=case.order, cover=True)
+    assert not timeline.bind(["CP01/E002"], ["CP03"], presented=case.order, cover=True)
+    timeline.checkpoints["CP03"]["available_evidence"].remove("E001")
+    assert not timeline.bind(["CP01/E001"], ["CP03"], presented=case.order)

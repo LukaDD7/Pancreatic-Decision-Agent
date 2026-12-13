@@ -38,6 +38,7 @@ Qwen 预检只发送一个无患者数据的 JSON 请求。正式启动前固定
 | ES03-STATE-001 | 旧接口没有显式状态及确定的继承对象。测试比较实际 A0/A1 请求、定向修复和原载荷重放。`test_es03_state_001_one_primary_handoff_and_repair_reuses_valid_decision` |
 | ES03-STATE-002 | 状态字段格式异常可局部发生。修复失败时保留合法 Decision，标记该 A1 轨迹状态不完整。`test_es03_state_002_failed_state_repair_does_not_discard_valid_decision` |
 | ES03-REVIEW-001 | 早期比较缺少对应时点的材料绑定或换序一致时，不能产生方向性反馈。`test_es03_review_001_independent_swap_and_future_binding` |
+| ES03-REF-002 | 实际 Comparator 引用较早时点仍合法的资料时被误拒。程序核对引用在原 CP 及目标 CP 的同段许可。未随请求呈现、撤回或晚于目标的证据仍拒绝。`test_es03_ref_002_retained_past_reference_binds_to_later_claim` |
 | ES03-BLIND-001 | 评估 A0/A1 或策略回放时，额外 State、身份和未来材料会破坏盲态。`test_es03_blind_001_final_decision_only_at_licensed_time` |
 | ES03-EVOLVE-001 | 学习条件的原始轨迹可能不等量，空策略可能被当作独立干预。`test_es03_evolve_001_nested_inputs_and_null_strategy_reuses_baseline` |
 | ES03-GW-001 | 初批 GLM 路由忽略关闭推理请求并耗尽输出。换用证实可用的 `low`，保留截断回执并跳过相同载荷的无效再生成。`test_es03_gw_001_truncated_review_is_preserved_without_same_payload_regeneration` |
