@@ -333,14 +333,16 @@ def _replace_receipt(path, value):
     os.replace(temporary, path)
 
 
-def crossed_completion(directory, key, route, messages, send, *, resume=False):
+def crossed_completion(directory, key, route, messages, send, *, resume=False, retry_truncation=True):
     """Repeat an interrupted CP with the same payload and retain physical attempts."""
     attempts = sorted(directory.glob("attempt-*"), key=lambda path: int(path.name.split("-")[1])) if resume else []
     outcomes = [(attempt, _checked_attempt(attempt, key, route, messages)) for attempt in attempts]
     next_index = int(attempts[-1].name.split("-")[1]) + 1 if attempts else 1
     for retry in range(4):
-        if outcomes and not _retryable(outcomes[-1][1]):
-            break
+        if outcomes:
+            last = outcomes[-1][1]
+            if not _retryable(last) or (not retry_truncation and last.get("finish_reason") == "length"):
+                break
         if retry:
             after = outcomes[-1][1].get("retry_after", "")
             delay = max(3 * 2 ** (retry - 1), int(after) if after.isascii() and after.isdigit() else 0)

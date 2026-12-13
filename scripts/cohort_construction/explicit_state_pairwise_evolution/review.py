@@ -73,7 +73,8 @@ def invoke(role, data, folder, out, gateway, prompts, models, schema, *, single=
         receipt = (_checked_attempt(attempt, key, route, messages) if attempt.exists()
                    else completion(attempt, key, route, messages, send))
     else:
-        receipt = crossed_completion(folder, key, route, messages, send, resume=folder.exists())
+        receipt = crossed_completion(folder, key, route, messages, send, resume=folder.exists(),
+                                     retry_truncation=False)
     status, raw = receipt["status"], receipt.get("raw_assistant_text")
     result = {"status": status, "model": model, "usage": receipt.get("usage"),
               "elapsed_seconds": receipt.get("elapsed_seconds")}

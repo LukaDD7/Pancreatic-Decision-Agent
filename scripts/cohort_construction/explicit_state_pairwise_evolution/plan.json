@@ -17,6 +17,7 @@
   "solver": "deepseek-v4-pro-0813",
   "challenger": "kimi-k3.1-pro",
   "comparator": "z-ai/glm-5.3",
+  "glm_review_reasoning_effort": "low",
   "verifier_preferred": "qwen3.8-max",
   "verifier_fallback": "z-ai/glm-5.3",
   "evolver": "deepseek-v4-pro-0813",

@@ -169,6 +169,10 @@ def prompts_and_routes():
     routes, exclusions = episode_routes(models)
     if exclusions:
         raise NeedsReview(f"ES03_ROUTE_UNAVAILABLE:{exclusions}")
+    # The routed GLM is always-thinking. The Chat Completions gateway confirmed low is supported.
+    glm = routes[PLAN["comparator"]]
+    parameters = {key: value for key, value in glm["parameters"].items() if key != "thinking"}
+    routes[PLAN["comparator"]] = {**glm, "parameters": {**parameters, "reasoning_effort": PLAN["glm_review_reasoning_effort"]}}
     role_models = {role: PLAN[role] for role in CORE_ROLES if role != "verifier"}
     preflight = ROOT / "private/route-preflight-v03/qwen"
     role_models["verifier"] = PLAN["verifier_fallback"]

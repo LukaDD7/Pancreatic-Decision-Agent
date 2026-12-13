@@ -20,7 +20,7 @@ python -m scripts.cohort_construction.explicit_state_pairwise_evolution --stage 
 python -m scripts.cohort_construction.explicit_state_pairwise_evolution.reporting --package
 ```
 
-Qwen 预检只发送一个无患者数据的 JSON 请求。正式启动前固定可运行的核验路由。默认从同级 Track A 工作树读取冻结 Snapshot 和消费模块。可用 `--snapshot`、`--consumer` 明确位置。若 Track A 消费模块已更新，继续使用与 manifest 匹配的本地冻结副本。`--output` 可指定本工作树私有目录中的新输出位置。`smoke` 使用 SCALE-09 DeepSeek 的两条预定重复。`all` 先验证 smoke 的原请求再复用回执。同一输出目录以相同配置续跑。已完成请求按消息、参数、响应及版本的摘要核对。
+Qwen 预检只发送一个无患者数据的 JSON 请求。正式启动前固定可运行的核验路由。现行 GLM 评价路线采用网关确认支持的 `reasoning_effort=low`。归档的 `thinking=disabled` 对该路由未生效，初批比较保留在中止目录。默认从同级 Track A 工作树读取冻结 Snapshot 和消费模块。可用 `--snapshot`、`--consumer` 明确位置。若 Track A 消费模块已更新，继续使用与 manifest 匹配的本地冻结副本。`--output` 可指定本工作树私有目录中的新输出位置。`smoke` 使用 SCALE-09 DeepSeek 的两条预定重复。`all` 先验证 smoke 的原请求再复用回执。同一输出目录以相同配置续跑。已完成请求按消息、参数、响应及版本的摘要核对。
 
 ## 请求与研究解释
 
