@@ -118,8 +118,13 @@ def learning_comparisons(out, timelines, d2, gateway, roles, seed, workers):
                       (("target", DEEPSEEK), ("alternate", KIMI))}
         if all(run.get("status") == "COMPLETE" for run in candidates.values()):
             pairs[patient, repeat] = {name: by_checkpoint(run) for name, run in candidates.items()}
-    comparisons = parallel(list(pairs), lambda job: comparator(timelines[job[0]], pairs[job], job[1], out, gateway, roles, seed),
-                           workers)
+    index = out / "comparison-index.json"
+    sealed = load(index)["findings"] if index.is_file() else []
+    order = dict.fromkeys([*((row["patient"], row["repeat"]) for row in sealed), *pairs])
+    completed = parallel(list(pairs), lambda job: comparator(timelines[job[0]], pairs[job], job[1], out, gateway, roles, seed),
+                         workers)
+    # Keep the feedback order already used by an existing proposal request.
+    comparisons = {pair: completed[pair] for pair in order if pair in completed}
     jobs, items = [], {}
     for (patient, repeat), compared in comparisons.items():
         print(f"Comparator {patient}/r{repeat}: {compared['status']} {len(compared.get('findings', []))} claims", flush=True)
@@ -145,7 +150,7 @@ def learning_comparisons(out, timelines, d2, gateway, roles, seed, workers):
         patient, repeat, ref = identity
         verified[identity] = result
         freeze_file(out / "verification" / patient / f"r{repeat}" / ref / "combined.json", result)
-    _replace_receipt(out / "comparison-index.json", {
+    _replace_receipt(index, {
         "planned_pairs": 4, "comparisons": [
             {"patient": patient, "repeat": repeat, "status": comparisons.get((patient, repeat), {}).get(
                 "status", "CANDIDATE_UNAVAILABLE")}

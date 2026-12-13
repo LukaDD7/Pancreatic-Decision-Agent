@@ -30,6 +30,7 @@ python -m scripts.cohort_construction.track_b_observable.reporting --package
 | TB04-REVIEW-001 | 重复引用和错引影响局部，早期核验前缀、原偏好、正反顺序保留。`test_tb04_review_001_scope_and_repair_keep_siblings_and_raw_preference` |
 | TB04-REVIEW-002 | 机制机会先于当前候选，首点没有虚构前驱。`test_tb04_review_002_opportunities_do_not_consume_current_candidates` |
 | TB04-LEARNING-001 | 学习条件嵌套，研究病例举例隔离，回放读取封存策略。`test_tb04_learning_001_nested_inputs_check_only_deployed_text_and_replay` |
+| TB04-LEARNING-002 | 并发返回顺序不改变反馈对象排列，已使用的反馈顺序在恢复时保持。`test_tb04_learning_002_comparison_completion_order_does_not_change_feedback` |
 | TB04-REVIEW-003 | 换序只交换候选标签，保留 B 超及其他 A/B 医学术语。`test_tb04_review_003_swap_preserves_clinical_letter_terms` |
 | TB04-REVIEW-004 | JSON 模式网关拒绝发生在生成前。保留拒绝回执，以相同 User 和明确的 JSON 响应格式恢复。`test_tb04_review_004_provider_json_keyword_recovers_without_regenerating` |
 | TB04-REVIEW-005 | 只有一个明确 CP 的附注字段可确定性定位。多时点项仅接受一次局部澄清。`test_tb04_review_005_rebind_unique_decorated_cp_with_local_ambiguity` |

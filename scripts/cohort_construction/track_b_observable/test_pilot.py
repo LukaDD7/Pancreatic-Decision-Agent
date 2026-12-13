@@ -10,6 +10,7 @@ import pytest
 from ..natural_decision_probe.evidence import NeedsReview
 from ..natural_decision_probe.runner import PRIVATE, completion
 from ..pairwise_evolution_pilot.execution import Gateway
+from . import study
 from .contracts import (
     BASE_STRATEGY,
     OBSERVABLE_SCHEMA,
@@ -361,6 +362,30 @@ def test_tb04_learning_001_nested_inputs_check_only_deployed_text_and_replay(out
     assert result["deployed"]
     assert run["strategy_sha256"] == seal["strategy_sha256"] and run["system_sha256"] == seal["solver_system_sha256"]
     assert all(payload["messages"][0]["content"] == solver_system(patient.system, "D2", proposed) for payload in sent[2:])
+
+
+def test_tb04_learning_002_comparison_completion_order_does_not_change_feedback(out, monkeypatch):
+    patient = "SCALE-09"
+    timelines = {patient: Timeline(case(patient))}
+    d2 = {(patient, model, repeat): {"status": "COMPLETE", "checkpoints": []}
+          for model in (study.DEEPSEEK, study.KIMI) for repeat in (1, 2)}
+
+    def reversed_completion(jobs, work, workers):
+        return {job: work(job) for job in reversed(jobs)}
+
+    def compare(*_):
+        return {"status": "COMPLETE", "findings": []}
+
+    monkeypatch.setattr(study, "parallel", reversed_completion)
+    monkeypatch.setattr(study, "comparator", compare)
+    first, _ = study.learning_comparisons(out, timelines, d2, None, {}, "seed", 2)
+    assert list(first) == [(patient, 1), (patient, 2)]
+    # Earlier executions can already have sealed a different order in their proposal.
+    (out / "comparison-index.json").write_text(compact({"findings": [
+        {"patient": patient, "repeat": repeat} for repeat in (2, 1)
+    ]}), encoding="utf-8")
+    resumed, _ = study.learning_comparisons(out, timelines, d2, None, {}, "seed", 2)
+    assert list(resumed) == [(patient, 2), (patient, 1)]
 
 
 def test_tb04_legacy_001_old_binding_drops_valid_sibling():
