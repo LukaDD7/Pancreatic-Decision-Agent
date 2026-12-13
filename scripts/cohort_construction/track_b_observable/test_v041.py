@@ -242,3 +242,64 @@ def test_tb041_a_blocked_predecessor_does_not_block_explicit_reset(out):
     assert called == ["CP01", "CP03"]
     assert [point["status"] for point in run["checkpoints"]] == [
         "HTTP_ERROR", "MISSING_PREDECESSOR", "COMPLETE"]
+
+
+def test_tb041_longitudinal_review_does_not_group_across_a_permission_reset(out, monkeypatch):
+    from . import study
+
+    current = replace(case(), segment_starts=(0, 2))
+    groups_seen = []
+    active = {"seen": []}
+    phenomenon = "UNNECESSARY_ESCALATION"
+
+    def send(_, packet):
+        data = json.loads(packet["messages"][-1]["content"])
+        if "observations" in data:
+            rows = data["observations"]
+            groups_seen.append({row["时点"] for row in rows.values()})
+            return reply({"groups": [list(rows)]})
+        common = {"phenomenon": phenomenon, "issue": "同一检查", "evidence_change": "UNCERTAIN",
+                  "opportunity": "YES", "supporting_fact": "当前有观察", "evidence_refs": []}
+        if "current_candidates" not in data:
+            return reply({"opportunities": [{**common, "candidate": "BOTH", "previous_condition": "",
+                                             "condition_status": "NOT_APPLICABLE", "reason": "可评"}]})
+        active["seen"].append((data["focus"], data["previous"], set(data["current_candidates"])))
+        return reply({"findings": [{**common, "candidate": "B", "opportunity_ref": "O1",
+                                    "previous_condition_status": "NOT_APPLICABLE", "event": "SUPPORTED",
+                                    "basis_kind": "CLINICAL", "fact_response": "待处置",
+                                    "uncertainty_response": "仍不明", "action_response": "评估",
+                                    "alternative": "另一方案", "impact": "未知"}]})
+
+    monkeypatch.setattr(study, "MODELS", (TEST_MODEL,))
+    monkeypatch.setattr(study, "REPEATS", (1,))
+    runs = {(current.patient, TEST_MODEL, "D2", 1): {"checkpoints": [
+        {"cp": cp, "output": output()} for cp in current.order]}}
+    roles = ROLES | {"issue-linking": TEST_MODEL}
+    with Gateway({TEST_MODEL: ROUTE}, {}, sender=send) as gateway:
+        results = study.independent_review(out, {current.patient: Timeline(current)}, runs, gateway, roles, "seed", 1,
+                                           pairs=(), mechanism_arms=("D2",), link_opportunities=True)
+    assert active["seen"] == [("CP01", None, {"A"}), ("CP07", "CP01", {"A"}), ("CP03", None, {"A"})]
+    assert groups_seen == [{"CP01", "CP07"}, {"CP03"}]
+    assert all(result["findings"][0]["availability"] == "CANDIDATE_LABEL_UNAVAILABLE" for result in results.values())
+    assert all([row["candidate"] for row in result["unresolved_opportunities"]] == ["A"] for result in results.values())
+    assert load(out / "issue-linking-index.json")[current.patient]["group_count"] == 2
+
+
+def test_tb041_mixed_phenomena_keep_valid_linkage_and_preserve_the_raw_reply(out):
+    candidates = [
+        {"cp": cp, "phenomenon": kind, "issue": "待核的检查", "supporting_fact": "存在该问题",
+         "action_response": "仍待结果"}
+        for cp, kind in (("CP01", "PREMATURE_ADVANCE"), ("CP07", "FAILURE_TO_REVISE"),
+                         ("CP03", "PREMATURE_ADVANCE"), ("CP03", "UNNECESSARY_WAIT"))
+    ]
+    initial = [["N1", "N2", "N3"], ["N4"]]
+    route = ROLES | {"issue-linking": TEST_MODEL}
+    with Gateway({TEST_MODEL: ROUTE}, {}, sender=lambda *_: reply({"groups": initial})) as gateway:
+        result = link_events(case().patient, candidates, out, gateway, route, include_opportunities=True)
+    assert result["status"] == "LINKED"
+    assert result["groups"] == [["N1", "N3"], ["N2"], ["N4"]]
+    assert result["cross_phenomenon_groups_before_projection"] == [initial[0]]
+    assert result["response"]["raw"]["groups"] == initial
+    with Gateway({TEST_MODEL: ROUTE}, {}, sender=lambda *_: reply({"groups": initial[:-1]})) as gateway:
+        result = link_events(case().patient, candidates, out / "missing", gateway, route, include_opportunities=True)
+    assert result["status"] == "UNRESOLVED"

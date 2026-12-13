@@ -109,9 +109,26 @@ def independent_review(out, timelines, runs, gateway, roles, seed, workers, *, p
                     "arm": result["labels"][item["candidate"]], "event": "UNREVIEWED",
                     "supporting_fact": original["supporting_fact"], "action_response": "本次行为缺少可用评审。"})
     def link(patient):
-        order = timelines[patient].order
-        ordered = sorted(events.get(patient, []), key=lambda row: order.index(row["cp"]))
-        return link_events(patient, ordered, out, gateway, roles, include_opportunities=link_opportunities)
+        case = timelines[patient].case
+        indexed = {}
+        for event in events.get(patient, []):
+            position = case.order.index(event["cp"])
+            indexed.setdefault(case.segment_start(position), []).append(event)
+        if not link_opportunities or not any(case.segment_starts[1:]):
+            ordered = sorted(events.get(patient, []), key=lambda row: case.order.index(row["cp"]))
+            return link_events(patient, ordered, out, gateway, roles, include_opportunities=link_opportunities)
+        result = {"status": "LINKED", "groups": [], "items": {}, "members": {}}
+        for start, found in sorted(indexed.items()):
+            prefix = case.order[start]
+            ordered = sorted(found, key=lambda row: case.order.index(row["cp"]))
+            partial = link_events(patient, ordered, out / "link-segments" / prefix, gateway, roles,
+                                  include_opportunities=True)
+            if partial["status"] != "LINKED":
+                result["status"] = "UNRESOLVED"
+            for field in ("items", "members"):
+                result[field].update({f"{prefix}/{ref}": item for ref, item in partial[field].items()})
+            result["groups"].extend([[f"{prefix}/{ref}" for ref in group] for group in partial["groups"]])
+        return result
 
     linked = parallel(list(timelines), link, workers)
 

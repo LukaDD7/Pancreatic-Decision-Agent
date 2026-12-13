@@ -177,7 +177,7 @@ def run_stage(stage, out, old, cases, gateway, roles, seed, args):
     runs, checks = anchor_runs(out, cases, gateway)
     timelines = {name: Timeline(case) for name, case in cases.items()}
     if stage in {"review", "anchors"}:
-        implementation(out, "v041-review", "study.py", "evidence.py", "review.py", "mechanism.py",
+        implementation(out, "v041-review-segment-boundary", "study.py", "evidence.py", "review.py", "mechanism.py",
                        "v041_study.py", "v041_feedback.py", "review-prompts/comparator.md",
                        "review-prompts/evaluator.md", "review-prompts/opportunity.md",
                        "review-prompts/mechanism.md", "review-prompts/verifier.md",

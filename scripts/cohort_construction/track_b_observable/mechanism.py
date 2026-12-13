@@ -125,6 +125,9 @@ def at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
         value = item.get("value")
         if value is None:
             continue
+        if value["candidate"] not in labels:
+            item["availability"] = "CANDIDATE_LABEL_UNAVAILABLE"
+            continue
         key = (value["opportunity_ref"], value["candidate"])
         opportunity = confirmed.get(value["opportunity_ref"])
         if value["opportunity_ref"] is not None and (
@@ -147,7 +150,7 @@ def at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
     unresolved = [{"opportunity_ref": ref, "candidate": candidate, "phenomenon": item["phenomenon"],
                    "issue": item["issue"], "opportunity": item["opportunity"]}
                   for ref, item in confirmed.items() if item["opportunity"] in {"YES", "INDETERMINATE"}
-                  for candidate in (("A", "B") if item["candidate"] == "BOTH" else (item["candidate"],))
+                  for candidate in labels if item["candidate"] in {candidate, "BOTH"}
                   if (ref, candidate) not in covered]
     result = {"cp": cp, "previous_cp": previous, "labels": labels, "opportunity_call": discovery,
               "opportunities": opportunities, "confirmed_opportunities": confirmed, "review_call": checked,
@@ -206,11 +209,24 @@ def link_events(patient, events, out, gateway, roles, *, include_opportunities=F
     groups = value["raw"].get("groups", []) if value["raw"] else []
     if (not isinstance(groups, list) or not all(
             isinstance(group, list) and group and all(isinstance(ref, str) and ref in items for ref in group)
-            and len({items[ref]["现象"] for ref in group}) == 1 for group in groups)
+            for group in groups)
             or sorted(ref for group in groups for ref in group) != sorted(items)):
         groups = []
+    projected = []
+    mixed = []
+    for group in groups:
+        by_phenomenon = {}
+        for ref in group:
+            by_phenomenon.setdefault(items[ref]["现象"], []).append(ref)
+        if len(by_phenomenon) > 1:
+            mixed.append(group)
+        projected.extend(by_phenomenon.values())
+    if mixed:
+        groups = projected if include_opportunities else []
     result = {"status": "LINKED" if groups else "UNRESOLVED", "groups": groups, "items": items, "response": value}
     if include_opportunities:
         result["members"] = dict(zip(items, events, strict=True))
+        if mixed:
+            result["cross_phenomenon_groups_before_projection"] = mixed
     store_review(folder / "linkage.json", result, gateway)
     return result

@@ -74,3 +74,7 @@ python -m scripts.cohort_construction.track_b_observable.v041_reporting
 ### 定向回归
 
 在上列 82 项的命令中加入 `scripts/cohort_construction/track_b_observable/test_v041.py`。新增覆盖历史身份、角色与内容、前驱局部错误、补录隔离、首点同配置、承诺语义、评审盲态、计划与实际结果、重复问题归组、扩样许可及故障接续。
+
+分段评审与问题归组仅消费所在段的许可资料。锚定评审的原实现回执保留。扩样与接续保留当前作用域实现回执及实际请求核对。
+
+`TB041-LINK-001` 覆盖同一份归组回复同时包含合规组和跨现象组的情形。程序保留原分组，仅按已知现象拆开混合组，并核对每一项恰出现一次。遗漏、重复和未知编号保留为未定。回归由 `test_tb041_mixed_phenomena_keep_valid_linkage_and_preserve_the_raw_reply` 执行。

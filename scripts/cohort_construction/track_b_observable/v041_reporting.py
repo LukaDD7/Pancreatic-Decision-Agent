@@ -84,7 +84,11 @@ def load_cohorts(out):
 
 def common_reviews(out, cases, primary):
     dataset = {(r["patient"], r["model"], f"r{r['repeat']}", r["arm"], r["cp"]): r for r in primary}
-    native = Counter((r["patient"], r["model"], f"r{r['repeat']}", r["arm"]) for r in primary
+    segments = {(name, cp): case.segment_start(position) for name, case in cases.items()
+                for position, cp in enumerate(case.order)}
+    lengths = Counter((name, start) for (name, _), start in segments.items())
+    native = Counter((r["patient"], r["model"], f"r{r['repeat']}", r["arm"], segments[r["patient"], r["cp"]])
+                     for r in primary
                      if r["management_available"] and len(r["native"]) == 2)
     rows = []
     for row in optional(out / "independent-review-index.json", []):
@@ -93,6 +97,7 @@ def common_reviews(out, cases, primary):
         patient, model, repeat, pair, cp = row["key"].split("/")
         arms = pair.split("-vs-")
         frame = [dataset[patient, model, repeat, arm, cp] for arm in arms]
+        start = segments[patient, cp]
         item = optional(out / "common" / row["key"] / "evaluation.json", {})
         evaluation = item.get("value") or {}
         preference = item.get("preference")
@@ -102,7 +107,7 @@ def common_reviews(out, cases, primary):
                      "status": row["status"], "first": frame[0]["segment_first"], "preference": preference,
                      "raw_preference": item.get("raw_preference"), "usable": bool(row["usable"]),
                      "native_chain": pair == "D1-vs-D2" and all(
-                         native[patient, model, repeat, arm] == len(cases[patient].order) for arm in arms),
+                         native[patient, model, repeat, arm, start] == lengths[patient, start] for arm in arms),
                      "both_management": all(c["management_available"] for c in frame),
                      "evaluation": evaluation, "risks": [risk.get("value") for risk in item.get("serious_risks", [])
                                                           if risk.get("value")],
@@ -129,7 +134,7 @@ def longitudinal(out, primary):
             if value is None:
                 final.append({**base, "status": "UNREVIEWED_ITEM", "reason": entry["availability"]})
                 continue
-            arm = row["labels"][value["candidate"]]
+            arm = row["labels"].get(value["candidate"])
             state = states.get((patient, model, repeat, arm, cp), {})
             prior = states.get((patient, model, repeat, arm, row["previous_cp"]), {})
             status = "AVAILABLE" if entry["availability"] in GOOD else "UNREVIEWED_ITEM"
@@ -143,7 +148,7 @@ def longitudinal(out, primary):
             final.append({**base, "status": "EXCLUSION_COMMENT", "reason": exclusion})
         for item in row["initial_fact_issues"]:
             if value := item.get("value"):
-                final.append({**base, **value, "arm": row["labels"][value["candidate"]],
+                final.append({**base, **value, "arm": row["labels"].get(value["candidate"]),
                               "status": "FIRST_POINT_FACT", "reason": item["availability"]})
     return final
 
@@ -256,6 +261,37 @@ def coverage_table(primary):
     return table(["模型", "臂", "范围", "计划", "管理可用", "两字段皆缺", "原生 E/U 齐", "状态补录", "表达冲突", "原生空列表"], rows)
 
 
+def sampling_table(root, cases):
+    actual = read_runs(root)
+    output = {}
+    for run in actual.values():
+        for row in run["checkpoints"]:
+            if row["output"] is not None:
+                value = row["output"]
+                output[run["patient"], run["model"], run["arm"], run["repeat"], row["cp"]] = (
+                    value["mode"], value.get("direction"))
+    mixed = []
+    first_differences = []
+    for patient, model in product(cases, MODELS):
+        case = cases[patient]
+        for arm in ("D0", "D1", "D2"):
+            pairs = [[output.get((patient, model, arm, n, cp)) for n in (1, 2)] for cp in case.order]
+            comparable = [pair for pair in pairs if all(pair)]
+            if comparable:
+                mixed.append([patient, model, arm, len(comparable), sum(a[0] == b[0] for a, b in comparable),
+                              sum(a[1] == b[1] for a, b in comparable) if arm != "D0" else "NA"])
+        for index, cp in enumerate(case.order):
+            if index != case.segment_start(index):
+                continue
+            for repeat in (1, 2):
+                pair = [output.get((patient, model, arm, repeat, cp)) for arm in ("D1", "D2")]
+                if all(pair):
+                    first_differences.append(pair[0] != pair[1])
+    lines = [f"首点 D1/D2 同请求独立采样 {len(first_differences)} 个配对，"
+             f"Mode 或首选方向不同 {sum(first_differences)} 对。", ""]
+    return lines + table(["病例", "模型", "臂", "两次均有管理", "Mode 相同", "首选相同"], mixed)
+
+
 def common_table(rows):
     groups = defaultdict(list)
     for row in rows:
@@ -279,15 +315,17 @@ def phenomenon_table(rows, groups):
         statuses = Counter(r["event"] for r in eligible)
         usable = [r for r in observations if r["status"] == "AVAILABLE"]
         patients = {r["patient"] for r in eligible}
+        supported_patients = {r["patient"] for r in support}
         problems = [item for entry in groups.values() for item in entry.get("problems", []) if item["phenomenon"] == kind]
+        linked = {patient for patient, entry in groups.items() if entry["status"] == "LINKED"}
 
         def cells(items):
             return len({(r["patient"], r["model"], r["repeat"], r["arm"], r["cp"]) for r in items})
 
-        counts.append([PHENOMENA[kind], len(patients) if eligible else "NA", len({r["patient"] for r in support}),
-                       sum(item["opportunity_yes"] for item in problems) if eligible and all(
-                           groups.get(p, {}).get("status") == "LINKED" for p in patients) else "NA",
-                       sum(item["observed_supported"] for item in problems) if support else ("NA" if not eligible else 0),
+        counts.append([PHENOMENA[kind], len(patients) if eligible else "NA", len(supported_patients),
+                       sum(item["opportunity_yes"] for item in problems) if eligible and patients <= linked else "NA",
+                       sum(item["observed_supported"] for item in problems)
+                       if eligible and supported_patients <= linked else "NA",
                        cells(eligible) if eligible else "NA", cells(support), len(eligible),
                        statuses["SUPPORTED"], statuses["REFUTED"], statuses["INDETERMINATE"], statuses["UNREVIEWED"],
                        sum(r["opportunity"] == "NO" for r in usable),
@@ -442,6 +480,14 @@ def write_report(out, old):
     comparisons = optional(out / "feedback/historical-findings.json", [])
     events = optional(out / "feedback/historical-events.json", [])
     independent = optional(out / "feedback/index.json", {})
+    source_checks = optional(old.parent / "PI-逐点原文复核.json", {})
+
+    def claim_verdict(row):
+        key = f"findings/{row['patient']}/r{row['repeat']}/{row['id']}"
+        return independent.get(key, {}).get("verdict") or {}
+
+    classification_counts = Counter(CATEGORY.get(claim_verdict(row).get("classification"), "未评")
+                                    for row in comparisons if row["original_combined"]["passed"])
     anchor_checks = load(out / "primary-checks.json")
     stats = anchor_checks["engineering"]
     management_total = sum(row["management_available"] for row in load(out / "primary-index.json"))
@@ -456,14 +502,17 @@ def write_report(out, old):
         f"D2 为 {old_counts['D2']}/{len(historical_nonfirst['D2'])}。D1 受影响答复中，"
         f"{sum(row['management_unchanged'] for row in changed)}/{len(changed)} 的七个管理字段在局部修订前后逐值一致。",
         f"- 固定原文和实际前驱的配对复验中，旧呈现 "
-        f"{sum(r.get('view') == 'assistant' and len(r.get('native_state_keys', [])) == 2 for r in diagnostic)} 次同时表达 E/U，"
-        f"新呈现 {sum(r.get('view') == 'context' and len(r.get('native_state_keys', [])) == 2 for r in diagnostic)} 次同时表达。"
+        f"{sum(r.get('view') == 'assistant' and len(r.get('native_state_keys', [])) == 2 for r in diagnostic)}/"
+        f"{sum(r.get('view') == 'assistant' for r in diagnostic)} 同时表达 E/U，"
+        f"新呈现 {sum(r.get('view') == 'context' and len(r.get('native_state_keys', [])) == 2 for r in diagnostic)}/"
+        f"{sum(r.get('view') == 'context' for r in diagnostic)} 同时表达。"
         "配对诊断同时改变了历史消息角色及其必要说明，无法估计两者各自贡献。",
         f"- 新主矩阵中 D1 非首点首答可用 E/U 不完整 {stats['D1']['first_native_incomplete']}/{stats['D1']['nonfirst']}，"
         f"D2 为 {stats['D2']['first_native_incomplete']}/{stats['D2']['nonfirst']}。首点在独立采样下另行计算。"
         "共同管理和机制代理评价保留各自的不确定性。",
         f"- 旧 Comparator 的 {len(comparisons)} 项主张中有 "
         f"{sum(bool(r['original_combined']['passed']) for r in comparisons)} 项按旧程序判为双向通过。"
+        f"双向通过项的遮蔽复判分布为 {distribution(classification_counts.elements())}。"
         f"原机制代理支持 {len(events)} 项进入复判。独立复判在遮蔽旧偏好和提案的条件下执行。",
         "",
     ]
@@ -475,7 +524,8 @@ def write_report(out, old):
               "同一时点并列时使用第一次重复。旧冻结病例、许可、题干、源片段和各次 User 字符串按摘要复验。"
               "历史管理来源为本轨迹真实前驱的七个管理字段。D1 的既往状态为空，"
               "D2 从最近时点传递首答中合法的 E/U，缺失维持缺失。局部修订和确定性字段投影各有账。",
-              "", *table(["病例", "模型", "历史类别", "真实时点", "重复", "旧呈现原生 E/U", "新呈现原生 E/U"], [
+              "", "旧 D1 非首点两字段皆缺按模型分布为 "
+              + distribution(row["model"] for row in changed) + "。", "", *table(["病例", "模型", "历史类别", "真实时点", "重复", "旧呈现原生 E/U", "新呈现原生 E/U"], [
                   [patient, row["model"], row["historical_type"], row["cp"], row["repeat"],
                    next((len(x["native_state_keys"]) for x in row["technical_comparison_runs"] if x["view"] == "assistant"), "NA"),
                    next((len(x["native_state_keys"]) for x in row["technical_comparison_runs"] if x["view"] == "context"), "NA")]
@@ -489,13 +539,13 @@ def write_report(out, old):
         mechanism = longitudinal(root, primary)
         groups = optional(root / "issue-linking-index.json", {})
         scope = "原两例" if root == out else next(iter(cases))
-        lines += [f"### {scope}", "", *coverage_table(primary),
+        lines += [f"### {scope}", "", *coverage_table(primary), *sampling_table(root, cases),
                   "共同管理盲评的非首点用于 Memory 主比较。完整原生链要求相应 D1 和 D2 轨迹的每个计划点"
-                  "均有首答合法 E/U 和可用管理建议。所有管理输出口径保留同一批可用管理推荐。"
+                  "均有首答合法 E/U 和可用管理建议。遇到许可重置时依据所在段计算。所有管理输出口径保留同一批可用管理推荐。"
                   "完整链的条件性筛选可能改变病例或时点构成。", "",
                   *common_table(blinded),
                   "机会原条目按代理评审分别列账。候选×CP 一列在每个现象内去重。患者内问题来自同一患者"
-                  "按临床对象和条件归并。候选或重复多次观察仍属同一患者。", "",
+                  "按临床对象和条件归并，存在许可重置时在段内归并。候选或重复多次观察仍属同一患者。", "",
                   *phenomenon_table(mechanism, groups)]
         lines += [f"未取得可用纵向评审的问题或项目 {sum(r['status'] in {'UNREVIEWED', 'UNREVIEWED_ITEM'} for r in mechanism)}。"
                   "临床团队的历史计划与患者后来结局均按时间及用途隔离。", ""]
@@ -511,8 +561,15 @@ def write_report(out, old):
             state = [{key: value for key, value in row.items() if key not in {"completion_id", "decision"}}
                      for row in primary if row["patient"] == patient]
             this_mech = [r for r in mechanism if r["patient"] == patient]
+            excerpts = {}
+            timeline = timelines[patient]
+            for cp in timeline.order:
+                refs = list(source_checks.get(patient, {}).get(cp, {}).get("sources", []))
+                refs.extend(ref for row in this_mech if row["cp"] == cp for ref in refs_from(row))
+                excerpts[cp] = source_book(timeline, cp, dict.fromkeys(refs))
             emit(f"02-逐点原生补录与纵向评价/{patient}.json", {
                 "per_checkpoint": state, "mechanism": this_mech,
+                "evidence_by_checkpoint": excerpts,
                 "clinical_issue_grouping": groups.get(patient), "visible_order": list(cases[patient].order)}, patient)
             current_common = [r for r in blinded if r["patient"] == patient]
             for row in current_common:
@@ -561,10 +618,8 @@ def write_report(out, old):
               *table(["材料", "真实时点", "原双向", "确切提案回指", "遮蔽复判", "复判范围"], [
                   [row["material_id"], row["cp"], "支持" if row["original_combined"]["passed"] else "未通过",
                    "、".join(group for group, refs in row["explicit_proposal_references"].items() if refs) or "未见",
-                   CATEGORY.get((independent.get(f"findings/{row['patient']}/r{row['repeat']}/{row['id']}", {}).get(
-                       "verdict") or {}).get("classification"), "未评"),
-                   brief((independent.get(f"findings/{row['patient']}/r{row['repeat']}/{row['id']}", {}).get(
-                       "verdict") or {}).get("scope_limit", ""), 120)]
+                   CATEGORY.get(claim_verdict(row).get("classification"), "未评"),
+                   brief(claim_verdict(row).get("scope_limit", ""), 120)]
                   for row in comparisons
               ])]
     index_rows = []
@@ -576,8 +631,16 @@ def write_report(out, old):
                            row.get("checkpoints", []), ran.get("trajectories", 0), row["historical_development"]])
     lines += ["## Track A 增量交付", "", "计划顺序取 Track A 的正式批次。前两批可逐例进入。最后三例只在该批"
               "齐备后按锁定版本运行。既往开发暴露单独披露。", "",
+              ("本轮病例范围限于两例开发诊断。独立临床复核、真实新增情景及泛化仍需后续样本。"
+               if new_count == 0 else f"本轮使用 {new_count} 份新增冻结交付。扩样结果按开发批次及版本分层。"), "",
               *table(["批次", "病例", "状态", "依据", "许可时点", "已记录轨迹", "历史开发暴露"], index_rows)]
-    emit("10-新增病例索引.json", {"batch_order": inventory.get("batch_order", {}), "rows": index_rows})
+    anchor_readback = optional(out.parent / "anchor-ingress-readback/check.json", {})
+    if anchor_readback.get("SCALE-05", {}).get("status") == "VERIFIED_FROZEN":
+        lines += ["已用自动重建的 SCALE-05 对通用接入执行冻结 User、许可和分段前缀的离线回读。"
+                  "原两例主矩阵沿用原 PI-Review 输入。", ""]
+    emit("10-新增病例索引.json", {"batch_order": inventory.get("batch_order", {}),
+                                    "checked_at": inventory.get("checked_at"),
+                                    "automation_anchor_readback": anchor_readback, "rows": index_rows})
     all_attempts, attempts = usage_report(out)
     xml = out.parent / "regression.xml"
     regression = "回归回执待写入"
