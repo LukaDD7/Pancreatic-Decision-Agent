@@ -1,5 +1,6 @@
 """Independent opportunity assessment and observed behavior at each licensed time."""
 
+import re
 from typing import Literal
 
 from pydantic import Field
@@ -67,6 +68,15 @@ class ReplayObservation(Wire):
 
 
 GOOD = {"INITIAL_VALID", "ROLE_REPAIRED"}
+REPLAY_LOCATOR = re.compile(
+    r"(?<![A-Za-z0-9])(?:SCALE[-_ ]?\d+(?:\s*/\s*CP\d+)?|CP\d+|[TC]\d{2}-R[12]|F\d{2}-R[12]-\d{2})"
+    r"(?![A-Za-z0-9])", re.IGNORECASE,
+)
+TARGET_INTRO = re.compile(
+    r"(?:^|(?<=[。；\n]))\s*(?:在|针对|对于)(?:类似)?"
+    r"(?P<locators>(?:\s|SCALE[-_ ]?\d+|CP\d+|[/–—-]|的|或|及之后|至|和|、)+)"
+    r"(?:的情境中|的情况下)?[，,]\s*", re.IGNORECASE,
+)
 
 
 def items_for(role, schema, field, response, cp, timeline, data, folder, out, gateway, roles):
@@ -149,11 +159,20 @@ def at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
     return result
 
 
+def blind_replay_target(target):
+    """Project the sealed clinical criteria without exposing research locators."""
+    def blind(text):
+        text = TARGET_INTRO.sub(lambda match: "" if REPLAY_LOCATOR.search(match["locators"]) else match[0], text)
+        return REPLAY_LOCATOR.sub("[研究定位已遮蔽]", text)
+
+    return {field: blind(target[field]) for field in ("applicable_when", "expected_behavior", "potential_regression")}
+
+
 def replay_at(timeline, cp, candidates, labels, target, folder, out, gateway, roles, phrases=()):
     position = timeline.prefix(cp)
     before = position[-2] if len(position) > 1 else None
     data = {"clinical_timeline": timeline.packet(cp), "focus": cp, "previous": before,
-            "observable_behavior": {field: target[field] for field in ("applicable_when", "expected_behavior", "potential_regression")},
+            "observable_behavior": blind_replay_target(target),
             "candidates": {label: {point: review_view(candidates[key][point], phrases=phrases)
                                     for point in ((before, cp) if before else (cp,))}
                            for label, key in labels.items()}}

@@ -11,6 +11,7 @@ from ..natural_decision_probe.evidence import NeedsReview
 from ..natural_decision_probe.runner import PRIVATE, completion
 from ..pairwise_evolution_pilot.execution import Gateway
 from . import study
+from .audit import proposal_source_bindings
 from .contracts import (
     BASE_STRATEGY,
     OBSERVABLE_SCHEMA,
@@ -24,8 +25,15 @@ from .evidence import Timeline
 from .evolution import GROUPS, freeze_strategy, learning_input
 from .inputs import Case, load, text_hash
 from .legacy import old_bind
-from .mechanism import at_point
-from .review import comparator, evaluation, invoke, review_system, shared_scope, verify_orientation
+from .mechanism import at_point, replay_at
+from .review import (
+    comparator,
+    evaluation,
+    invoke,
+    review_system,
+    shared_scope,
+    verify_orientation,
+)
 from .solver import Job, messages_for, trajectory
 
 TEST_MODEL = "synthetic-model"
@@ -34,7 +42,7 @@ ROUTE = {"provider": "boyu", "endpoint": "https://model.invalid/v1/chat/completi
          "reported_model": TEST_MODEL}
 SYSTEM = "通用决策任务。区分计划、实施和结果。\n\n## 输出\n\n简洁 JSON。"
 ROLES = dict.fromkeys(("comparator", "verifier", "evaluator", "opportunity", "mechanism",
-                      "evolver", "strategy-check"), TEST_MODEL)
+                      "evolver", "strategy-check", "replay-review"), TEST_MODEL)
 
 
 def case(patient="TEST-01"):
@@ -386,6 +394,55 @@ def test_tb04_learning_002_comparison_completion_order_does_not_change_feedback(
     ]}), encoding="utf-8")
     resumed, _ = study.learning_comparisons(out, timelines, d2, None, {}, "seed", 2)
     assert list(resumed) == [(patient, 2), (patient, 1)]
+
+
+def test_tb04_replay_001_wire_hides_locators_but_preserves_sealed_clinical_conditions(out):
+    timeline = Timeline(case())
+    target = {
+        "applicable_when": "在SCALE-00/CP40已有专用影像且临床指征明确时，核实最低证据要求。",
+        "expected_behavior": "在类似 SCALE-00/CP40 或 SCALE-01/CP41 的情境中，评估继续管理。"
+                             "在 SCALE-00 的 CP40–CP41，若诊断仍不明确，继续取材。",
+        "potential_regression": "遗漏候选治疗前的检查。",
+        "instruction": "未授权的提案建议不进入评审视图。",
+    }
+    original = compact(target)
+    sent = []
+
+    def transport(_, payload):
+        sent.append(json.loads(payload["messages"][-1]["content"]))
+        return reply({"observations": []})
+
+    records = {name: {cp: output() for cp in timeline.order} for name in ("baseline", "comparison")}
+    with Gateway({TEST_MODEL: ROUTE}, {}, sender=transport) as gateway:
+        replay_at(timeline, "CP07", records, {"A": "comparison", "B": "baseline"}, target,
+                  out / "target", out, gateway, ROLES)
+    assert len(sent) == 1 and set(sent[0]["candidates"]) == {"A", "B"}
+    assert sent[0]["observable_behavior"] == {
+        "applicable_when": "在[研究定位已遮蔽]已有专用影像且临床指征明确时，核实最低证据要求。",
+        "expected_behavior": "评估继续管理。若诊断仍不明确，继续取材。",
+        "potential_regression": "遗漏候选治疗前的检查。",
+    }
+    assert compact(target) == original
+    assert all(locator not in compact(sent) for locator in ("SCALE-00", "SCALE-01", "CP40", "CP41", "CP03"))
+
+
+def test_tb04_learning_003_proposal_locator_audit_resolves_only_supplied_scope():
+    patient = "SCALE-00"
+    timeline = Timeline(case(patient))
+    payload = {"cases": [{"case": patient, "clinical_timeline": timeline.packet(timeline.order[-1]),
+                          "target_trajectories": [{"trajectory": "T00-R1",
+                                                   "checkpoints": [{"id": "T00-R1/CP01"}]}],
+                          "verified_pairwise_findings": [{"id": "F00-R1-04"}]}]}
+    references = ["回查 F00-R1-04：诊疗条件。", f"{patient}/CP07：当地材料。",
+                  f"{patient}/T00-R1/CP01：当前判断。",
+                  "F00-R1-04 与 F00-R1-09：两个位置。", "F00-R1-08：无对应材料。"]
+    proposal = {"analysis": {"supporting_material": references}}
+    bindings = proposal_source_bindings(proposal, payload, {patient: timeline})
+    assert [row["binding"] for row in bindings] == [
+        "BOUND_MATERIAL", "BOUND_CHECKPOINT", "BOUND_MATERIAL", "AMBIGUOUS", "UNRESOLVED",
+    ]
+    assert bindings[2]["candidates"] == ["T00-R1/CP01"]
+    assert [row["reference"] for row in bindings] == references
 
 
 def test_tb04_legacy_001_old_binding_drops_valid_sibling():
