@@ -53,7 +53,7 @@ class ObservationScope:
 
 
 def decision_interval(checkpoint: Checkpoint):
-    boundary = checkpoint.boundary
+    boundary = checkpoint.reconstructed_upper_bound or checkpoint.boundary
     if boundary is None:
         return None
     if checkpoint.anchor_type is not None:
@@ -213,8 +213,8 @@ def materialize_episode(
             row["reason"] = "CP_NOT_MATERIALIZED_IN_RUN"
         elif memory["checkpoint_id"] != row["checkpoint_id"]:
             raise ValueError("EPISODE_MEMORY_CHECKPOINT_MISMATCH")
-        elif semantic is None and not memory["evidence"]:
-            row["reason"] = "NO_VISIBLE_EVIDENCE"
+        elif memory.get("status") == "HELD" or (semantic is None and not memory["evidence"]):
+            row.update(status="HELD", reason="NO_VISIBLE_EVIDENCE")
         else:
             row.update(
                 status="PROVISIONAL_READY",

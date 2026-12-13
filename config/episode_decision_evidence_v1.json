@@ -1,0 +1,11 @@
+{
+  "version": "decision-evidence-v1",
+  "excluded_clinical_document_types": [
+    "手术交接表",
+    "手术交接核查表",
+    "手术患者交接核查表",
+    "手术患者交接核查表NEW",
+    "手术准备清单",
+    "术前准备清单"
+  ]
+}
