@@ -84,10 +84,16 @@ def learning_input(group, timelines, runs, comparisons, verification, prompts):
                     checked = verification[entry["id"]]
                     if checked["passed"]:
                         references.add(entry["id"])
+                        finding = entry["finding"]
+                        original, swapped = (checked[key]["value"] for key in ("original", "swapped"))
                         feedback.append({"id": entry["id"], "repeat": comparison["repeat"],
-                                         "target_candidate": target_label, **entry["finding"],
-                                         "independently_verified_scope": checked["original"]["value"]["verified_scope"],
-                                         "swap_verified_scope": swap_labels(checked["swapped"]["value"]["verified_scope"])})
+                                         "target_candidate": target_label, "clinical_issue": finding["clinical_issue"],
+                                         "checkpoints": finding["checkpoints"], "evidence_refs": finding["evidence_refs"],
+                                         "verified_preference": original["verified_preference"],
+                                         "independently_verified_scope": original["verified_scope"],
+                                         "independently_verified_reason": original["reason"],
+                                         "swap_verified_scope": swap_labels(swapped["verified_scope"]),
+                                         "swap_verified_reason": swap_labels(swapped["reason"])})
             case["verified_pairwise_findings"] = feedback
         data["cases"].append(case)
     return data, references
