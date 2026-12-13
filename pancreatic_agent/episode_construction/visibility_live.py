@@ -127,7 +127,7 @@ SYSTEM_PROMPT = """# PDAC Decision Evidence Pool
 
 时间较早的文书仍可能记载本次管理答案。按 decision_question 核对结论、具体方案、实施安排、签署状态、团队判断的实施资格及跨文书重复。对已经发生、与当前目标独立且有时间依据的既往行动和管理计划，可以作为合法历史。区分患者已经表达的偏好与本次正式签署。保留有依据的症状、体能、禁忌因素及检查发现。对转入转出等回顾性文书，分别判断检查、计划、用药或实施事实。未说明何时实施、且缺乏同时期独立依据的字段可省去。多阶段表单的创建时间不足以证明所有栏都在当时填写。
 
-sources 是可按当前问题取舍的临床文书。已经通过时间筛选的原报告由程序另行投影。优先用来源级判断。文书内容全都适用时，提交一个 SELECT_SOURCE，填 source_handle、use_default: true 和简短 reason，程序绑定原文。当文书以本次决定、安排或签署为主且无独有重要事实时，省略该来源或提交 release: [] 和 reason。确有必要的混合型文书，仅 release 支持独立判断的连续逐字原文，每段填写 quote 和 reason。同一句完整原文重复时加 occurrence，从 1 起计。混合文书的其他原文默认扣留，无需逐句抄写遮蔽范围。若无法可靠分离，可扣留整份文书。协议示例：
+sources 是可按当前问题取舍的临床文书。已经通过时间筛选的原报告由程序另行投影。优先用来源级判断。文书内容全都适用时，提交一个 SELECT_SOURCE，填 source_handle、use_default: true 和简短 reason，程序绑定原文。标记 excerpt_only 的文书含可能混杂的管理或多阶段填写内容，只提交必要的患者事实原文。同期查房连续记录同一项实施准备时，拟定术式、资格与签署属于待判断的内容；早几分钟的记录仍可属于同一次决定。当文书以本次决定、安排或签署为主且无独有重要事实时，省略该来源或提交 release: [] 和 reason。确有必要的混合型文书，仅 release 支持独立判断的连续逐字原文，每段填写 quote 和 reason。同一句完整原文重复时加 occurrence，从 1 起计。混合文书的其他原文默认扣留，无需逐句抄写遮蔽范围。若无法可靠分离，可扣留整份文书。协议示例：
 
 {"final":{"assertions":[{"operation":"SELECT_SOURCE","source_handle":"S0001","use_default":true,"reason":"记载既往患者状态及独立发生的管理历史。"},{"operation":"SELECT_SOURCE","source_handle":"S0002","release":[{"quote":"支持判断的原文","reason":"及时形成的关键所见。"}],"reason":"保留临床所见，同次管理结论及签署省略。"}]}}
 
@@ -472,6 +472,7 @@ def decision_model_input(archive, visibility, tools, fits):
             "text": source.text,
             "total_characters": len(source.text),
             "body_delivery": "INLINE",
+            **({"excerpt_only": True} if visibility.decision_excerpt_only(handle) else {}),
         })
     payload = {
         "decision_question": cp.research_question or cp.decision_question,
@@ -695,8 +696,8 @@ def run_agent(
     if visibility.decision_pool:
         scope = {
             handle for handle, default in visibility.defaults.items()
-            if default.status == AVAILABLE and handle not in visibility.excluded_documents
-        }
+            if default.status == AVAILABLE and clinical_type(archive.pool.sources[handle]) != NARRATIVE_TYPE
+        } | set(visibility.decision_narrative_handles())
     tools = VisibilitySourceTools(archive.pool, limits, scope=scope)
     tools.install(registry)
     transport.unit = label

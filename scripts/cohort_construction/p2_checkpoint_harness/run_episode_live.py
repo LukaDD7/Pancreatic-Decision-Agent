@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import ExitStack, closing
+from dataclasses import replace
 import fcntl
 import hashlib
 import json
@@ -52,7 +53,7 @@ def observation_scope(sources, alias):
 
 
 def freeze_general_user_inputs(episode_path, construction_path, output_path, episode_sha256):
-    from pancreatic_agent.episode_construction.evidence_visibility import DECISION_POLICY_VERSION
+    from pancreatic_agent.episode_construction.evidence_visibility import DECISION_POLICY_VERSIONS
     from scripts.cohort_construction.natural_decision_probe.batch import continuous_inputs, make_scope
     from scripts.cohort_construction.natural_decision_probe.evidence import compare, dialogue_order, load_episode
     from scripts.cohort_construction.natural_decision_probe.runner import _check_turns, freeze_turns
@@ -61,7 +62,7 @@ def freeze_general_user_inputs(episode_path, construction_path, output_path, epi
     manifest_path = episode_path.parent.parent / "run-manifest.json"
     manifest = json.loads(manifest_path.read_bytes()) if manifest_path.is_file() else {}
     segments = []
-    if manifest.get("policy_version") == DECISION_POLICY_VERSION:
+    if manifest.get("policy_version") in DECISION_POLICY_VERSIONS:
         _, snapshots, binding = load_episode(
             episode_path, construction_path, expected=episode_sha256, verify_continuity=True,
         )
@@ -75,7 +76,13 @@ def freeze_general_user_inputs(episode_path, construction_path, output_path, epi
                 groups.append([])
             groups[-1].append(snapshot)
         for group in groups:
-            scoped_turns = freeze_turns(group, questions={item.cp: GENERAL_QUESTION for item in group})
+            # Research ordering intervals stay in the Episode receipt. The Solver
+            # receives the actual evidence cutoff and its recorded precision.
+            visible = [
+                replace(item, decision_time={key: item.decision_time[key] for key in ("original", "precision")})
+                for item in group
+            ]
+            scoped_turns = freeze_turns(visible, questions={item.cp: GENERAL_QUESTION for item in group})
             scoped_permissions = make_scope("REAL_DEVELOPMENT_REPLAY", {
                 **binding, "authorization_basis": DEVELOPMENT_SCOPE, "append_only": True,
             }, scoped_turns)

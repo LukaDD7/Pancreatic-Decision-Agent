@@ -18,6 +18,7 @@ POLICY_VERSION = "evidence-visibility-v0.5"
 DECISION_POLICY_PATH = Path(__file__).resolve().parents[2] / "config/episode_decision_evidence_v1.json"
 DECISION_POLICY = json.loads(DECISION_POLICY_PATH.read_bytes())
 DECISION_POLICY_VERSION = DECISION_POLICY["version"]
+DECISION_POLICY_VERSIONS = frozenset({"decision-evidence-v1", DECISION_POLICY_VERSION})
 DECISION_EXCLUDED_TYPES = frozenset(
     kind.casefold() for kind in DECISION_POLICY["excluded_clinical_document_types"]
 )
@@ -590,11 +591,29 @@ class CheckpointVisibility:
                             AVAILABLE, "BOUND_REPORT_ISSUANCE_AT_CP", self.defaults[handle].clock_indices,
                         )
             for handle, source in pool.sources.items():
-                if (source.authorized and clinical_type(source) == NARRATIVE_TYPE
-                        and any(unicodedata.normalize("NFKC", kind).strip().casefold() in DECISION_EXCLUDED_TYPES
-                                for kind in ((source.clinical_source_type or "").partition(" · ")[2],
-                                             source.source_title or ""))):
+                if not source.authorized or clinical_type(source) != NARRATIVE_TYPE:
+                    continue
+                kinds = self.document_types(source)
+                if kinds & DECISION_EXCLUDED_TYPES:
                     self.excluded_documents.update(pool.duplicate_groups[pool.duplicate_keys[handle]])
+
+    @staticmethod
+    def document_types(source):
+        return {
+            unicodedata.normalize("NFKC", kind).strip().casefold()
+            for kind in ((source.clinical_source_type or "").partition(" · ")[2], source.source_title or "")
+        }
+
+    def decision_excerpt_only(self, handle):
+        kinds = self.document_types(self.pool.sources[handle])
+        if kinds.intersection(DECISION_POLICY["excerpt_only_clinical_document_types"]):
+            return True
+        return self.cp.boundary is not None and any(
+            kind.endswith(tuple(DECISION_POLICY["same_day_excerpt_only_type_suffixes"])) for kind in kinds
+        ) and any(
+            clock.window.start.date() == self.cp.boundary.start.date()
+            for clock in clocks_with(self.pool.clocks[handle], BODY | CREATED)
+        )
 
     def decision_narrative_handles(self):
         """One source per eligible narrative copy group, regardless of CP citation."""
@@ -1037,6 +1056,7 @@ class CheckpointVisibility:
                 not isinstance(handle, str)
                 or handle not in pool.sources
                 or pool.duplicate_keys[handle] not in review
+                or (self.decision_pool and handle != review[pool.duplicate_keys[handle]])
             ):
                 receipt["reason"] = "SOURCE_OUTSIDE_SELECTION_SCOPE"
                 issues.append({
@@ -1094,7 +1114,10 @@ class CheckpointVisibility:
                     if self.defaults[handle].status != AVAILABLE or handle in self.excluded_documents:
                         raise ValueError("SOURCE_OUTSIDE_DECISION_EVIDENCE_POOL")
                     if row.get("use_default") is True:
-                        if row.get("release") or row.get("withhold") or not isinstance(row.get("reason"), str) or not row["reason"].strip():
+                        if self.decision_excerpt_only(handle):
+                            raise ValueError("MIXED_DOCUMENT_REQUIRES_EXCERPT_SELECTION")
+                        if (row.get("release") or row.get("withhold")
+                                or not isinstance(row.get("reason"), str) or not row["reason"].strip()):
                             raise ValueError("INVALID_DEFAULT_SOURCE_SELECTION")
                         selections[key] = None
                         receipt.update(application="APPLIED", basis="AGENT_CLEARED_DEFAULT_NARRATIVE",
