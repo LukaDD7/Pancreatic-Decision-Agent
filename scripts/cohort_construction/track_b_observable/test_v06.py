@@ -14,7 +14,7 @@ from .evidence import Timeline
 from .mechanism import Phenomenon, direct_at_point
 from .test_pilot import ROUTE, TEST_MODEL, case, output, reply
 from .v06 import (DEFAULT_PREVIOUS, DIRECT_EVENTS, FOLDS, PATIENTS, V06DirectBehavior,
-                  V06Summary, load_cases)
+                  V06Summary, audit_pilot_scope, load_cases, validate_actual_models)
 from .v06_reporting import direct_grid_totals, deliver, record_offline_recount
 
 
@@ -280,6 +280,72 @@ def test_v06_replay_reviews_all_fold_first_repeats_before_starting_second_repeat
     assert events[33:41] == [("run", "B", 2)] * 8
     assert events[41:49] == [("run", "C", 2)] * 8
     assert events[49] == ("review", 2)
+
+
+def test_v06_pilot_audit_compares_saved_lists_and_checks_actual_visible_prefix(out):
+    cases = {}
+    jobs = [("SCALE-05", "CP05", 2), ("SCALE-09", "CP05", 2)]
+    for patient, cp, repeat in jobs:
+        source_case = case(patient)
+        turns = []
+        for turn, checkpoint in zip(source_case.turns, ("CP01", "CP03", cp), strict=True):
+            content = json.loads(turn["user"])
+            content["checkpoint"] = checkpoint
+            turns.append({**turn, "cp": checkpoint, "user": json.dumps(content, ensure_ascii=False)})
+        cases[patient] = replace(source_case, turns=tuple(turns), segment_starts=())
+        prefix = list(Timeline(cases[patient]).prefix(cp))
+        user = {"clinical_timeline": {"时点": [{"checkpoint": point} for point in prefix]}}
+        request_path = out / "common" / patient / cp / "call/attempt-01/request.json"
+        freeze_file(request_path, {"payload": {"messages": [
+            {"role": "system", "content": "匿名共同评价"},
+            {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
+        ]}})
+        freeze_file(out / "checks" / f"{patient}-{cp}-r{repeat}.json", {
+            "prefix_order": prefix,
+            "common": {"call": {"call": f"common/{patient}/{cp}/call"},
+                       "labels": {"A": "target", "B": "alternate"}},
+            "longitudinal": {"conclusions": {label: {phenomenon: {
+                "effective_event": "DEFECT_ABSENT"} for phenomenon in get_phenomena()}
+                for label in ("A", "B")}},
+            "two_orientation_verification": [{"status": "VERIFIED"}],
+        })
+
+    audit = audit_pilot_scope(out, cases, jobs)
+    assert audit["passed"] is True
+    for row in audit["cases"]:
+        assert row["same_segment_prefix"] is True
+        assert row["request_visible_same_segment_prefix"] is True
+        assert row["request_contains_no_future_checkpoint"] is True
+
+    patient, cp, _ = jobs[0]
+    request_path = out / "common" / patient / cp / "call/attempt-01/request.json"
+    request = json.loads(request_path.read_text(encoding="utf-8"))
+    user = json.loads(request["payload"]["messages"][-1]["content"])
+    user["clinical_timeline"]["时点"].append({"checkpoint": "CP06"})
+    request["payload"]["messages"][-1]["content"] = json.dumps(user, ensure_ascii=False)
+    request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+    audit = audit_pilot_scope(out, cases, jobs)
+    assert audit["passed"] is False
+    assert audit["cases"][0]["request_visible_same_segment_prefix"] is False
+
+
+def test_v06_actual_model_check_uses_physical_attempt_and_reported_model(out):
+    attempt = out / "common/SCALE-05/CP05/call/attempt-01"
+    freeze_file(attempt / "request.json", {"payload": {"model": "kimi-k3.1-pro"}})
+    freeze_file(attempt / "response.json", {"status": "COMPLETE", "reported_model": "kimi-k3.1-pro"})
+    freeze_file(out / "common/SCALE-05/CP05/call/response.json", {"status": "COMPLETE"})
+
+    result = validate_actual_models(out)
+
+    assert result["all_actual_models_match"] is True
+    assert result["request_receipts"] == 1
+    assert result["reported_models"] == ["kimi-k3.1-pro"]
+
+    (attempt / "response.json").write_text(
+        json.dumps({"status": "COMPLETE", "reported_model": "deepseek-v4-pro-0813"}), encoding="utf-8")
+    result = validate_actual_models(out)
+    assert result["all_actual_models_match"] is False
+    assert result["mismatches"][0]["requested_model"] == "kimi-k3.1-pro"
 
 
 def test_v06_frozen_v05_recount_reproduces_45_pairs_and_7_1_mode_changes(out):

@@ -274,7 +274,8 @@ def audit_pilot_scope(root, cases, jobs):
         result = load(path)
         common_call = result["common"].get("call", {})
         common_request = root / common_call.get("call", "") / "attempt-01/request.json"
-        observed = {"patient": patient, "checkpoint": cp, "same_segment_prefix": result.get("prefix_order") == order,
+        observed = {"patient": patient, "checkpoint": cp,
+                    "same_segment_prefix": result.get("prefix_order") == list(order),
                     "common_request_saved": common_request.is_file(),
                     "both_candidates_available": set(result["common"].get("labels", {})) == {"A", "B"},
                     "orientation_checks_recorded": len(result.get("two_orientation_verification", [])) > 0,
@@ -294,6 +295,12 @@ def audit_pilot_scope(root, cases, jobs):
                 observed["request_user_json"] = False
             else:
                 observed["request_user_json"] = isinstance(user.get("clinical_timeline"), dict)
+                visible_points = user.get("clinical_timeline", {}).get("时点", [])
+                visible_order = [row.get("checkpoint") for row in visible_points if isinstance(row, dict)]
+                observed["request_visible_same_segment_prefix"] = visible_order == list(order)
+                observed["request_contains_no_future_checkpoint"] = cp in visible_order and all(
+                    timeline.order.index(point) <= timeline.order.index(cp) for point in visible_order
+                    if point in timeline.order)
         observed["passed"] = all(value for key, value in observed.items() if key != "patient"
                                  and key != "checkpoint")
         checks.append(observed)
@@ -317,26 +324,32 @@ def count_repairs(*values):
 def validate_actual_models(root):
     expected = {DEEPSEEK, KIMI}
     actual, requests, bad = [], [], []
-    for response_path in root.rglob("response.json"):
+    for response_path in sorted(root.glob("**/attempt-*/response.json")):
         try:
             receipt = load(response_path)
         except (ValueError, TypeError):
             continue
-        model = receipt.get("reported_model") or receipt.get("model")
-        if model:
-            actual.append(model)
-            requests.append(response_path.relative_to(root).as_posix())
-            if model not in expected:
-                bad.append({"path": requests[-1], "reported_model": model})
-    for index_path in root.rglob("*.json"):
-        if index_path.name != "response.json":
-            continue
-        response = load(index_path)
-        if response.get("status") == "COMPLETE" and response.get("model") not in expected:
-            bad.append({"path": index_path.relative_to(root).as_posix(), "model": response.get("model")})
+        request_path = response_path.with_name("request.json")
+        try:
+            request = load(request_path)
+        except (OSError, ValueError):
+            request = {}
+        requested_model = request.get("payload", {}).get("model")
+        reported_model = receipt.get("reported_model") or receipt.get("model")
+        relative = response_path.relative_to(root).as_posix()
+        requests.append(relative)
+        if reported_model:
+            actual.append(reported_model)
+        if requested_model not in expected or reported_model != requested_model:
+            bad.append({"path": relative, "requested_model": requested_model,
+                        "reported_model": reported_model, "status": receipt.get("status")})
+        elif receipt.get("status") != "COMPLETE":
+            bad.append({"path": relative, "requested_model": requested_model,
+                        "reported_model": reported_model, "status": receipt.get("status")})
     require(actual, "V06_PILOT_NO_MODEL_RECEIPTS")
     return {"expected": sorted(expected), "reported_models": sorted(set(actual)),
-            "request_receipts": len(requests), "all_actual_models_match": not bad and set(actual) <= expected,
+            "request_receipts": len(requests), "physical_attempt_responses": len(requests),
+            "all_actual_models_match": not bad and set(actual) <= expected,
             "mismatches": bad}
 
 
