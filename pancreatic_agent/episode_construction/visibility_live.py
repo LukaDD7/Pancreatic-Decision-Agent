@@ -723,13 +723,37 @@ def issue_handles(visibility, issues):
     }
 
 
-def outside_held_assertions(visibility, assertions, held):
-    copies = visibility.pool.duplicate_keys
-    groups = {copies[h] for h in held}
-    return [
-        row for row in assertions
-        if not isinstance(handle := assertion_handle(visibility, row), str) or copies.get(handle) not in groups
-    ]
+def mask_scope(visibility, ref):
+    """Identify the exact mask independently of the model's repair wording."""
+    try:
+        target = visibility.pool.resolve(ref)
+    except (TypeError, ValueError):
+        return None
+    anchor = target.anchor
+    interval = (anchor.start, anchor.end) if anchor else None
+    return visibility.pool.duplicate_keys[target.handle], interval
+
+
+def effective_masks(visibility, state):
+    masks = set()
+    for entry in state["unavailable"]:
+        if entry["reason"] == "AGENT_ASSERTION" and (anchor := entry.get("anchor")):
+            masks.add((visibility.pool.duplicate_keys[entry["source_handle"]], (anchor["start"], anchor["end"])))
+    for entry in state["memory_projection"]["withheld"]:
+        if entry["reason"] == "SOURCE_OR_COPY_RESTRICTED":
+            masks.update((visibility.pool.duplicate_keys[h], None) for h in entry["source_handles"])
+    # Source-selection releases and exact masks both appear in the state audit.
+    # Match only masks actually absent from the released source projection.
+    for spans in state["memory_projection"]["provenance"].values():
+        for span in spans:
+            group = visibility.pool.duplicate_keys[span["source_handle"]]
+            masks = {
+                (key, interval) for key, interval in masks
+                if key != group or interval is not None and (
+                    span["end"] <= interval[0] or interval[1] <= span["start"]
+                )
+            }
+    return masks
 
 
 def selection_validation_issues(state):
@@ -741,17 +765,30 @@ def selection_validation_issues(state):
     for receipt in state.get("assertions", []):
         raw = receipt.get("normalized_assertion", receipt.get("assertion"))
         assertion = raw if isinstance(raw, dict) else {}
+        evidence = assertion.get("evidence")
+        operation = assertion.get("operation")
+        if isinstance(evidence, dict) and evidence.get("operation") == UNAVAILABLE:
+            # Even an invalid nested assertion can state an explicit restriction.
+            operation = UNAVAILABLE
+            evidence = {key: evidence[key] for key in ("source_handle", "quote", "occurrence") if key in evidence}
         context = {
-            "operation": assertion.get("operation"),
+            "operation": operation,
             "source_handle": assertion.get("source_handle"),
-            "evidence": receipt.get("evidence", assertion.get("evidence")),
+            "evidence": evidence,
             "assertion_index": receipt["assertion_index"],
         }
         if receipt.get("application") in {"REJECTED", "CONFLICT"} and context["operation"] != "SELECT_SOURCE":
             issues.append({**context, "reason": receipt.get("reason")})
         elif receipt.get("application") in {"REJECTED", "CONFLICT"} and assertion.get("withhold"):
-            # A rejected source review may also be the only attempted mask on historical text.
-            issues.append({**context, "operation": UNAVAILABLE, "reason": receipt.get("reason")})
+            # Each attempted mask is owed separately, including masks on a rejected selection.
+            handle = assertion.get("source_handle")
+            masks = assertion["withhold"] if isinstance(assertion["withhold"], list) else [None]
+            for item in masks:
+                citation = {"source_handle": handle}
+                if isinstance(item, dict):
+                    citation.update({key: item[key] for key in ("quote", "occurrence") if key in item})
+                issues.append({**context, "evidence": citation, "operation": UNAVAILABLE,
+                               "reason": receipt.get("reason")})
         for excerpt in receipt.get("excerpt_receipts", []):
             if excerpt.get("application") == "REJECTED":
                 issues.append({**context, "excerpt": excerpt.get("excerpt"), "reason": excerpt["reason"]})
@@ -761,21 +798,43 @@ def selection_validation_issues(state):
 def merge_repair(visibility, state, proposed, issues):
     """Revalidate a patch while preserving successful siblings."""
     copies = visibility.pool.duplicate_keys
-    scoped = issue_handles(visibility, issues)
-    open_scope = any(not issue_handles(visibility, [issue]) for issue in issues)
-    groups = {copies[h] for h in scoped}
-    permitted = [
-        row for row in proposed if open_scope or (
-            isinstance(h := assertion_handle(visibility, row), str) and copies.get(h) in groups
-        )
+    failed = {}
+    owed_masks = set()
+    for issue in issues:
+        for handle in issue_handles(visibility, [issue]):
+            failed.setdefault(copies[handle], []).append(issue["operation"])
+        if issue["operation"] == UNAVAILABLE and (target := mask_scope(visibility, issue.get("evidence"))):
+            owed_masks.add(target)
+    rebuild_final = not state["assertions"] and all(issue["operation"] == "FINAL" for issue in issues)
+    accepted = [
+        receipt["assertion"] for receipt in state["assertions"]
+        if receipt["application"] in {
+            "APPLIED", "CONFIRMED", "SUPPORTED_BY_VISIBLE_WITNESS", "UNRESOLVED", "PARTIAL",
+        }
     ]
+    permitted, out_of_scope = [], []
+    for row in proposed:
+        if row in accepted:
+            continue
+        handle = assertion_handle(visibility, row)
+        operations = failed.get(copies.get(handle), ()) if isinstance(handle, str) else ()
+        operation = row.get("operation") if isinstance(row, dict) else None
+        if rebuild_final or "READ_SOURCE" in operations or (
+            operation in operations and (
+                operation != UNAVAILABLE or mask_scope(visibility, row.get("evidence")) in owed_masks
+            )
+        ):
+            permitted.append(row)
+        else:
+            out_of_scope.append({
+                "operation": "REPAIR", "source_handle": handle, "reason": "REPAIR_OUTSIDE_FAILED_ASSERTION_SCOPE",
+            })
+
     merged, rejected = visibility.merge_source_selection_repair(state["assertions"], permitted)
-    for receipt in state["assertions"]:
-        row = receipt["assertion"]
-        if (receipt["application"] in {"APPLIED", "CONFIRMED", "SUPPORTED_BY_VISIBLE_WITNESS", "UNRESOLVED"}
-                and isinstance(row, dict) and row.get("operation") != "SELECT_SOURCE" and row not in merged):
+    for row in accepted:
+        if isinstance(row, dict) and row.get("operation") != "SELECT_SOURCE" and row not in merged:
             merged.append(row)
-    return merged, [{"operation": "SELECT_SOURCE", **row} for row in rejected]
+    return merged, [*out_of_scope, *({"operation": "SELECT_SOURCE", **row} for row in rejected)]
 
 
 def run_case(
@@ -874,7 +933,6 @@ def run_case(
                 }
             held = issue_handles(visibility, initial_issues)
             original = assertions
-            assertions = outside_held_assertions(visibility, assertions, held)
             state, memory = materialize(assertions, held=held)
             if run_receipt is not None:
                 save_json(research / label / "agent-assertions-01.json", {
@@ -914,28 +972,14 @@ def run_case(
                             "assertions": repaired, "receipt": repair_receipt,
                         }, immutable=True)
                         held = issue_handles(visibility, repair_issues)
-                        if held:
-                            repaired = outside_held_assertions(visibility, repaired, held)
                         applied, rejected_edits = merge_repair(visibility, state, repaired, local_issues)
                         state, memory = materialize(applied, held=held)
                         run_receipt = repair_receipt
                         remaining_issues = [*repair_issues, *rejected_edits, *selection_validation_issues(state)]
-                        repaired_masks = [
-                            row["assertion"] for row in state["assertions"]
-                            if row["application"] in {"APPLIED", "CONFIRMED", "PARTIAL"}
-                            and row["assertion"] in repaired
-                            and (row["assertion"].get("operation") == UNAVAILABLE or row.get("withheld_ranges"))
-                        ]
-                        repaired_mask_groups = {
-                            visibility.pool.duplicate_keys[handle] for handle in issue_handles(visibility, repaired_masks)
-                        }
+                        masks = effective_masks(visibility, state)
                         for issue in local_issues:
-                            if issue["operation"] != UNAVAILABLE or issue in remaining_issues:
-                                continue
-                            affected = issue_handles(visibility, [issue])
-                            fixed = (any(visibility.pool.duplicate_keys[h] in repaired_mask_groups for h in affected)
-                                     if affected else bool(repaired_mask_groups))
-                            if not fixed:
+                            if (issue["operation"] == UNAVAILABLE and issue not in remaining_issues
+                                    and mask_scope(visibility, issue.get("evidence")) not in masks):
                                 remaining_issues.append(issue)
                         repair_record.update(
                             response_receipt=repair_receipt, repaired_assertions_sha256=digest(repaired),

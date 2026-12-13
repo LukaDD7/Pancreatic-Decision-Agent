@@ -886,3 +886,72 @@ def test_ess_leak_001_fixed_scope_binds_question_source_and_history_through_solv
         assert handoff not in wire and late not in wire and "检验 · 合成" not in wire
         question = json.loads(request["messages"][-1]["content"])["decision_question"]
         assert question == items[index]["decision_question"]
+
+
+@pytest.mark.parametrize("outcome", ["success", "local_issue", "partial", "empty", "freeze_error", "stale"])
+def test_track_a_e2e_requires_verified_current_deliverable(
+    tmp_path, monkeypatch, semantic_episode, outcome,
+):
+    from scripts.cohort_construction.p2_checkpoint_harness import run_episode_live
+
+    episode, archive, _ = semantic_episode
+    scope_path = tmp_path / "observation.json"
+    save_json(archive / "observation-scope.json", json.loads(scope_path.read_bytes()))
+    visibility = visibility_output_path(archive)
+    options = SimpleNamespace(**dict.fromkeys((
+        "context_window", "max_output_tokens", "timeout_seconds", "http_max_attempts",
+        "max_steps_per_turn", "case_request_cap", "case_token_cap", "budget_config",
+    )))
+    summary_path = episode.parents[1] / "run-summary.json"
+    document = json.loads(episode.read_bytes())
+    summary = json.loads(summary_path.read_bytes())
+    if outcome == "local_issue":
+        document["checkpoints"]["CP01"]["visibility_review"] = "COMPLETED_WITH_SELECTION_ISSUES"
+        state_path = episode.parent / "CP01/evidence-state.json"
+        state = json.loads(state_path.read_bytes())
+        state["agent"]["status"] = "COMPLETED_WITH_SELECTION_ISSUES"
+        save_json(state_path, state)
+        summary["checkpoints"]["CP01"]["agent"] = "COMPLETED_WITH_SELECTION_ISSUES"
+    if outcome in {"partial", "empty"}:
+        failed = {"CP03"} if outcome == "partial" else set(document["provisional_order"])
+        document["provisional_order"] = [cp for cp in document["provisional_order"] if cp not in failed]
+        document["evidence_comparisons"] = []
+        for cp in failed:
+            document["checkpoints"][cp].update(
+                status="TECHNICAL_FAILURE", reason="VISIBILITY_REVIEW_INCOMPLETE",
+                visibility_review="UNSAFE_VISIBILITY_RESULT",
+            )
+            summary["checkpoints"][cp]["agent"] = "UNSAFE_VISIBILITY_RESULT"
+    save_json(episode, document)
+    save_json(summary_path, summary)
+    if outcome == "freeze_error":
+        (episode.parent / "CP01/evidence-state.json").unlink()
+    if outcome == "stale":
+        save_json(archive / "frozen-user-inputs.json", {"turns": ["stale"]})
+
+    def run_visibility(_):
+        episode.parents[2].rename(visibility)
+        return int(outcome in {"partial", "empty"})
+
+    monkeypatch.setattr(visibility_live, "main", run_visibility)
+    complete = run_episode_live.complete_e2e(archive, PATIENT, "synthetic", options)
+    receipt = json.loads((archive / "e2e-result.json").read_bytes())
+    assert complete == (outcome in {"success", "local_issue", "partial"})
+    expected = {
+        "success": "COMPLETED",
+        "local_issue": "COMPLETED_WITH_SELECTION_ISSUES",
+        "partial": "COMPLETED_WITH_SELECTION_ISSUES",
+        "empty": "INCOMPLETE",
+        "freeze_error": "INCOMPLETE",
+        "stale": "INCOMPLETE",
+    }
+    assert receipt["status"] == expected[outcome]
+    assert bool(receipt["frozen_user_inputs"]) == complete
+    if complete:
+        assert receipt["frozen_user_turn_count"] == (2 if outcome == "partial" else 3)
+        assert receipt["expected_checkpoint_count"] == 3
+        assert receipt["missing_checkpoints"] == ({"CP03": "VISIBILITY_REVIEW_INCOMPLETE"}
+                                                  if outcome == "partial" else {})
+    if outcome == "stale":
+        assert not visibility.exists()
+        assert receipt["freeze_error"]["error"] == "E2E_OUTPUT_ALREADY_EXISTS"

@@ -1149,3 +1149,73 @@ def test_track_a_bound_late_entry_releases_only_prior_clause_and_keeps_it_in_his
     assert not ordinary["evidence"]
     _, later = CheckpointVisibility(checkpoint("2020-01-02T10:00", "CP02"), pool).materialize([], previous_state=state)
     assert later["evidence"] == memory["evidence"]
+
+
+@pytest.mark.parametrize("unbound", [True, False])
+def test_track_a_repair_cannot_use_another_mask_as_proof(tmp_path, monkeypatch, unbound):
+    timestamp = clock("CREATED", "2020-01-01 10:00:00")
+    protected = record("a", "临床文书 · 合成", "第一处目标答案。第二处目标答案。已确认既往记录。", timestamp)
+    corroborating = record("b", "临床文书 · 合成", "另一份需遮蔽的答案。原始依据。", timestamp)
+    independent = record("c", "临床文书 · 合成", "独立且已经许可的患者资料。", timestamp)
+    cp = checkpoint("2020-01-03")
+    monkeypatch.setattr(visibility_live, "narrative_selection_handles", lambda *_: [])
+    archive = SimpleNamespace(pool=pool_of(protected, corroborating, independent),
+                              checkpoints={"CP01": cp}, candidate_statuses={"CP01": "verified"})
+    scope = ObservationScope.parse({"observation_id": "test", "start": "2020-01-01", "end": "2020-01-08"})
+    basis = quote("S2", "原始依据。")
+    missing = quote("UNKNOWN" if unbound else "S1", "第一处目标答案。")
+    second = quote("S2" if unbound else "S1", "另一份需遮蔽的答案。" if unbound else "第二处目标答案。")
+    independent_pass = assertion(quote("S3", independent.text), AVAILABLE, basis)
+    first = [assertion(missing, UNAVAILABLE, basis), assertion(second, UNAVAILABLE), independent_pass]
+    if not unbound:
+        first[0]["supported_by"] = []
+    patch = [
+        assertion(second, UNAVAILABLE, basis),
+        assertion("S3", UNAVAILABLE, basis),
+    ]
+    replies = iter([first, patch])
+    monkeypatch.setattr(visibility_live, "run_agent", lambda *args, **kwargs: (next(replies), {}))
+    result = visibility_live.run_case(archive, ["CP01"], tmp_path, transport=object(), observation_scope=scope)
+    repair = json.loads((tmp_path / "research/CP01/automatic-repair.json").read_text())
+    assert repair["status"] == "ISSUES_REMAIN"
+    assert any(row["operation"] == UNAVAILABLE for row in repair["remaining_issues"])
+    state = json.loads((tmp_path / "research/CP01/evidence-state.json").read_text())
+    assert independent_pass in [row["assertion"] for row in state["assertions"]]
+    assert patch[1] not in [row["assertion"] for row in state["assertions"]]
+    episode = json.loads((tmp_path / "research/episode.json").read_text())
+    if unbound:
+        assert result["CP01"]["agent"] == "UNSAFE_VISIBILITY_RESULT"
+        assert episode["provisional_order"] == []
+        assert not (tmp_path / "memory/CP01.json").exists()
+    else:
+        assert result["CP01"]["agent"] == "COMPLETED_WITH_SELECTION_ISSUES"
+        assert episode["provisional_order"] == ["CP01"]
+        memory = (tmp_path / "memory/CP01.json").read_text()
+        assert independent.text in memory
+        assert "第一处目标答案。" not in memory
+
+
+def test_track_a_repair_keeps_bound_siblings_after_page_read(tmp_path, monkeypatch):
+    source = record("note", "临床文书 · 合成", "继续原治疗。目标管理答案。",
+                    clock("CREATED", "2020-01-01 10:00:00"))
+    cp = checkpoint("2020-01-03")
+    monkeypatch.setattr(visibility_live, "narrative_selection_handles", lambda *_: [])
+    archive = SimpleNamespace(pool=pool_of(source), checkpoints={"CP01": cp},
+                              candidate_statuses={"CP01": "verified"})
+    mask = assertion(quote("S1", "目标管理答案。"), UNAVAILABLE, quote("S1", "继续原治疗。"))
+    calls = []
+
+    def agent(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise visibility_live.VisibilityLocalValidationError(
+                [{"operation": "READ_SOURCE", "source_handle": "S1",
+                  "reason": "VISIBILITY_REQUIRED_SOURCE_PAGES_UNREAD"}], [mask], {},
+            )
+        return [], {}
+
+    monkeypatch.setattr(visibility_live, "run_agent", agent)
+    visibility_live.run_case(archive, ["CP01"], tmp_path, transport=object())
+    assert len(calls) == 2
+    memory = (tmp_path / "memory/CP01.json").read_text()
+    assert "继续原治疗。" in memory and "目标管理答案。" not in memory

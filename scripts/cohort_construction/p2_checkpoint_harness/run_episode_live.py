@@ -104,7 +104,7 @@ def freeze_general_user_inputs(episode_path, construction_path, output_path, epi
 
     if not turns:
         raise ValueError("NO_CONSUMABLE_CHECKPOINTS")
-    save_json(output_path, {
+    frozen = {
         "classification": "FROZEN_DOWNSTREAM_USER_INPUT_NOT_EXECUTED",
         "decision_model_called": False,
         "episode": str(episode_path),
@@ -112,7 +112,10 @@ def freeze_general_user_inputs(episode_path, construction_path, output_path, epi
         "turns": turns,
         "scope": scope,
         **({"segments": segments} if len(segments) > 1 else {}),
-    }, immutable=True)
+    }
+    save_json(output_path, frozen, immutable=True)
+    if digest(json.loads(Path(output_path).read_bytes())) != digest(frozen):
+        raise ValueError("FROZEN_USER_INPUTS_READBACK_MISMATCH")
     return turns, scope
 
 
@@ -232,36 +235,66 @@ def complete_e2e(output, alias, model, args):
     ):
         if value is not None:
             visibility_args.extend((flag, str(value)))
-    print(alias, "visibility started", flush=True)
-    visibility_cli_failure = None
-    try:
-        visibility_status = visibility_live.main(visibility_args)
-    except SystemExit as exc:
-        visibility_status = exc.code if type(exc.code) is int else 2
-        visibility_cli_failure = {
-            "error_type": "SystemExit",
-            "exit_code": visibility_status,
-        }
-    visibility_runs = tuple(visibility_output.iterdir()) if visibility_output.exists() else ()
-    visibility_run = visibility_runs[0] if len(visibility_runs) == 1 else None
-    episode_path = visibility_run / "research" / "episode.json" if visibility_run else None
+    from pancreatic_agent.episode_construction.episode_materialization import INCOMPLETE_VISIBILITY_REVIEWS
+
     frozen_input_path = output / "frozen-user-inputs.json"
-    freeze_error = None
-    turns = []
-    if episode_path is not None and episode_path.is_file():
-        episode_sha = hashlib.sha256(episode_path.read_bytes()).hexdigest()
+    episode_path = visibility_run = visibility_status = visibility_cli_failure = freeze_error = None
+    expected, missing, local_issues, turns = [], {}, [], []
+    candidate_count = segment_count = 0
+    complete = False
+    try:
+        if any(p.exists() or p.is_symlink() for p in (visibility_output, frozen_input_path)):
+            raise ValueError("E2E_OUTPUT_ALREADY_EXISTS")
+        print(alias, "visibility started", flush=True)
         try:
-            turns, _ = freeze_general_user_inputs(
-                episode_path, output, frozen_input_path, episode_sha,
-            )
-        except (OSError, RuntimeError, ValueError, KeyError) as exc:
-            freeze_error = {"error_type": type(exc).__name__, "error": str(exc)}
-    complete = bool(
-        visibility_status == 0 and episode_path is not None and episode_path.is_file()
-        and frozen_input_path.is_file()
-    )
+            visibility_status = visibility_live.main(visibility_args)
+        except SystemExit as exc:
+            visibility_status = exc.code if type(exc.code) is int else 2
+            visibility_cli_failure = {"error_type": "SystemExit", "exit_code": visibility_status}
+            raise ValueError("VISIBILITY_CLI_DID_NOT_COMPLETE") from None
+        visibility_run, = visibility_output.iterdir()
+        episode_path = visibility_run / "research" / "episode.json"
+        episode_raw = episode_path.read_bytes()
+        episode = json.loads(episode_raw)
+        manifest = json.loads((visibility_run / "run-manifest.json").read_bytes())
+        summary = json.loads((visibility_run / "run-summary.json").read_bytes())["checkpoints"]
+        rows = episode["checkpoints"]
+        reviews = {cp: row["visibility_review"] for cp, row in rows.items() if row["visibility_review"] is not None}
+        if (
+            manifest["patient_alias"] != alias or manifest["model"] != model
+            or manifest["review_mode"] != "AUTONOMOUS"
+            or Path(manifest["archive"]).resolve() != output.resolve()
+            or manifest["observation_scope"] != episode["observation_scope"]
+            or episode["observation_scope"] != json.loads((output / "observation-scope.json").read_bytes())
+            or not summary.keys() <= rows.keys()
+            or {cp: row["agent"] for cp, row in summary.items()} != reviews
+            or visibility_status != int(any(status in INCOMPLETE_VISIBILITY_REVIEWS for status in reviews.values()))
+        ):
+            raise ValueError("E2E_VISIBILITY_RECEIPT_MISMATCH")
+
+        candidate_count = len(rows)
+        expected = [
+            cp for cp, row in rows.items()
+            if row["construction_status"] == "verified" and row["ordering_interval"] is not None
+            and row["status"] in {"PROVISIONAL_READY", "NOT_MATERIALIZED", "TECHNICAL_FAILURE",
+                                  "DEPENDENCY_UNAVAILABLE", "HELD"}
+        ]
+        missing = {cp: rows[cp]["reason"] for cp in expected if cp not in episode["provisional_order"]}
+        local_issues = [cp for cp, status in reviews.items() if status == "COMPLETED_WITH_SELECTION_ISSUES"]
+        episode_sha = hashlib.sha256(episode_raw).hexdigest()
+        turns, scope = freeze_general_user_inputs(episode_path, output, frozen_input_path, episode_sha)
+        if set(episode["provisional_order"]) != {t["cp"] for t in turns} or not turns:
+            raise ValueError("FROZEN_USER_CHECKPOINT_COVERAGE_MISMATCH")
+        frozen = json.loads(frozen_input_path.read_bytes())
+        segment_count = 1 if scope is not None else len(frozen["segments"])
+        complete = True
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        freeze_error = {"error_type": type(exc).__name__, "error": str(exc)}
+    status = "INCOMPLETE"
+    if complete:
+        status = "COMPLETED_WITH_SELECTION_ISSUES" if missing or local_issues else "COMPLETED"
     save_json(output / "e2e-result.json", {
-        "status": "COMPLETED" if complete else "INCOMPLETE",
+        "status": status,
         "patient_alias": alias,
         "model": model,
         "construction_run": str(output),
@@ -269,8 +302,14 @@ def complete_e2e(output, alias, model, args):
         "visibility_exit_code": visibility_status,
         "visibility_cli_failure": visibility_cli_failure,
         "episode": str(episode_path) if episode_path and episode_path.is_file() else None,
-        "frozen_user_inputs": str(frozen_input_path) if frozen_input_path.is_file() else None,
-        "frozen_user_turn_count": len(turns),
+        "frozen_user_inputs": str(frozen_input_path) if complete else None,
+        "frozen_user_turn_count": len(turns) if complete else 0,
+        "frozen_segment_count": segment_count if complete else 0,
+        "candidate_checkpoint_count": candidate_count,
+        "expected_checkpoint_count": len(expected),
+        "expected_checkpoints": expected,
+        "missing_checkpoints": missing,
+        "local_issue_checkpoints": local_issues,
         "freeze_error": freeze_error,
         "decision_model_called": False,
     }, immutable=True)
@@ -328,8 +367,11 @@ def run_development(args):
             )
             if args.e2e:
                 complete = complete_e2e(output, alias, model, args)
+                receipt = json.loads((output / "e2e-result.json").read_bytes())
+                print(alias, receipt["status"], flush=True)
+                return 0 if complete else 2
             print(alias, "COMPLETED", result["completed_through"], flush=True)
-            return 0 if not args.e2e or complete else 2
+            return 0
         except (Exception, KeyboardInterrupt) as exc:
             usage = case.usage(include_cost=True) if case else usage_totals(repository, include_cost=True)
             save_json(output / "failure.json", {
