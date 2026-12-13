@@ -161,9 +161,9 @@ def independent_review(out, timelines, runs, gateway, roles, seed, workers, *, p
     return outputs
 
 
-def learning_comparisons(out, timelines, d2, gateway, roles, seed, workers):
+def learning_comparisons(out, timelines, d2, gateway, roles, seed, workers, *, repeats=REPEATS):
     pairs = {}
-    for patient, repeat in product(timelines, REPEATS):
+    for patient, repeat in product(timelines, repeats):
         candidates = {name: d2.get((patient, model, repeat), {}) for name, model in
                       (("target", DEEPSEEK), ("alternate", KIMI))}
         if all(run.get("status") == "COMPLETE" for run in candidates.values()):
@@ -201,10 +201,10 @@ def learning_comparisons(out, timelines, d2, gateway, roles, seed, workers):
         verified[identity] = result
         store_review(out / "verification" / patient / f"r{repeat}" / ref / "combined.json", result, gateway)
     _replace_receipt(index, {
-        "planned_pairs": len(timelines) * len(REPEATS), "comparisons": [
+        "planned_pairs": len(timelines) * len(repeats), "comparisons": [
             {"patient": patient, "repeat": repeat, "status": comparisons.get((patient, repeat), {}).get(
                 "status", "CANDIDATE_UNAVAILABLE")}
-            for patient, repeat in product(timelines, REPEATS)
+            for patient, repeat in product(timelines, repeats)
         ],
         "findings": [{"patient": patient, "repeat": repeat, "id": ref,
                       "initial_availability": items[patient, repeat, ref]["availability"],

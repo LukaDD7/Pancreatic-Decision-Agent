@@ -1,6 +1,7 @@
 """Blinded clinical review with claim-local time limits and repair receipts."""
 
 import re
+from threading import Lock
 from typing import Literal
 
 from pydantic import Field, ValidationError
@@ -25,6 +26,7 @@ from .inputs import load, text_hash
 from .solver import call
 
 REVIEW_PROMPTS = HERE / "review-prompts"
+SYSTEM_WRITE_LOCK = Lock()
 CHECKPOINT_LABEL = re.compile(r"\bCP\d+\b")
 DECORATED_CHECKPOINT = re.compile(r"\s*(CP\d+)(?:\s*[(（][^\n]*[)）])?\s*")
 JSON_FORMAT_NOTICE = "\n\n只返回一个 JSON 对象。"
@@ -55,6 +57,16 @@ class Verification(Wire):
     evidence_refs: list[str] = Field(default_factory=list)
 
 
+class FeedbackClaim(Claim):
+    feedback_statement: Text
+
+
+class FeedbackVerification(Verification):
+    finding_type: Literal["FACT_OR_EXECUTION_DEFECT", "LOCAL_ADVANTAGE", "REASONABLE_DISAGREEMENT", "UNDETERMINED"]
+    defect_candidate: Literal["A", "B", "BOTH"] | None
+    both_actions_acceptable: Literal["YES", "NO", "INDETERMINATE"]
+
+
 class Evaluation(Wire):
     preference: DecisionPreference
     scope: Text
@@ -72,8 +84,9 @@ SOURCES_GUIDE = (
 )
 
 
-def review_system(role):
-    path = REVIEW_PROMPTS / f"{role}.md"
+def review_system(role, *, natural=False):
+    path = REVIEW_PROMPTS / (f"v05-{role}.md" if natural and role in {"mechanism", "comparator", "verifier"}
+                            else f"{role}.md")
     additions = path.read_text(encoding="utf-8") if path.is_file() else ""
     original = role if role not in {"opportunity", "issue-linking", "replay-review"} else "mechanism"
     base_path = V03_PROMPTS / f"{original}.md"
@@ -86,11 +99,16 @@ def review_system(role):
         base = ""
     if original == "evolver":
         base = base.partition("返回一个 JSON 对象。")[0]
+    if natural and role != "issue-linking":
+        additions += "\n" + (REVIEW_PROMPTS / "v05-common.md").read_text(encoding="utf-8")
     return base + "\n" + additions + "\n" + SOURCES_GUIDE + "\n\n## Guideline Context\n\n" + GUIDELINES
 
 
 def configured_review_system(role, gateway, audit_task=None):
-    system = review_system(role)
+    natural = "track-b-v05" in gateway.prompts
+    if natural and role not in {"mechanism", "evaluator", "comparator", "verifier", "issue-linking"}:
+        raise ValueError("V05_REVIEW_ROLE_OUTSIDE_PROTOCOL")
+    system = review_system(role, natural=natural)
     commitment = gateway.prompts.get("track-b-commitment", "")
     if audit_task is not None:
         system = audit_task + "\n\n" + GUIDELINES
@@ -105,7 +123,7 @@ def configured_review_system(role, gateway, audit_task=None):
 
 
 def store_review(path, result, gateway):
-    if "track-b-commitment" in gateway.prompts and path.is_file():
+    if {"track-b-commitment", "track-b-v05"}.intersection(gateway.prompts) and path.is_file():
         previous = load(path)
         if previous != result:
             freeze_file(path.with_name(f"{path.stem}-before-{digest(previous)[:16]}.json"), previous)
@@ -118,7 +136,8 @@ def invoke(role, data, folder, out, gateway, roles, *, model=None, single=False,
     model = model or roles[role]
     system = configured_review_system(role, gateway, audit_task)
     suffix = "-independent-audit" if audit_task is not None else ""
-    write_text(out / "freeze" / f"{role}{suffix}.system.txt", system)
+    with SYSTEM_WRITE_LOCK:
+        write_text(out / "freeze" / f"{role}{suffix}.system.txt", system)
     messages = [{"role": "system", "content": system}, {"role": "user", "content": compact(data)}]
     route = gateway.routes[model]
     compatible = messages
@@ -211,10 +230,12 @@ def repair_item(role, schema, raw, cp, timeline, data, folder, out, gateway, rol
     if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
         refs = []
     bindings = timeline.bridge(cp, refs)
-    bad = locator_problems(bindings)
+    natural = "track-b-v05" in gateway.prompts
+    temporal = {"FUTURE_CP", "FUTURE", "WITHDRAWN", "OUTSIDE_SEGMENT"} if natural else {"FUTURE_CP", "FUTURE", "WITHDRAWN"}
+    bad = [row for row in bindings if row["status"] in temporal] if natural else locator_problems(bindings)
     receipt = {"raw": raw, "initial_value": value, "initial_format_issues": format_issues,
                "initial_bindings": bindings, "repair": None}
-    if any(row["status"] in {"FUTURE_CP", "FUTURE", "WITHDRAWN"} for row in bad):
+    if any(row["status"] in temporal for row in bad):
         # An early claim with an explicit later location cannot pass downstream as early evidence.
         return {**receipt, "value": value, "binding": bindings, "availability": "TIME_SCOPE_UNRESOLVED"}
     if not bad and not format_issues:
@@ -261,7 +282,9 @@ def repair_item(role, schema, raw, cp, timeline, data, folder, out, gateway, rol
             or value and "preference" in value and updated.get("preference") != value["preference"]):
         return {**receipt, "value": value, "binding": bindings, "availability": "REPAIR_UNRESOLVED"}
     updated_bindings = timeline.bridge(cp, updated.get("evidence_refs", []))
-    if locator_problems(updated_bindings) or bad and not any(row["status"] == "BOUND" for row in updated_bindings):
+    unresolved_refs = (any(row["status"] in temporal for row in updated_bindings) if natural
+                       else bool(locator_problems(updated_bindings)))
+    if unresolved_refs or bad and not any(row["status"] == "BOUND" for row in updated_bindings):
         return {**receipt, "value": value, "binding": bindings, "availability": "REPAIR_UNRESOLVED"}
     receipt["repair"]["applied"] = True
     return {**receipt, "value": updated, "binding": updated_bindings, "availability": "ROLE_REPAIRED"}
@@ -312,7 +335,8 @@ def comparator(timeline, runs, repeat, out, gateway, roles, seed):
             local = {"clinical_timeline": timeline.packet(cp),
                      "candidates": prefix_candidates(timeline, cp, runs, labels), "focus": cp}
             clarified = binding is not None and binding["method"] == "ROLE_CLARIFICATION"
-            item = repair_item("comparator", Claim, {**raw, "checkpoint": cp}, cp, timeline, local,
+            schema = FeedbackClaim if "track-b-v05" in gateway.prompts else Claim
+            item = repair_item("comparator", schema, {**raw, "checkpoint": cp}, cp, timeline, local,
                                repair_dir, out, gateway, roles, allow_repair=not clarified)
             if binding is not None:
                 item.update(raw=raw, checkpoint_binding=binding)
@@ -337,7 +361,9 @@ def swap_labels(text):
 def swap_claim(value):
     swapped = {**value, "candidate_A": value["candidate_B"], "candidate_B": value["candidate_A"],
                "preference": REVERSE.get(value["preference"], value["preference"])}
-    for field in ("clinical_issue", "candidate_A", "candidate_B", "supporting_fact", "comparison"):
+    for field in ("clinical_issue", "candidate_A", "candidate_B", "supporting_fact", "comparison", "feedback_statement"):
+        if field not in swapped:
+            continue
         swapped[field] = swap_labels(swapped[field])
     return swapped
 
@@ -356,7 +382,8 @@ def verify_orientation(timeline, runs, comparison, item, direction, out, gateway
     called = invoke("verifier", data, folder / "call", out, gateway, roles)
     if called["transport_status"] != "COMPLETE":
         return {"call": called, "value": None, "availability": called["status"]}
-    item_review = repair_item("verifier", Verification, called["raw"], cp, timeline, data,
+    schema = FeedbackVerification if "track-b-v05" in gateway.prompts else Verification
+    item_review = repair_item("verifier", schema, called["raw"], cp, timeline, data,
                               folder / "repair", out, gateway, roles)
     result = {"call": called, **item_review}
     store_review(folder / "verification.json", result, gateway)
@@ -369,6 +396,23 @@ def shared_scope(item, original, swapped):
     values = [result.get("value") or {} for result in (original, swapped)]
     first, second = [value.get("verified_preference") for value in values]
     normalized = REVERSE.get(second, second)
+    if "feedback_statement" in item["value"]:
+        available = all(result.get("availability") in good for result in (original, swapped))
+        types = {value.get("finding_type") for value in values}
+        acceptable = {value.get("both_actions_acceptable") for value in values}
+        original_defect = values[0].get("defect_candidate")
+        swapped_defect = {"A": "B", "B": "A"}.get(values[1].get("defect_candidate"), values[1].get("defect_candidate"))
+        passed = available and all(value.get("verdict") == "ACCEPT" for value in values)
+        # Both reviewers explicitly answered whether this same narrow statement was supported.
+        # Broader prose and partial scopes remain attached to the individual reviews.
+        return {"id": item["id"], "original": original, "swapped": swapped,
+                "orientation_normalized": [first, normalized], "passed": passed,
+                "status": "VERIFIED" if passed else "NOT_VERIFIED",
+                "shared_scope": item["value"]["feedback_statement"] if passed else None,
+                "agreed_finding_type": next(iter(types)) if available and len(types) == 1 else None,
+                "agreed_defect_candidate": original_defect if available and original_defect == swapped_defect
+                and types == {"FACT_OR_EXECUTION_DEFECT"} else None,
+                "agreed_both_actions_acceptable": next(iter(acceptable)) if available and len(acceptable) == 1 else None}
     target = item["value"]["preference"]
     passed = (all(result.get("availability") in good for result in (original, swapped))
               and all(value.get("verdict") == "ACCEPT" for value in values)

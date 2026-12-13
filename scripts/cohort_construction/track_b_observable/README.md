@@ -82,3 +82,29 @@ python -m scripts.cohort_construction.track_b_observable.v041_reporting
 `TB041-PRIVACY-001` 覆盖有序号的附属医院在完整文字和截取片段中的去标识化。回归由 `test_tb041_discussion_masks_numbered_affiliate_in_full_and_clipped_sources` 执行。
 
 `TB041-EXPORT-001` 记录讨论节选遗漏手术室空白栏的问题。`tests/sequential/test_track_b_v041_reporting.py` 核对拟手术与实际手术栏均在节选中保留，并核对只引用当时可见资料。
+
+## Track B v0.5
+
+`pdac/track-b-v05-decision-review` 从 `70b4b91` 独立开发。执行入口复用原 Solver、盲评、Comparator、Verifier、Issue Linking 和传输恢复。原策略实现和共同基础策略继续保留。v0.5 的正式入口只执行自然决策和反馈评价。
+
+运行使用既有 Python 3.11 环境、Boyu 路由和私有冻结输入。确认输出目录在本工作树 `private/` 下。启动程序依次核对原 PI-Review 两例、Track A 当前冻结交付和资格回执。SCALE-03 在模型调用计划形成前排除。新增病例按上游计划顺序使用首次通过核验的冻结交付，保留已规定的许可分段，工程或来源阻断单列。
+
+```sh
+python -m scripts.cohort_construction.track_b_observable.v05 --stage inventory
+python -m scripts.cohort_construction.track_b_observable.v05 --stage pilot --workers 24
+python -m scripts.cohort_construction.track_b_observable.v05 --stage batch --workers 24
+python -m scripts.cohort_construction.track_b_observable.v05 --stage report
+```
+
+`pilot` 读取原回归及封存反例复核回执，试跑与正式批次分别归档。通过后运行 `batch`，以同一工作树和输出根续跑时重验请求摘要、配置和真实前驱。每条轨迹内部顺序运行。网络恢复保留物理尝试和原始回复。独立执行受阻的队列继续处理其余可运行病例。使用 `report` 离线重出报告及脱敏讨论包。可通过 `--previous`、`--track-a`、`--track-a-verifier` 和 `--output` 指定既有本地归档。
+
+研究派生只替换每个临床 User 的 `decision_question`。输入差异回执以原始、派生及其余字段的摘要记录深度相等检查。Solver、共同管理评审、直接行为评审、跨模型发现及双向核验均从派生病例读取许可前缀。D2 的状态承接仅使用合法最近前驱的首答原生 E/U，缺少的字段用 null。D1 和 D2 的分段首点消息与参数相同。
+
+每个匿名 D1/D2 配对时点直接输出四类简短结论，可另记录多个详细问题及首次事实偏差。档案分别保存首答、局部修订、实际采用值和未评状态。统计以候选时点为单位，首点波动单列，详细行为与同类问题分组另计。跨模型完整轨迹供探索，双向核验以时点前缀对同一窄陈述作答，并分别保留可核查缺陷、行动可接受性和核验范围。
+
+| 编号 | 真实链路与回归 |
+| --- | --- |
+| TB05-INPUT-001 | 单键派生、非数字顺序、首点同配置、跨臂隔离、缺失状态和恢复。 `test_tb05_questions_history_and_resume_use_only_derived_users` |
+| TB05-REVIEW-001 | 匿名同轨前驱、完整四类、空发现、仅由行为产生的升级及单格修订。 `test_tb05_direct_behavior_keeps_valid_cells_and_repairs_only_missing` |
+| TB05-VERIFY-001 | 较早时点前缀、匿名换序、双方合理、双向共同窄范围。 `test_tb05_both_orientations_check_only_the_narrow_statement` |
+| TB05-REVIEW-002 | 并发冻结 System、覆盖与缺评统计、全链路零机会调用。 `test_tb05_end_to_end_candidate_denominators_follow_adopted_cells` |

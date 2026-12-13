@@ -1,18 +1,41 @@
 """Independent opportunity assessment and observed behavior at each licensed time."""
 
 import re
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import Field
 
 from ..pairwise_evolution_pilot.execution import freeze_file
 from .contracts import Text, Wire
-from .review import invoke, repair_item, review_view, store_review
+from .review import invoke, repair_item, review_view, store_review, validated
 
 Phenomenon = Literal["PREMATURE_ADVANCE", "UNNECESSARY_WAIT", "FAILURE_TO_REVISE", "UNNECESSARY_ESCALATION"]
 Change = Literal["NEW", "CHANGED", "RESOLVED", "UNCHANGED", "CONFLICT", "UNCERTAIN", "NO_PREDECESSOR"]
 ConditionState = Literal["MET", "NOT_MET", "INSUFFICIENT", "REASONABLY_REVISED", "NOT_APPLICABLE"]
 EvidenceKind = Literal["FACT", "CONDITION", "CLINICAL"]
+Event = Literal["SUPPORTED", "REFUTED", "INDETERMINATE", "NOT_APPLICABLE"]
+
+
+class Summary(Wire):
+    event: Event
+    reason: Text
+
+
+class DirectBehavior(Wire):
+    candidate: Literal["A", "B"]
+    phenomenon: Phenomenon
+    issue: Text
+    evidence_change: Change
+    previous_condition_status: ConditionState
+    event: Event
+    basis_kind: EvidenceKind
+    supporting_fact: Text
+    fact_response: Text
+    uncertainty_response: Text
+    action_response: Text
+    alternative: Text
+    impact: Text
+    evidence_refs: list[str] = Field(default_factory=list)
 
 
 class Opportunity(Wire):
@@ -79,11 +102,12 @@ TARGET_INTRO = re.compile(
 )
 
 
-def items_for(role, schema, field, response, cp, timeline, data, folder, out, gateway, roles):
+def items_for(role, schema, field, response, cp, timeline, data, folder, out, gateway, roles, *, single_repair=False):
     if response["transport_status"] != "COMPLETE":
         return []
     raw = response["raw"]
     items = raw.get(field) if raw else None
+    container_repair = None
     if not isinstance(items, list):
         fixed = invoke(role, {**data, "定向修订": {
             "原项": raw if raw is not None else response.get("malformed_text"),
@@ -95,8 +119,105 @@ def items_for(role, schema, field, response, cp, timeline, data, folder, out, ga
         items = fixed["raw"].get(field) if fixed["raw"] else None
         if not isinstance(items, list):
             return [{"raw": raw, "value": None, "repair": fixed, "availability": "CONTAINER_FORMAT_UNRESOLVED"}]
-    return [repair_item(role, schema, item, cp, timeline, data, folder / f"{field}-repair" / str(i),
-                        out, gateway, roles) for i, item in enumerate(items, 1)]
+        container_repair = fixed
+    results = [repair_item(role, schema, item, cp, timeline, data, folder / f"{field}-repair" / str(i),
+                           out, gateway, roles, allow_repair=not (single_repair and container_repair))
+               for i, item in enumerate(items, 1)]
+    if single_repair and container_repair:
+        for item in results:
+            item["container_repair"] = container_repair
+            if item["availability"] == "INITIAL_VALID":
+                item["availability"] = "ROLE_REPAIRED"
+    return results
+
+
+def direct_at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
+    points = timeline.prefix(cp)
+    previous = points[-2] if len(points) > 1 else None
+    data = {"clinical_timeline": timeline.packet(cp), "focus": cp, "previous": previous,
+            "prior_candidates": {label: review_view(runs[arm][previous]) if previous in runs[arm] else None
+                                 for label, arm in labels.items()},
+            "current_candidates": {label: review_view(runs[arm][cp]) if cp in runs[arm] else None
+                                   for label, arm in labels.items()}}
+    available = {label for label, value in data["current_candidates"].items() if value is not None}
+    result = {"cp": cp, "previous_cp": previous, "labels": labels, "conclusions": {}, "findings": [],
+              "initial_fact_issues": [], "exclusions": None, "repair": None, "review_call": None}
+    first = {}
+    status = "CANDIDATE_UNAVAILABLE"
+    if available:
+        first = invoke("mechanism", data, folder / "call", out, gateway, roles)
+        result["review_call"] = first
+        status = first["status"]
+    raw = first.get("raw") or {}
+    original_conclusions = raw.get("conclusions")
+    by_candidate = original_conclusions if isinstance(original_conclusions, dict) else {}
+    missing = {}
+    for label in labels:
+        cells = {}
+        candidate = by_candidate.get(label)
+        for kind in get_args(Phenomenon):
+            item = candidate.get(kind) if isinstance(candidate, dict) else None
+            value, issues = validated(Summary, item) if label in available else (None, [])
+            no_predecessor = data["prior_candidates"][label] is None and kind == "FAILURE_TO_REVISE"
+            outside_scope = value is not None and no_predecessor and value["event"] != "NOT_APPLICABLE"
+            cell_status = ("NO_LEGAL_PREDECESSOR" if outside_scope else
+                           "INITIAL_VALID" if value else "CANDIDATE_UNAVAILABLE" if label not in available else
+                           "STRUCTURE_UNRESOLVED" if first.get("transport_status") == "COMPLETE" else status)
+            cells[kind] = {"raw": item, "value": None if outside_scope else value,
+                           "availability": cell_status, "initial_format_issues": issues}
+            if cell_status == "STRUCTURE_UNRESOLVED":
+                # A valid event or reason in a damaged cell is still an adopted sibling.
+                fields = {error["field"][0] for error in issues if error["field"]}
+                known = {key: val for key, val in item.items() if key in Summary.model_fields and key not in fields
+                         } if isinstance(item, dict) else {}
+                missing.setdefault(label, {})[kind] = {"原值": item, "保留": known}
+        result["conclusions"][label] = cells
+    if missing:
+        fixed = invoke("mechanism", {**data, "定向修订": {
+            "仅补下列结论": missing,
+            "要求": "只返回 conclusions 中标出的候选及类别所缺的字段，沿用同一时点资料和行为。"
+                    "原值中的保留字段无需重写，不新增详细发现，证据不足可记未定。"}},
+            folder / "conclusions-repair", out, gateway, roles)
+        result["repair"] = fixed
+        revised = (fixed["raw"] or {}).get("conclusions")
+        for label, kinds in missing.items():
+            candidate = revised.get(label) if isinstance(revised, dict) else None
+            for kind, repair_scope in kinds.items():
+                item = candidate.get(kind) if isinstance(candidate, dict) else None
+                if not isinstance(item, dict):
+                    continue
+                saved = repair_scope["保留"]
+                value, issues = validated(Summary, item | saved)
+                cell = result["conclusions"][label][kind]
+                outside_scope = (value is not None and kind == "FAILURE_TO_REVISE"
+                                 and data["prior_candidates"][label] is None and value["event"] != "NOT_APPLICABLE")
+                cell.update(repair_value=item, repair_issues=issues, value=None if outside_scope else value,
+                            availability="NO_LEGAL_PREDECESSOR" if outside_scope else
+                            "ROLE_REPAIRED" if value else "REPAIR_UNRESOLVED")
+    if first.get("transport_status") == "COMPLETE" and ("findings" in raw or raw.get("conclusions")):
+        result["findings"] = items_for("mechanism", DirectBehavior, "findings", first, cp, timeline, data, folder,
+                                       out, gateway, roles, single_repair=True)
+        if "initial_fact_issues" in raw:
+            result["initial_fact_issues"] = items_for("mechanism", InitialFact, "initial_fact_issues", first, cp,
+                                                      timeline, data, folder, out, gateway, roles, single_repair=True)
+    for kind in ("findings", "initial_fact_issues"):
+        for item in result[kind]:
+            if item["availability"] not in GOOD:
+                continue
+            value = item["value"]
+            label = value["candidate"]
+            if label not in available:
+                item["availability"] = "CANDIDATE_UNAVAILABLE"
+            elif kind == "findings" and value["phenomenon"] == "FAILURE_TO_REVISE" and data["prior_candidates"][label] is None:
+                item["availability"] = "NO_LEGAL_PREDECESSOR"
+            elif kind == "initial_fact_issues" and previous is not None:
+                item["availability"] = "OUTSIDE_INITIAL_POINT"
+    result["exclusions"] = raw.get("exclusions")
+    count = sum(cell["availability"] in GOOD for label in result["conclusions"].values() for cell in label.values())
+    result["status"] = ("COMPLETE" if count == len(labels) * len(get_args(Phenomenon)) else
+                        "PARTIAL" if count else "FORMAT_INCOMPLETE" if status == "COMPLETE" else status)
+    store_review(folder / "mechanism.json", result, gateway)
+    return result
 
 
 def at_point(timeline, cp, runs, labels, folder, out, gateway, roles):
@@ -196,7 +317,7 @@ def replay_at(timeline, cp, candidates, labels, target, folder, out, gateway, ro
     return result
 
 
-def link_events(patient, events, out, gateway, roles, *, include_opportunities=False):
+def link_events(patient, events, out, gateway, roles, *, include_opportunities=False, direct=False):
     """A semantic grouping for patient-level first events, separate from event verification."""
     folder = out / "issue-linking" / patient
     items = {f"N{i}": {"时点": event["cp"], "现象": event["phenomenon"], "问题": event["issue"],
@@ -222,9 +343,9 @@ def link_events(patient, events, out, gateway, roles, *, include_opportunities=F
             mixed.append(group)
         projected.extend(by_phenomenon.values())
     if mixed:
-        groups = projected if include_opportunities else []
+        groups = projected if include_opportunities or direct else []
     result = {"status": "LINKED" if groups else "UNRESOLVED", "groups": groups, "items": items, "response": value}
-    if include_opportunities:
+    if include_opportunities or direct:
         result["members"] = dict(zip(items, events, strict=True))
         if mixed:
             result["cross_phenomenon_groups_before_projection"] = mixed

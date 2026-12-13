@@ -214,10 +214,10 @@ def seal_new(out, patient, source, record, prepared, verifier, system, routes):
     return case
 
 
-def inventory(out, root, verifier, system, routes):
+def inventory(out, root, verifier, system, routes, *, exclude=(), fallback=FALLBACK, retained=None):
     root = root.resolve()
     plan_path, checked_path = root / "plan.json", root / "source-preflight.json"
-    plan = load(plan_path)["batches"] if plan_path.is_file() else FALLBACK
+    plan = load(plan_path)["batches"] if plan_path.is_file() else fallback
     all_patients = [patient for batch in BATCHES for patient in plan[batch]]
     require(len(all_patients) == len(set(all_patients)) <= 8
             and all(re.fullmatch(r"SCALE-(0[1-9]|10)", patient) and patient not in CASES for patient in all_patients)
@@ -234,6 +234,14 @@ def inventory(out, root, verifier, system, routes):
     for batch in BATCHES:
         for patient in plan[batch]:
             record = {"batch": batch, "patient": patient, "historical_development": historical.get(patient, [])}
+            if patient in exclude:
+                results[patient] = {**record, "status": "EXCLUDED_BY_PROTOCOL"}
+                continue
+            if retained and patient in retained:
+                accepted[patient] = retained[patient]
+                results[patient] = {**record, "status": "VERIFIED_FROZEN", "retained_first_delivery": True,
+                                    "checkpoints": list(accepted[patient].order)}
+                continue
             if patient not in prepared:
                 results[patient] = {**record, "status": "PERMISSION_UNVERIFIED"}
                 continue

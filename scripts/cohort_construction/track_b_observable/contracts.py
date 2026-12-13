@@ -125,7 +125,8 @@ def compact_contract(schema=OBSERVABLE_SCHEMA):
     return "\n".join(f"{name}: {render(field)}" for name, field in schema["properties"].items())
 
 
-def solver_system(frozen_system, arm, strategy=BASE_STRATEGY, *, history_in_user=False, clarify_commitment=False):
+def solver_system(frozen_system, arm, strategy=BASE_STRATEGY, *, history_in_user=False, clarify_commitment=False,
+                  natural=False):
     if arm not in ARMS:
         raise ValueError("TB04_UNKNOWN_ARM")
     if arm == "D0":
@@ -138,13 +139,17 @@ def solver_system(frozen_system, arm, strategy=BASE_STRATEGY, *, history_in_user
         if history_in_user:
             instructions = instructions.replace("既往 Assistant 仅代表此前建议和当时判断。", "")
             instructions = instructions.replace("首次没有既往 Assistant。", "")
+        if natural:
+            instructions = instructions.replace("回答题干中的局部临床问题，并保留对整体管理方向的判断。", "")
         task = prefix + "## 输出\n\n" + instructions + "\n" + compact_contract() + "\n"
     guidance = []
     if history_in_user:
         guidance.append(AGENT_HISTORY)
         if arm != "D0":
             guidance.append(STATE_IN_ONE_REPLY)
-    if clarify_commitment:
+    if natural:
+        guidance.append((HERE / "v05-solver.md").read_text(encoding="utf-8"))
+    elif clarify_commitment:
         guidance.append(MANAGEMENT_COMMITMENT)
     if guidance:
         task = task.replace("## 输出\n", "\n\n" + "\n\n".join(guidance) + "\n\n## 输出\n", 1)

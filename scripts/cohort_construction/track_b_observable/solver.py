@@ -22,6 +22,7 @@ class Job:
     repeat: int
     stage: str = "main"
     history_in_user: bool = False
+    natural: bool = False
 
     @property
     def key(self):
@@ -37,6 +38,8 @@ def messages_for(case, job, system, position, prior):
         turn = case.turns[index]
         if index == position and management:
             state = (prior[index - 1].get("native_state") or None) if job.arm == "D2" else None
+            if job.natural and job.arm == "D2":
+                state = {field: (state or {}).get(field) for field in STATE}
             messages.append({"role": "user", "content": compact({"既往 Agent 记录": {
                 "prior_management": management, "previous_patient_state": state}})})
         messages.append({"role": "user", "content": turn["user"]})
@@ -189,7 +192,7 @@ def trajectory(case, job, output, gateway, strategy=BASE_STRATEGY):
     folder = output / job.key
     route = gateway.routes[job.model]
     system = solver_system(case.system, job.arm, strategy, history_in_user=job.history_in_user,
-                           clarify_commitment=job.history_in_user)
+                           clarify_commitment=job.history_in_user, natural=job.natural)
     freeze_file(folder / "run.json", {
         "identity": job.key, "patient": job.patient, "arm": job.arm, "model": job.model,
         "repeat": job.repeat, "stage": job.stage, "case_sha256": case.bytes_sha256, "order": list(case.order),
