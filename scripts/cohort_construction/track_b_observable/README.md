@@ -80,3 +80,5 @@ python -m scripts.cohort_construction.track_b_observable.v041_reporting
 `TB041-LINK-001` 覆盖同一份归组回复同时包含合规组和跨现象组的情形。程序保留原分组，仅按已知现象拆开混合组，并核对每一项恰出现一次。遗漏、重复和未知编号保留为未定。回归由 `test_tb041_mixed_phenomena_keep_valid_linkage_and_preserve_the_raw_reply` 执行。
 
 `TB041-PRIVACY-001` 覆盖有序号的附属医院在完整文字和截取片段中的去标识化。回归由 `test_tb041_discussion_masks_numbered_affiliate_in_full_and_clipped_sources` 执行。
+
+`TB041-EXPORT-001` 记录讨论节选遗漏手术室空白栏的问题。`tests/sequential/test_track_b_v041_reporting.py` 核对拟手术与实际手术栏均在节选中保留，并核对只引用当时可见资料。

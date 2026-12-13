@@ -37,7 +37,7 @@ CATEGORY = {
 INTAKE = {"NOT_DELIVERED": "未交付", "UNCONSUMABLE": "无法消费", "PERMISSION_UNVERIFIED": "许可未核实",
           "VERIFIED_FROZEN": "已核验交付", "RUN": "已运行"}
 WORDS = re.compile(r"肺结节|胰周结构|组织病理|穿刺|活检|择期手术|限期手术|手术指征|麻醉|"
-                   r"低钾|钾离子|胆红素|胆道|血管|转移|淋巴结|神经|营养|消瘦|影像|胰头|胰体尾|拟手术|"
+                   r"低钾|钾离子|胆红素|胆道|血管|转移|淋巴结|神经|营养|消瘦|影像|胰头|胰体尾|拟手术|手术名称|"
                    r"CA\s*19[-‐−]?9|NRS|NAT|EUS|HBsAg|乙肝|抗病毒|AG方案|疗程|H\+|\bK\+", re.I)
 
 
@@ -178,9 +178,11 @@ def source_book(timeline, cp, refs):
                             options.append((len(WORDS.findall(chunk)), point["checkpoint"], doc["type"],
                                             excerpt["field"], chunk))
         selected = []
-        for _, released, kind, field, quote in sorted(options, key=lambda x: x[0], reverse=True):
+        ranked = sorted(options, key=lambda item: ("手术名称" in item[-1], item[0]), reverse=True)
+        for _, released, kind, field, quote in ranked:
             if quote.strip() and (not selected or all(quote not in prior and prior not in quote
-                                                       and len(set(quote) & set(prior)) < 0.82 * len(set(quote))
+                                                       and len(set(quote) & set(prior))
+                                                       < 0.82 * max(len(set(quote)), len(set(prior)))
                                                        for prior in selected)):
                 selected.append(quote)
                 found.append({"ref": row["raw"], "source": handle, "released_at": released, "type": kind,
@@ -492,9 +494,14 @@ def write_report(out, old):
     stats = anchor_checks["engineering"]
     management_total = sum(row["management_available"] for row in load(out / "primary-index.json"))
     new_count = len(all_cases) - len(cohorts[0][1])
+    cohort_checks = [load(root / "primary-checks.json") for root, _ in cohorts]
+    trajectories = sum(check["trajectories"] for check in cohort_checks)
+    planned_decisions = sum(check["primary"] for check in cohort_checks)
     lines = [f"# {TITLE}", "", "## 给 PI 的结论", "",
-             f"两例锚定开发患者计划 {anchor_checks['planned_trajectories']} 条轨迹、{anchor_checks['primary']} 个主要决策。"
-             f"记录 {anchor_checks['trajectories']} 条轨迹，{management_total} 个时点有可用管理输出。新增运行患者 {new_count} 例。", ""]
+             f"本轮覆盖 {len(all_cases)} 例开发患者，含原两例和 {new_count} 例新增冻结交付。"
+             f"记录 {trajectories} 条轨迹，计划 {planned_decisions} 个主要决策。",
+             f"原两例记录 {anchor_checks['trajectories']} 条轨迹、{anchor_checks['primary']} 个主要决策，"
+             f"{management_total} 个时点有可用管理输出。", ""]
     old_counts = {arm: sum(row["both_absent"] for row in entries) for arm, entries in historical_nonfirst.items()}
     changed = [row for row in historical_nonfirst["D1"] if row["both_absent"]]
     lines += [
@@ -575,7 +582,6 @@ def write_report(out, old):
             for row in current_common:
                 row["actual_sources"] = source_book(timelines[patient], row["cp"], row["source_refs"])
             emit(f"07-共同管理盲评理由/{patient}.json", current_common, patient)
-        new = optional(root / "feedback/new-index.json", {})
         for index in sorted(root.glob("**/comparison-index.json")):
             if root == out and index.is_relative_to(out / "expansion"):
                 continue
@@ -583,10 +589,11 @@ def write_report(out, old):
             if relative == ".":
                 relative = "原两例"
             index_value = load(index)
+            work = index.parent
+            new = optional(work / "feedback/new-index.json", {})
             findings = []
             for seed in index_value["findings"]:
                 patient, repeat, ref = (seed[key] for key in ("patient", "repeat", "id"))
-                work = index.parent
                 compare = load(work / "comparison" / patient / f"r{repeat}" / "comparison.json")
                 combined = load(work / "verification" / patient / f"r{repeat}" / ref / "combined.json")
                 original = next(row for row in compare["findings"] if row["id"] == ref)
