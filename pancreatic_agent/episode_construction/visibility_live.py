@@ -36,7 +36,8 @@ from .budget import (
     development_overrides,
 )
 from .construction_review import (
-    SEMANTIC_CONSTRUCTION, TIME_SUPPORT_VALIDATION, V6_INCREMENTAL, check_candidates, discovery_events,
+    SEMANTIC_CONSTRUCTION, TIME_SUPPORT_VALIDATION, V6_DECISION_OPPORTUNITIES, V6_INCREMENTAL,
+    check_candidates, discovery_events,
     evidence_index, review_issues,
 )
 from .episode_materialization import (
@@ -163,7 +164,8 @@ class Archive:
         result = self.read("cp-construction-experiment")
         self.construction_version = result["construction_version"]
         revision = result.get("skill_revision")
-        incremental_v6 = revision == V6_INCREMENTAL
+        incremental_v6 = revision in (V6_INCREMENTAL, V6_DECISION_OPPORTUNITIES)
+        self.decision_pool = revision == V6_DECISION_OPPORTUNITIES
         if (
             self.construction_version not in {"V6", SEMANTIC_CONSTRUCTION}
             or result["ok"] is not True
@@ -214,7 +216,8 @@ class Archive:
                 raise ValueError("UNKNOWN_CONSTRUCTION_VALIDATION_VERSION")
             rechecked = check_candidates(items, references, VisibilitySourceTools(self.pool, None),
                                          incremental_v6=incremental_v6,
-                                         bind_recorded_clocks=validation_version == TIME_SUPPORT_VALIDATION)
+                                         bind_recorded_clocks=validation_version == TIME_SUPPORT_VALIDATION,
+                                         conservative_time=self.decision_pool)
         for index, row in enumerate(items):
             label = f"CP{index + 1:02d}"
             status, saved = validation_by_index[index]

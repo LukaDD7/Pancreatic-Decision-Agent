@@ -37,7 +37,7 @@ from .binding import SourceBinding, BindingError, assert_model_surface
 from .budget import (CUMULATIVE_BUDGET_FIELDS, DEFAULT_EPISODE_BUDGET, LEGACY_STAGE_INPUT_TOKENS,
                      ORIGINAL_CASE_TOKEN_CAP, EpisodeBudget, EpisodeExecutionProfile)
 from .construction_review import (
-    SEMANTIC_CONSTRUCTION, TIME_SUPPORT_VALIDATION, V6_INCREMENTAL, organize_sources, review_construction,
+    SEMANTIC_CONSTRUCTION, TIME_SUPPORT_VALIDATION, V6_DECISION_OPPORTUNITIES, organize_sources, review_construction,
 )
 from .frozen_discovery import load_frozen_discovery
 from .registry import RuleRegistry, StageSkills, STAGES
@@ -64,6 +64,12 @@ LIVE_SYSTEM_PROMPT=("你是PDAC回顾性Episode构建的本阶段Agent。临床�
             "程序分配来源与候选句柄、执行引用核验与状态持久化。各阶段职责见本次加载的Skill。"
             "禁止将候选行动当医生Q2 Reference。原文可能包含未来病程；严格回放资格独立门禁。"
             "请结束时使用final.items逐项输出，不调用record_relation（本阶段没有该工具）。")
+
+CONSTRUCTION_SYSTEM_PROMPT = (
+    "依据许可纵向病历重建患者特异的临床管理机会。区分临床事件时间、文书形成时间与研究信息截止。"
+    "从原文判断何处值得独立评价，将历史行动留在重建依据中。"
+    "按随请求注入的 Construction Skill 使用 final.items 提交。"
+)
 
 def save_json(path, value, *, immutable=False):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
@@ -1369,7 +1375,7 @@ class LiveCase:
         self.rebuild()
         save_json(self.out/"responses.json",[r.model_dump(mode="json") for r in self.responses])
 
-    def _construction_agent(self, task_input, skill_body):
+    def _construction_agent(self, task_input, skill_body, *, system_prompt=CONSTRUCTION_SYSTEM_PROMPT):
         if task_input is not None and TokenMeter().measure_text(canonical(task_input)) > self.task_input_token_limit:
             raise ValueError("CP_CONSTRUCTION_INPUT_EXCEEDS_CONTEXT")
 
@@ -1397,13 +1403,7 @@ class LiveCase:
             compaction=None,
             meter=self.harness.meter,
             budget=self.harness.case_budget,
-            system_prompt=(
-                LIVE_SYSTEM_PROMPT
-                + "\n本次任务是独立的 CP Construction。"
-                + "\n完整任务说明已直接注入当前会话。"
-                + "\n不需要加载任何其他 Skill。"
-                + "\n只构建决策机会及其成立依据，不构建完整决策时点证据状态。"
-            ),
+            system_prompt=system_prompt,
         )
 
         session.append(
@@ -1436,7 +1436,7 @@ class LiveCase:
         if incremental_repair and (historical is None or not review_targets or not original_issues):
             raise ValueError("V6_REPAIR_REQUIRES_EXPLICIT_CANDIDATES_AND_ISSUES")
         incremental_v6 = historical is None or incremental_repair
-        revision = {"skill_revision": V6_INCREMENTAL} if incremental_v6 else {}
+        revision = {"skill_revision": V6_DECISION_OPPORTUNITIES} if incremental_v6 else {}
         skill_path = self.registry.skill_overrides / "cp-adjudication" / "SEMANTIC_RECONSTRUCTION.md"
         skill_body = skill_path.read_text(encoding="utf-8")
 
@@ -1459,7 +1459,7 @@ class LiveCase:
             agent, task_input, self.source_tools, write, historical=historical,
             original_issues=original_issues, review_targets=review_targets, review_sources=review_sources,
             discovery_only=discovery_only, incremental_v6=incremental_v6,
-            validation_events=events,
+            validation_events=events, conservative_time=incremental_v6,
         )
         if discovery_only:
             return final
@@ -1494,7 +1494,12 @@ class LiveCase:
             "input": task_input, "skill": skill_body, "skill_sha256": digest(skill_body),
             "model": self.model,
         })
-        agent = self._construction_agent(task_input, skill_body)
+        agent = self._construction_agent(
+            task_input, skill_body,
+            system_prompt=(LIVE_SYSTEM_PROMPT + "\n本次任务是独立的 CP Construction。"
+                           "\n完整任务说明已直接注入当前会话。\n不需要加载任何其他 Skill。"
+                           "\n只构建决策机会及其成立依据，不构建完整决策时点证据状态。"),
+        )
 
         print(
             self.alias,

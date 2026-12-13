@@ -11,6 +11,7 @@ from .semantic import Citation
 
 SEMANTIC_CONSTRUCTION = "semantic-reconstruction-v2"
 V6_INCREMENTAL = "v6-incremental-pi-20261210"
+V6_DECISION_OPPORTUNITIES = "v6-decision-opportunities-20261213"
 TIME_SUPPORT_VALIDATION = "recorded-time-support-v1"
 PHASES = {"PREOPERATIVE", "INTRAOPERATIVE", "POSTOPERATIVE"}
 ANCHOR_TYPES = {"DOCUMENTED_EVENT", "CONTEMPORANEOUS_DOCUMENT", "PRECEDING_EVIDENCE", "RELATIVE_INTERVAL"}
@@ -165,7 +166,8 @@ def bind_time_support(item, cited_sources, boundary, source_tools):
     return bindings, issues
 
 
-def check_candidate(item, index, references, source_tools, *, incremental_v6=False, bind_recorded_clocks=True):
+def check_candidate(item, index, references, source_tools, *, incremental_v6=False,
+                    bind_recorded_clocks=True, conservative_time=False):
     """Verify format, source identity and observable clocks. Clinical judgments come from the Agent."""
     if not isinstance(item, dict):
         return {"item_index": index, "contract_issues": ["INVALID_CP_OBJECT"], "validation_status": "REVIEW_REQUIRED"}
@@ -297,6 +299,13 @@ def check_candidate(item, index, references, source_tools, *, incremental_v6=Fal
                 acquisition or reported.relative_to(boundary) in {"BEFORE", "OVERLAP"}
             ):
                 continue
+            if conservative_time and clock_role == "REPORTED":
+                temporal_flags.append({
+                    "code": "EXPLAIN_LATE_REPORT_TRIGGER_CONTENT",
+                    "source_handle": handle, "evidence_ref": citation.get("evidence_ref"),
+                    "role": clock_role, "clock": clock.raw["parsed_value"],
+                })
+                continue
             if incremental_v6 and clock_role == "REPORTED" and acquisition:
                 late_exams[handle] = (acquisition, clock, citation)
                 continue
@@ -369,9 +378,10 @@ def chronological_predecessor(label, row, lookup, intervals):
     return (nearest[0] if nearest else None), False
 
 
-def check_candidates(items, references, source_tools, *, incremental_v6=False, bind_recorded_clocks=True):
+def check_candidates(items, references, source_tools, *, incremental_v6=False,
+                     bind_recorded_clocks=True, conservative_time=False):
     rows = [check_candidate(item, index, references, source_tools, incremental_v6=incremental_v6,
-                            bind_recorded_clocks=bind_recorded_clocks)
+                            bind_recorded_clocks=bind_recorded_clocks, conservative_time=conservative_time)
             for index, item in enumerate(items)]
     lookup = {f"CP{index + 1:02d}": row for index, row in enumerate(rows)}
     intervals = {label: information_interval(row) for label, row in lookup.items()} if incremental_v6 else {}
@@ -497,7 +507,7 @@ def discover_candidates(agent, task_input, write, max_repairs, *, incremental_v6
 def review_construction(agent, task_input, source_tools, write, *, historical=None,
                         original_issues=None, review_targets=None, review_sources=None,
                         discovery_only=False, max_repairs=2, incremental_v6=False,
-                        validation_events=None):
+                        validation_events=None, conservative_time=False):
     """Keep candidate identity and merge scoped corrections in the same session."""
     if review_sources is not None and (historical is None or not review_targets or not review_sources):
         raise ValueError("FOCUSED_SOURCES_REQUIRE_CONSTRUCTION_REVIEW_TARGETS")
@@ -541,7 +551,8 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
             item = {**item, "clinical_phase": item["phase"]}
         return {key: value for key, value in item.items() if key in fields}
 
-    checked = check_candidates(items, references, source_tools, incremental_v6=incremental_v6)
+    checked = check_candidates(items, references, source_tools, incremental_v6=incremental_v6,
+                               conservative_time=conservative_time)
     for index, row in enumerate(checked):
         for field in ("trigger_refs", "reconstruction_refs"):
             if isinstance(row.get(field), list):
@@ -647,6 +658,12 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
                     ),
                     "flagged_evidence_refs": late_refs,
                 }
+                if conservative_time:
+                    request["submission"]["trigger_timing"]["instruction"] = (
+                        "将晚于研究信息截止的报告移出 trigger_refs 或移到 reconstruction_refs。"
+                        "若同期病程已明确记载相关发现，直接引用同期原文。也可依据剩余临床信息重写问题，"
+                        "保留有意义的取证或复评机会。不要移动截止来迁就晚发结果。"
+                    )
             if any(flag["code"].startswith("LATE_TRIGGER_") for index in targets.values()
                    for flag in checked[index].get("temporal_flags", ())):
                 request["submission"]["late_trigger_explanations"] = (
@@ -682,6 +699,11 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
         response = {"ok": turn.ok, "stop": turn.stop, "final": turn.final}
         write(f"cp-construction-review-{attempt:02d}-result", response)
         revisions = turn.final.get("items") if turn.ok else None
+        if (conservative_time and turn.ok and len(targets) == 1
+                and turn.final.keys() == {"checkpoint", "review_reason", "candidate"}
+                and turn.final["checkpoint"] == next(iter(targets)) and isinstance(turn.final["candidate"], dict)):
+            # A single correctly bound patch needs no model round trip to wrap it in a list.
+            revisions = [turn.final]
         changes, errors, submitted = {}, [], set()
         if isinstance(revisions, list):
             counts = defaultdict(int)
@@ -767,7 +789,8 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
             if missing_checkpoint or (out_of_scope_checkpoint and label not in counts):
                 feedback.append({"code": "REVIEW_CHECKPOINT_REQUIRED", "expected_checkpoint": label})
             patch_feedback[label] = feedback or ["MISSING_REVIEW_PATCH"]
-        checked = check_candidates(items, references, source_tools, incremental_v6=incremental_v6)
+        checked = check_candidates(items, references, source_tools, incremental_v6=incremental_v6,
+                               conservative_time=conservative_time)
         for index, row in enumerate(checked):
             for field in ("trigger_refs", "reconstruction_refs"):
                 if isinstance(row.get(field), list):
