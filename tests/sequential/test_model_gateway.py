@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from types import SimpleNamespace
 
 from pancreatic_agent.sequential.contracts import seal
 from tests.sequential.test_memory_decision import release_at
 
+import httpx
 import openai
 import pytest
 
@@ -315,6 +317,52 @@ def test_sdk_stream_length_retains_partial_output_as_truncated(tmp_path):
     result = asyncio.run(gateway.invoke(request(), context()))
     assert result.status == "FAILED" and result.error_code == "OUTPUT_TRUNCATED"
     assert result.raw_content == '{"ok":' and result.finish_reason == "length"
+    assert stream.closed
+    gateway.repository.close()
+
+
+def test_sdk_stream_error_preserves_available_provider_metadata(tmp_path):
+    chunk = {
+        "id": "fixture-completion", "object": "chat.completion.chunk", "created": 1, "model": "synthetic-model",
+        "choices": [{"index": 0, "delta": {"content": '{"ok":true}'}, "finish_reason": None}],
+    }
+    error = {"error": {"code": "fixture-stream-error", "message": "fixture message"}}
+    body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in (chunk, error))
+
+    async def call():
+        def respond(_):
+            return httpx.Response(200, headers={"x-request-id": "fixture-http", "content-type": "text/event-stream"},
+                                  text=body)
+
+        async with openai.AsyncOpenAI(api_key="local", base_url="https://example.invalid/v1", max_retries=0,
+                                      http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))) as client:
+            adapter = OpenAISDKAdapter(api_key="local", client=client, streaming=True)
+            gateway = new_gateway(tmp_path, adapter)
+            try:
+                ctx, req = authorize_development(gateway, request())
+                return await gateway.invoke(req, ctx)
+            finally:
+                gateway.repository.close()
+
+    result = asyncio.run(call())
+    assert result.status == "PROVIDER_ERROR" and result.error_code == "PROVIDER_STREAM_ERROR"
+    assert result.finish_reason is None and result.usage.total_tokens is None
+    assert result.raw_content == '{"ok":true}' and result.parsed_json is None
+    receipt, = (tmp_path / "artifacts").glob("INV-*-attempt-1/1/*.json")
+    metadata = json.loads(receipt.read_bytes())
+    assert (metadata["http_status"], metadata["http_request_id"], metadata["completion_id"],
+            metadata["provider_error_code"]) == (200, "fixture-http", "fixture-completion", "fixture-stream-error")
+    assert "fixture message" not in receipt.read_text()
+
+
+def test_sdk_stream_ended_before_finish_stays_unknown(tmp_path):
+    gateway, _, stream = streaming_gateway(tmp_path, [stream_chunk('{"ok":true}')])
+    ctx, req = authorize_development(gateway, request())
+    result = asyncio.run(gateway.invoke(req, ctx))
+    assert result.status == "EXTERNAL_OUTCOME_UNKNOWN"
+    assert result.error_code == "PROVIDER_STREAM_ENDED_WITHOUT_FINISH"
+    assert result.parsed_json is None and result.usage.total_tokens is None
+    assert [attempt.status for attempt in result.attempts] == ["OUTCOME_UNKNOWN"]
     assert stream.closed
     gateway.repository.close()
 

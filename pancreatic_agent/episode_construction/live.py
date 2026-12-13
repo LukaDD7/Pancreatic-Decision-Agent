@@ -1417,7 +1417,7 @@ class LiveCase:
 
     def run_semantic_construction(self, *, events=None, historical=None, original_issues=None,
                                   review_targets=None, review_sources=None, input_order="organized",
-                                  discovery_only=False, incremental_repair=False):
+                                  discovery_only=False, incremental_repair=False, max_repairs=2):
         if not self.development or not self.normalization:
             raise ValueError("SEMANTIC_CONSTRUCTION_DEVELOPMENT_SCOPE_REQUIRED")
         if input_order not in {"original", "organized"}:
@@ -1458,7 +1458,7 @@ class LiveCase:
         final = review_construction(
             agent, task_input, self.source_tools, write, historical=historical,
             original_issues=original_issues, review_targets=review_targets, review_sources=review_sources,
-            discovery_only=discovery_only, incremental_v6=incremental_v6,
+            discovery_only=discovery_only, max_repairs=max_repairs, incremental_v6=incremental_v6,
             validation_events=events, conservative_time=incremental_v6,
         )
         if discovery_only:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import fcntl
 import os
@@ -14,6 +14,7 @@ import time
 from pancreatic_agent.episode_construction.budget import DEFAULT_DEVELOPMENT_MODEL
 from pancreatic_agent.episode_construction.live import save_json
 from scripts.cohort_construction.model_api import load_boyu_settings
+from .audit_track_a import issue_code, verify
 from .run_batch_validation import CONSTRUCTION, assert_frozen_code, file_hash, git, read
 
 
@@ -31,6 +32,8 @@ def run_case(code, root, package, case, batch):
         if log.exists() or output.exists():
             raise ValueError(f"{alias}: INTERRUPTED_RUN_REQUIRES_LEDGER_RECONCILIATION")
         assert_frozen_code(code, batch)
+        if not case.get("delivery_sha256"):
+            raise ValueError("TRACK_A_SOURCE_PREFLIGHT_NOT_PREPARED")
         if file_hash(package / "annex" / alias / "aliased_sources.json") != case["delivery_sha256"]:
             raise ValueError(f"{alias}: DELIVERY_CHANGED_SINCE_PREFLIGHT")
         command = [
@@ -51,6 +54,30 @@ def run_case(code, root, package, case, batch):
         }
         save_json(done, receipt, immutable=True)
         return receipt
+
+
+def case_delivery(alias, receipt, scratch):
+    result = {"patient_alias": alias, "status": "FAILED", "exit_code": receipt["exit_code"],
+              "elapsed_seconds": receipt["elapsed_seconds"], "run_dir": receipt["run_dir"]}
+    if receipt["patient_alias"] != alias or type(receipt["exit_code"]) is not int:
+        raise ValueError("TRACK_A_CASE_RECEIPT_MISMATCH")
+    archive = Path(receipt["run_dir"]) if receipt["run_dir"] else None
+    path = archive / "e2e-result.json" if archive else None
+    e2e = read(path) if path and path.is_file() else {}
+    result["e2e_status"] = e2e.get("status")
+    if receipt["exit_code"] != 0:
+        failure = (e2e.get("freeze_error") or {}).get("error") or e2e.get("error")
+        return {**result, "reason": issue_code(failure) if failure else "CASE_PROCESS_FAILED"}
+    if (e2e.get("patient_alias") != alias or e2e.get("construction_run") != str(archive)
+            or e2e.get("status") not in {"COMPLETED", "COMPLETED_WITH_SELECTION_ISSUES"}
+            or not e2e.get("frozen_user_turn_count")):
+        return {**result, "reason": "CASE_E2E_RECEIPT_NOT_DELIVERABLE"}
+    if not e2e.get("general_question_applied"):
+        return {**result, "reason": "QUESTION_OUTSIDE_VERIFIED_EVIDENCE"}
+    frozen = verify(archive, scratch)
+    return {**result, "status": "DELIVERABLE", "frozen_user_inputs": frozen["frozen"],
+            "frozen_sha256": frozen["sha256"], "checkpoints": e2e["frozen_user_turn_count"],
+            "segments": len(frozen["segments"]), "missing_checkpoints": e2e["missing_checkpoints"]}
 
 
 def main(argv=None):
@@ -90,12 +117,35 @@ def main(argv=None):
     output = root / args.batch
     receipt_name = f"batch-{'-'.join(selected)}.json" if args.patient else "batch.json"
     save_json(output / receipt_name, batch, immutable=True)
+    results = {}
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = {alias: pool.submit(run_case, code, output, package, cases[alias], batch) for alias in selected}
-        for alias, future in futures.items():
-            receipt = future.result()
-            print(alias, receipt["exit_code"], receipt["elapsed_seconds"], flush=True)
+        futures = {pool.submit(run_case, code, output, package, cases.get(alias, {"alias": alias}), batch): alias
+                   for alias in selected}
+        for future in as_completed(futures):
+            alias = futures[future]
+            receipt = {}
+            try:
+                receipt = future.result()
+                result = case_delivery(alias, receipt, output)
+            except Exception as exc:
+                result = {"patient_alias": alias, "status": "FAILED", "exit_code": receipt.get("exit_code"),
+                          "elapsed_seconds": receipt.get("elapsed_seconds"), "run_dir": receipt.get("run_dir"),
+                          "reason": issue_code(str(exc)) if isinstance(exc, ValueError) else (
+                              "DELIVERY_CHECK_FAILED" if receipt else "CASE_DISPATCH_FAILED"
+                          ),
+                          "error_type": type(exc).__name__}
+            results[alias] = result
+            print(alias, result["exit_code"], result["elapsed_seconds"], result["status"],
+                  result.get("reason", ""), flush=True)
+    deliverable = [alias for alias in selected if results[alias]["status"] == "DELIVERABLE"]
+    failed = [alias for alias in selected if results[alias]["status"] == "FAILED"]
+    exit_code = 2 if failed else 0
+    summary = output / f"{Path(receipt_name).stem}-result.json"
+    save_json(summary, {"deliverable": deliverable, "failed": failed, "exit_code": exit_code,
+                        "cases": [results[alias] for alias in selected]}, immutable=True)
+    print("Track A", len(deliverable), "deliverable,", len(failed), "failed. See", summary, flush=True)
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

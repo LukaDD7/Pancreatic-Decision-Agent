@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import math
 import random
+import re
 import secrets
 import time
 from contextvars import ContextVar
@@ -48,6 +49,7 @@ class ProviderObservation:
     response_model: str | None = None
     retry_after_seconds: float | None = None
     provider_cost: dict[str, str] | None = None
+    provider_error_code: str | None = None
 
 
 class ProviderAdapter(Protocol):
@@ -119,6 +121,13 @@ def _retry_after(response: httpx.Response) -> float | None:
         except (ValueError, OverflowError):
             return None
     return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def _provider_error_code(exc):
+    code = getattr(exc, "code", None)
+    if type(code) in (str, int) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,80}", str(code)):
+        return str(code)
+    return None
 
 
 def _reported_cost(response, usage):
@@ -421,6 +430,8 @@ class UnifiedModelGateway:
             "exception_type_chain": _exception_types(chain),
             "http_request_id": observation.http_request_id,
             "completion_id": observation.provider_request_id,
+            **({"provider_error_code": observation.provider_error_code} if observation.provider_error_code else {}),
+            **({"finish_reason": observation.finish_reason} if observation.finish_reason else {}),
             "response_model": observation.response_model,
             "usage": observation.usage.model_dump(mode="json"),
             "provider_cost": observation.provider_cost,
@@ -490,7 +501,7 @@ class UnifiedModelGateway:
                 error_code=reason,
                 retryable=reason != "PROVIDER_QUOTA_EXHAUSTED" and (status in {408, 429} or 500 <= status < 600),
                 http_status=status, http_request_id=exc.request_id,
-                retry_after_seconds=_retry_after(exc.response))
+                retry_after_seconds=_retry_after(exc.response), provider_error_code=_provider_error_code(exc))
         if isinstance(exc, openai.APIResponseValidationError):
             return ProviderObservation(status="FAILED", error_code="PROVIDER_RESPONSE_INVALID",
                                        http_status=exc.status_code, http_request_id=exc.response.headers.get("x-request-id"))
@@ -623,6 +634,7 @@ class OpenAISDKAdapter:
                       or getattr(http_response, "headers", {}).get("x-request-id"))
         finish = None
         saw_choice = False
+        stream_error = None
         last_chunk = stream
         iterator = stream.__aiter__()
         try:
@@ -664,12 +676,14 @@ class OpenAISDKAdapter:
                             part["name"].append(function.name)
                         if function.arguments is not None:
                             part["arguments"].append(function.arguments)
+        except openai.APIError as exc:
+            if type(exc) is not openai.APIError:
+                raise
+            stream_error = exc
         finally:
             close = getattr(stream, "close", None)
             if close is not None:
                 await close()
-        if not saw_choice:
-            return ProviderObservation(status="FAILED", error_code="PROVIDER_RESPONSE_INVALID")
         content = "".join(content_parts) if content_parts else None
         refusal = "".join(refusal_parts) if refusal_parts else None
         measured = Usage(status="REPORTED" if usage is not None else "UNKNOWN",
@@ -683,6 +697,19 @@ class OpenAISDKAdapter:
             "usage": measured,
             "provider_cost": _reported_cost(last_chunk, usage),
         }
+        if stream_error is not None:
+            return ProviderObservation(status="PROVIDER_ERROR", raw_content=content, finish_reason=finish,
+                                       error_code="PROVIDER_STREAM_ERROR",
+                                       http_status=getattr(http_response, "status_code", None),
+                                       provider_error_code=_provider_error_code(stream_error), **metadata)
+        if not saw_choice:
+            return ProviderObservation(status="FAILED", error_code="PROVIDER_RESPONSE_INVALID", **metadata)
+        if finish is None:
+            return ProviderObservation(status="EXTERNAL_OUTCOME_UNKNOWN", raw_content=content,
+                                       error_code="PROVIDER_STREAM_ENDED_WITHOUT_FINISH",
+                                       provider_request_id=response_id, http_request_id=request_id,
+                                       http_status=getattr(http_response, "status_code", None), response_model=response_model,
+                                       retryable=True, outcome_unknown=True)
         if refusal or finish == "content_filter":
             return ProviderObservation(status="REFUSED", raw_content=content, refusal=refusal,
                                        finish_reason=finish, **metadata)

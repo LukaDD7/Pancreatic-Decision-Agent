@@ -16,7 +16,7 @@ import traceback
 
 from pancreatic_agent.episode_construction.budget import (
     DEFAULT_DEVELOPMENT_MODEL, DEFAULT_EPISODE_BUDGET, EpisodeBudget, EpisodeExecutionProfile,
-    add_development_options, development_overrides,
+    add_development_options, development_overrides, development_transport_options,
 )
 from pancreatic_agent.episode_construction.live import (
     DEVELOPMENT_SCOPE, DEVELOPMENT_STAGES, PILOT_STOP_STAGES,
@@ -161,7 +161,7 @@ def write_pre_run_freeze(output, case, profile, model):
         },
         "construction_system_prompt_sha256": digest(CONSTRUCTION_SYSTEM_PROMPT),
         "visibility_system_prompt_sha256": digest(SYSTEM_PROMPT),
-        "visibility_execution": profile.run_config(wait_for_provider_after_send=True),
+        "visibility_execution": profile.run_config(),
         "decision_model_called": False,
     }, immutable=True)
 
@@ -242,6 +242,7 @@ def complete_e2e(output, alias, model, args):
     episode_path = visibility_run = visibility_status = visibility_cli_failure = freeze_error = None
     expected, missing, local_issues, turns = [], {}, [], []
     candidate_count = segment_count = 0
+    model_transport = None
     complete = False
     try:
         if any(p.exists() or p.is_symlink() for p in (visibility_output, frozen_input_path)):
@@ -272,6 +273,17 @@ def complete_e2e(output, alias, model, args):
             or visibility_status != int(any(status in INCOMPLETE_VISIBILITY_REVIEWS for status in reviews.values()))
         ):
             raise ValueError("E2E_VISIBILITY_RECEIPT_MISMATCH")
+        pre_run = output / "pre-run-freeze.json"
+        if pre_run.is_file():
+            frozen_execution = json.loads(pre_run.read_bytes())
+            visibility_config = json.loads((visibility_run / "run_config.json").read_bytes())
+            planned = frozen_execution["visibility_execution"]
+            transport_keys = ("transport_mode", "timeout_seconds", "timeout_policy", "http_max_attempts")
+            if (manifest["config_sha256"] != digest(visibility_config)
+                    or any(visibility_config[key] != planned[key] for key in transport_keys)
+                    or visibility_config["provider_profile"] != frozen_execution["provider_profile"]):
+                raise ValueError("E2E_VISIBILITY_TRANSPORT_MISMATCH")
+            model_transport = {key: visibility_config[key] for key in transport_keys}
 
         candidate_count = len(rows)
         expected = [
@@ -317,6 +329,7 @@ def complete_e2e(output, alias, model, args):
         "missing_checkpoints": missing,
         "local_issue_checkpoints": local_issues,
         "freeze_error": freeze_error,
+        **({"model_transport": model_transport} if model_transport is not None else {}),
         "decision_model_called": False,
     }, immutable=True)
     return complete
@@ -324,6 +337,7 @@ def complete_e2e(output, alias, model, args):
 
 def run_development(args):
     options = development_overrides(args)
+    transport_options = development_transport_options(options)
     settings = load_boyu_settings(repo=REPO_ROOT, default_model=DEFAULT_DEVELOPMENT_MODEL)
     model = args.model or settings.model
     with ExitStack() as stack:
@@ -332,9 +346,7 @@ def run_development(args):
             api_key=settings.api_key,
             base_url=settings.chat_completions_url.removesuffix("/chat/completions"),
             thinking=settings.thinking,
-            streaming=True,
-            stream_idle_timeout_seconds=None,
-            wait_for_provider_after_send=True,
+            **transport_options,
         )
         stack.callback(lambda: runner.run(adapter.aclose()))
         profile = EpisodeExecutionProfile.for_development(adapter, model, **options)

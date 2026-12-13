@@ -16,7 +16,7 @@ import openai
 import pytest
 
 from pancreatic_agent.contracts.pdac_v21.common import Usage
-from pancreatic_agent.episode_construction import budget, live
+from pancreatic_agent.episode_construction import budget, live, visibility_live
 from pancreatic_agent.episode_construction.budget import DEFAULT_DEVELOPMENT_MODEL, EpisodeExecutionProfile
 from pancreatic_agent.episode_construction.runtime import digest
 from pancreatic_agent.sequential.model_gateway import (
@@ -409,14 +409,14 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
         return client
 
     monkeypatch.setattr(openai, "AsyncOpenAI", sdk)
-    budget_options = []
+    configuration = tmp_path / "discovery-budget.json"
+    transport_config = {"transport_mode": "stream"}
     if discovery_temperature is not None:
-        configuration = tmp_path / "discovery-budget.json"
-        configuration.write_text(json.dumps({"discovery_temperature": discovery_temperature}))
-        budget_options = ["--budget-config", str(configuration)]
+        transport_config["discovery_temperature"] = discovery_temperature
+    configuration.write_text(json.dumps(transport_config))
     assert cli.main(["--patient", ALIAS, "--package", str(delivery.parents[2]),
                      "--output", str(output), "--model", model,
-                     "--stop-after", "episode-lifecycle", *budget_options]) == 0
+                     "--stop-after", "episode-lifecycle", "--budget-config", str(configuration)]) == 0
     assert len(clients) == 1
     assert len(set(loops)) == 1 and close_loops == [loops[0]]
     assert bodies[0] == bodies[1] == bodies[2] == bodies[3]
@@ -435,8 +435,9 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     assert config["request_input_token_limit"] == context - 2_001
     assert config["budget"]["max_output_tokens"] == bodies[0]["max_tokens"] == output_limit
     assert config["timeout_seconds"] == 1_800
-    assert config["wait_for_provider_after_send"] is True
-    assert config["timeout_policy"] == "CONNECT_ONLY_NO_LOCAL_READ_OR_ATTEMPT_DEADLINE"
+    assert config["transport_mode"] == "stream"
+    assert config["wait_for_provider_after_send"] is False
+    assert config["timeout_policy"] == "SDK_AND_ATTEMPT_WALL_TIME"
     assert config["http_max_attempts"] == 4
     result = json.loads((experiment / "result.json").read_text())
     calls = [json.loads(line) for line in (experiment / "calls.jsonl").read_text().splitlines()]
@@ -468,6 +469,146 @@ def test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop(
     assert attempts[2]["exception_type_chain"][-1]["type"] == "ReadTimeout"
     assert attempts[2]["usage"]["total_tokens"] is None
     assert attempts[3]["http_request_id"] == "http-4" and attempts[3]["completion_id"] == "completion-4"
+
+
+@pytest.mark.parametrize("mode", ["stream", "nonstream"])
+def test_track_a_e2e_wire_transport_matches_frozen_profile(development_cli, monkeypatch, tmp_path, mode):
+    from test_evidence_visibility import clock
+    from scripts.cohort_construction.p2_checkpoint_harness.audit_track_a import verify
+
+    _, delivery, output = development_cli
+    package = delivery.parents[2]
+    document = json.loads(delivery.read_bytes())
+    document["sources"][0]["clocks"] = [clock("CREATED", "2020-01-01T09:00:00")]
+    delivery.write_text(json.dumps(document))
+    manifest = package / "packaging/delivery_file_index.json"
+    manifest.write_text(json.dumps({"files": [{
+        "file": delivery.relative_to(package).as_posix(), "byte_size": delivery.stat().st_size,
+        "sha256": hashlib.sha256(delivery.read_bytes()).hexdigest(),
+    }]}))
+    config_path = tmp_path / "e2e-budget.json"
+    config_path.write_text(json.dumps({"transport_mode": mode, "timeout_seconds": 7.5, "http_max_attempts": 1}))
+    settings = cli.load_boyu_settings()
+    monkeypatch.setattr(visibility_live, "load_boyu_settings", lambda *args, **kwargs: settings)
+    monkeypatch.setattr(budget.ProviderCapacity, "for_route", classmethod(lambda cls, adapter, model: cls(
+        adapter.base_url, settings.thinking, model, 100_000, 10_000, 0.7, "synthetic fixture",
+    )))
+    check_output = cli.subprocess.check_output
+    monkeypatch.setattr(cli.subprocess, "check_output", lambda command, **kwargs:
+                        "" if command[:2] == ["git", "status"] else check_output(command, **kwargs))
+
+    candidate = {
+        "clinical_phase": "PREOPERATIVE", "decision_question": "如何继续核对根治路径？",
+        "decision_window_end": "2020-01-01T11:00:00", "time_basis": "同期合成文书记录。",
+        "time_support": ["S0001"], "anchor_type": "PRECEDING_EVIDENCE", "boundary_status": "DISTINCT",
+        "distinctness_reason": "合成的首次评估机会。", "uncertainties": [],
+        "trigger_refs": [], "reconstruction_refs": [],
+        "new_citations": [{"source_handle": "S0001", "quote": QUOTE, "role": "trigger"}],
+    }
+    answers = iter([observation([DISCOVERY]).raw_content, json.dumps({"final": {"items": [candidate]}}),
+                    '{"final":{"assertions":[]}}'])
+    posts = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        posts.append((payload, request.extensions["timeout"]))
+        content = next(answers)
+        common = {"id": f"test-{len(posts)}", "created": 1, "model": settings.model}
+        usage = {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50}
+        headers = {"x-request-id": f"http-{len(posts)}"}
+        if mode == "nonstream":
+            return httpx.Response(200, headers=headers, json={
+                **common, "object": "chat.completion", "usage": usage,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                             "finish_reason": "stop"}],
+            })
+        common["object"] = "chat.completion.chunk"
+        frames = [
+            {**common, "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": "stop"}]},
+            {**common, "choices": [], "usage": usage},
+        ]
+        return httpx.Response(200, headers={**headers, "content-type": "text/event-stream"},
+                              text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n")
+
+    sdk = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: sdk(**kwargs, http_client=httpx.AsyncClient(
+        transport=httpx.MockTransport(respond),
+    )))
+    status = cli.main(["--e2e", "--patient", ALIAS, "--package", str(package), "--output", str(output),
+                       "--budget-config", str(config_path)])
+    experiment, = (path for path in output.iterdir() if not path.name.endswith("-visibility"))
+    receipt = json.loads((experiment / "e2e-result.json").read_bytes())
+    assert status == 0, receipt
+    actual = receipt["model_transport"]
+    planned = json.loads((experiment / "pre-run-freeze.json").read_bytes())["visibility_execution"]
+    assert actual == {key: planned[key] for key in actual}
+    assert (actual["transport_mode"], actual["timeout_seconds"], actual["timeout_policy"]) == (
+        mode, 7.5, "SDK_AND_ATTEMPT_WALL_TIME",
+    )
+    stages = []
+    for path, stage in ((experiment, "discovery"), (experiment, "cp-adjudication"),
+                        (Path(receipt["visibility_run"]), "evidence-visibility")):
+        requests = [json.loads(p.read_bytes()) for p in (path / "requests").glob("*.request.json")]
+        envelope, = [request for request in requests if request["stage"] == stage]
+        assert envelope["request"]["timeout_seconds"] == 7.5
+        assert envelope["provider_profile"] == json.loads((path / "run_config.json").read_bytes())["provider_profile"]
+        stages.append(envelope)
+    for (post, timeout), envelope in zip(posts, stages, strict=True):
+        assert post.get("stream", False) == (mode == "stream")
+        assert timeout == dict.fromkeys(("connect", "read", "write", "pool"), 7.5)
+        assert digest(post["messages"]) == envelope["prompt_sha256"]
+    assert verify(experiment, tmp_path)["decision_provider_calls"] == 0
+    from scripts.cohort_construction.p2_checkpoint_harness.run_track_a import case_delivery
+
+    delivery_result = case_delivery(ALIAS, {
+        "patient_alias": ALIAS, "run_dir": str(experiment), "exit_code": status, "elapsed_seconds": 1,
+    }, tmp_path)
+    assert delivery_result["status"] == "DELIVERABLE"
+    assert delivery_result["frozen_user_inputs"] == receipt["frozen_user_inputs"]
+
+
+def test_track_a_batch_reports_delivery_and_collects_after_a_worker_failure(tmp_path, monkeypatch):
+    from scripts.cohort_construction.p2_checkpoint_harness import run_track_a
+
+    aliases = ["SCALE-01", "SCALE-02", "SCALE-03"]
+    live.save_json(tmp_path / "plan.json", {"batches": {"selected": aliases}})
+    live.save_json(tmp_path / "source-preflight.json", {
+        "package": str(tmp_path), "cases": [{"alias": alias, "status": "PREPARED"} for alias in aliases],
+    })
+    monkeypatch.setattr(run_track_a, "git", lambda *args: "fixture-commit")
+    monkeypatch.setattr(run_track_a, "assert_frozen_code", lambda *args: None)
+    monkeypatch.setattr(run_track_a, "load_boyu_settings", lambda *args, **kwargs: SimpleNamespace(
+        chat_completions_url="https://example.invalid/v1/chat/completions", thinking=None,
+    ))
+
+    def run_case(_code, batch_root, _package, case, _batch):
+        alias = case["alias"]
+        if alias == aliases[0]:
+            raise RuntimeError("synthetic launch failure")
+        failed = alias == aliases[1]
+        archive = batch_root / alias / "archive"
+        live.save_json(archive / "e2e-result.json", {
+            "status": "INCOMPLETE" if failed else "COMPLETED",
+            "construction_run": str(archive), "patient_alias": alias,
+            "general_question_applied": not failed, "frozen_user_turn_count": int(not failed),
+            "missing_checkpoints": {}, "freeze_error": {"error": "NO_CONSUMABLE_CHECKPOINTS"} if failed else None,
+        })
+        receipt = {"patient_alias": alias, "exit_code": 2 if failed else 0, "elapsed_seconds": 1,
+                   "run_dir": str(archive)}
+        live.save_json(archive.parent / "receipt.json", receipt)
+        return receipt
+
+    monkeypatch.setattr(run_track_a, "run_case", run_case)
+    monkeypatch.setattr(run_track_a, "verify", lambda archive, scratch: {
+        "frozen": str(archive / "frozen-user-inputs.json"), "sha256": "fixture-hash", "segments": [{}],
+    })
+    assert run_track_a.main(["--root", str(tmp_path), "--batch", "selected", "--commit", "fixture"]) == 2
+    summary = json.loads((tmp_path / "selected/batch-result.json").read_bytes())
+    assert summary["failed"] == aliases[:2] and summary["deliverable"] == aliases[2:]
+    assert summary["exit_code"] == 2
+    assert [row["exit_code"] for row in summary["cases"]] == [None, 2, 0]
+    assert summary["cases"][1]["reason"] == "NO_CONSUMABLE_CHECKPOINTS"
+    assert summary["cases"][2]["frozen_sha256"] == "fixture-hash"
 
 
 @pytest.mark.parametrize("status, expected_attempts", [(400, 1), (429, 2)])

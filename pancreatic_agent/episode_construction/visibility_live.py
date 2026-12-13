@@ -33,7 +33,7 @@ from scripts.cohort_construction.p2_checkpoint_harness.tools import ToolRegistry
 from .binding import BindingError, SourceBinding, assert_model_surface
 from .budget import (
     DEFAULT_DEVELOPMENT_MODEL, EpisodeExecutionProfile, add_development_options,
-    development_overrides,
+    development_overrides, development_transport_options,
 )
 from .construction_review import (
     SEMANTIC_CONSTRUCTION, TIME_SUPPORT_VALIDATION, V6_DECISION_OPPORTUNITIES, V6_INCREMENTAL,
@@ -1281,6 +1281,8 @@ def main(argv=None, *, fixed_predecessor=None, review_feedback=None, review_sour
         transport = limits = None
         repository = None
         if args.execute:
+            options = development_overrides(args)
+            transport_options = development_transport_options(options)
             settings = load_boyu_settings(ROOT, default_model=DEFAULT_DEVELOPMENT_MODEL)
             model = args.model or settings.model
             repository = stack.enter_context(
@@ -1297,12 +1299,10 @@ def main(argv=None, *, fixed_predecessor=None, review_feedback=None, review_sour
                 base_url=settings.chat_completions_url.removesuffix(
                     "/chat/completions"
                 ),
-                streaming=True,
-                stream_idle_timeout_seconds=None,
-                wait_for_provider_after_send=True,
+                **transport_options,
             )
             stack.callback(lambda: runner.run(adapter.aclose()))
-            profile = EpisodeExecutionProfile.for_development(adapter, model, **development_overrides(args))
+            profile = EpisodeExecutionProfile.for_development(adapter, model, **options)
             limits = profile.budget
             gateway = UnifiedModelGateway(adapter, repository=repository, max_attempts=profile.http_max_attempts)
             run_id = f"{EPISODE_DEVELOPMENT_BUDGET_ID}-visibility-{archive.alias}-{uuid4().hex}"

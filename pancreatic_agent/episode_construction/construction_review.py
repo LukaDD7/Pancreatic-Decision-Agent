@@ -16,6 +16,8 @@ TIME_SUPPORT_VALIDATION = "recorded-time-support-v1"
 PHASES = {"PREOPERATIVE", "INTRAOPERATIVE", "POSTOPERATIVE"}
 ANCHOR_TYPES = {"DOCUMENTED_EVENT", "CONTEMPORANEOUS_DOCUMENT", "PRECEDING_EVIDENCE", "RELATIVE_INTERVAL"}
 TIME_CITATION_REQUIRED = "TIME_BASIS_SOURCE_CITATION_REQUIRED"
+RELATION_REVIEW_REQUIRED = "PREDECESSOR_OR_INDEPENDENCE_REQUIRED"
+RELATION_FIELDS = {"predecessor_cp", "relation_basis", "merged_into", "disposition"}
 TIME_SUPPORT_ROLES = ACQUISITION_ROLES | {"DOCUMENTED_IN_BODY", "CREATED", "REPORTED", "VERIFIED"}
 REVIEW_FIELDS = frozenset({
     "disposition", "review_reason", "merged_into", "clinical_phase", "phase",
@@ -405,14 +407,14 @@ def check_candidates(items, references, source_tools, *, incremental_v6=False,
             if row["phase"] == "PREOPERATIVE" and not independent:
                 predecessor, ambiguous = chronological_predecessor(label, row, lookup, intervals)
                 if ambiguous:
-                    row["relation_issues"].append("PREDECESSOR_OR_INDEPENDENCE_REQUIRED")
+                    row["relation_issues"].append(RELATION_REVIEW_REQUIRED)
                 if predecessor is not None:
                     predecessors[label] = predecessor
                     row["predecessor_source"] = "RUNTIME_NONOVERLAPPING_BOUNDARIES"
             continue
         if ("predecessor_cp" not in row or not isinstance(relation_basis, str)
                 or not relation_basis.strip()):
-            row["relation_issues"].append("PREDECESSOR_OR_INDEPENDENCE_REQUIRED")
+            row["relation_issues"].append(RELATION_REVIEW_REQUIRED)
             continue
         if predecessor is None:
             continue
@@ -454,6 +456,26 @@ def validation_artifact(rows):
 def review_issues(row):
     fields = ("reference_issues", "contract_issues", "time_support_issues", "temporal_flags", "relation_issues")
     return {key: row[key] for key in fields if row.get(key)}
+
+
+def overlapping_opportunities(rows):
+    """Use citeable, comparable intervals to ask for a relationship, never to accept one."""
+    intervals = {
+        f"CP{index + 1:02d}": interval
+        for index, row in enumerate(rows)
+        if row.get("phase") == "PREOPERATIVE" and row.get("resolved_citations")
+        and not any(row.get(key) for key in ("contract_issues", "temporal_flags", "time_support_issues"))
+        and (interval := information_interval(row)) is not None
+    }
+    return {label: [peer for peer, other in intervals.items()
+                    if label != peer and other.relative_to(interval) == "OVERLAP"]
+            for label, interval in intervals.items()}
+
+
+def cited_relation_evidence(row):
+    return {value for citation in row.get("resolved_citations", ())
+            for key in ("source_handle", "evidence_ref")
+            if isinstance(value := citation.get(key), str)}
 
 
 def discover_candidates(agent, task_input, write, max_repairs, *, incremental_v6=False):
@@ -561,8 +583,11 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
         not incremental_v6 or review_issues(checked[labels[label]]) or original_issues.get(label)
     )}
     write("cp-construction-validation-initial", validation_artifact(checked))
-    for attempt in range(max_repairs + 1):
-        if attempt or incremental_v6:
+    late_relation_targets = set()
+    for attempt in range(max_repairs + 2):
+        if attempt > max_repairs:
+            targets = {label: index for label, index in labels.items() if label in late_relation_targets}
+        elif attempt or incremental_v6:
             targets = {label: index for label, index in labels.items()
                        if label in targets_to_review and (
                            label in pending or review_issues(checked[index]))}
@@ -570,12 +595,25 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
             targets = {label: index for label, index in labels.items() if label in targets_to_review}
         if not targets:
             break
+        prior_issues = {label: review_issues(checked[index]) for label, index in labels.items()}
+        overlaps = overlapping_opportunities(checked) if incremental_v6 and conservative_time else {}
+        relation_targets = {
+            label: overlaps[label] for label, index in targets.items() if overlaps.get(label) and (
+                RELATION_REVIEW_REQUIRED in prior_issues[label].get("relation_issues", ())
+                or (prior_issues[label].get("reference_issues")
+                    and items[index].get("predecessor_cp") is None and not items[index].get("relation_basis"))
+            )
+        }
         request = {
             "task": "repair" if incremental_v6 or attempt else "review",
             "candidates": {
                 label: {
                     "candidate": agent_fields(items[index]),
-                    "issues": review_issues(checked[index]),
+                    "issues": {
+                        **prior_issues[label],
+                        **({"relation_issues": [RELATION_REVIEW_REQUIRED]}
+                           if label in relation_targets and "relation_issues" not in prior_issues[label] else {}),
+                    },
                     **({"original_review_issue": original_issues[label]} if original_issues.get(label) else {}),
                     **({"prior_patch_issues": patch_feedback[label]} if label in patch_feedback else {}),
                 } for label, index in targets.items()
@@ -592,7 +630,7 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
                             cited.update({ref: references[ref] for ref in refs
                                           if isinstance(ref, str) and ref in references})
                 request["candidate_evidence"] = cited
-        if review_targets is not None or (incremental_v6 and any(checked[index].get("relation_issues")
+        if review_targets is not None or relation_targets or (incremental_v6 and any(checked[index].get("relation_issues")
                                                                   for index in targets.values())):
             request["neighboring_opportunities"] = {
                 label: {key: value for key, value in agent_fields(items[index]).items() if key in {
@@ -685,6 +723,19 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
                     "如果错误引文只是附加支持，且其余已绑定引文仍足以支持该候选，可从 new_citations 删除该条。"
                     "不要原样重复此前无法绑定的 quote。"
                 )
+            if relation_targets:
+                request["submission"]["adjacent_relationships"] = {
+                    "compare": relation_targets,
+                    "instruction": (
+                        "核对所列相邻记录的逐字原文，说明是同一路径的后续管理判断、重复记载还是独立机会。"
+                        "承接填写 predecessor_cp；重复填写 disposition=UNPASS 和 merged_into；"
+                        "确有独立机会才明确填写 predecessor_cp=null。"
+                        "在 relation_basis 写明依据，并引用两侧可绑定的 evidence_ref 或 source_handle。"
+                        "可用已有引文，必要时用 read_source 和 new_citations 补充。"
+                        "若证据不足，在 review_reason 说明仍待审并保留关系字段。"
+                        "保留候选及其原时间区间，不用调整时间消除相交。"
+                    ),
+                }
         # The agent's earlier submissions stay in its session. Send only
         # corrected items plus the directory of candidate labels on repair.
         assert_model_surface(request)
@@ -763,6 +814,27 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
                          and (incremental_v6 or key != "new_citations" or value is not None)}
                 if incremental_v6 and "clinical_phase" in patch:
                     patch["phase"] = patch.pop("clinical_phase")
+                if label in relation_targets:
+                    allowed = RELATION_FIELDS | {"review_reason", "new_citations"}
+                    if set(prior_issues[label]) != {"relation_issues"}:
+                        allowed |= fields - {"decision_window_start", "decision_window_end"}
+                    if outside := patch.keys() - allowed:
+                        errors.append({"checkpoint": label, "code": "RELATION_REPAIR_FIELD_OUT_OF_SCOPE",
+                                       "fields": sorted(outside)})
+                        patch = {key: value for key, value in patch.items() if key in allowed}
+                    if patch.keys() & (RELATION_FIELDS - {"disposition"}) or patch.get("disposition") == "UNPASS":
+                        proposal = {**items[index], **patch}
+                        basis = proposal.get("relation_basis")
+                        ids = set(re.findall(r"[A-Za-z0-9_.-]+", basis)) if isinstance(basis, str) else set()
+                        repeated = proposal.get("disposition") == "UNPASS"
+                        peer = proposal.get("merged_into") if repeated else proposal.get("predecessor_cp")
+                        peers = [peer] if isinstance(peer, str) and peer in labels else relation_targets[label]
+                        cited = check_candidate({**proposal, "disposition": "PASS"}, index, references, source_tools,
+                                                incremental_v6=True, conservative_time=conservative_time)
+                        if ((repeated and peer not in peers) or not ids & cited_relation_evidence(cited)
+                                or not any(ids & cited_relation_evidence(checked[labels[other]]) for other in peers)):
+                            errors.append({"checkpoint": label, "code": "RELATION_EVIDENCE_NOT_BOUND"})
+                            patch = {key: value for key, value in patch.items() if key not in RELATION_FIELDS}
                 changes[label] = {key: value for key, value in patch.items() if items[index].get(key) != value}
                 items[index].update(patch)
         else:
@@ -791,6 +863,16 @@ def review_construction(agent, task_input, source_tools, write, *, historical=No
             patch_feedback[label] = feedback or ["MISSING_REVIEW_PATCH"]
         checked = check_candidates(items, references, source_tools, incremental_v6=incremental_v6,
                                conservative_time=conservative_time)
+        if attempt == max_repairs and incremental_v6 and conservative_time:
+            resolved_overlaps = overlapping_opportunities(checked)
+            late_relation_targets = {
+                label for label in targets_to_review if resolved_overlaps.get(label)
+                and set(review_issues(checked[labels[label]])) == {"relation_issues"}
+                and RELATION_REVIEW_REQUIRED in checked[labels[label]]["relation_issues"]
+                and not prior_issues[label].get("relation_issues")
+                and any(prior_issues[other].get("reference_issues")
+                        for other in [label, *resolved_overlaps[label]])
+            }
         for index, row in enumerate(checked):
             for field in ("trigger_refs", "reconstruction_refs"):
                 if isinstance(row.get(field), list):

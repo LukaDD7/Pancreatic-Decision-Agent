@@ -5,6 +5,43 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "EP12-E2E-004",
+      "problem": "Development E2E supplied a timeout while both SDK adapters disabled their response deadline.",
+      "implementation": "Use the shared development budget configuration for transport_mode and timeout_seconds, enforce the existing Gateway attempt deadline and bind the Visibility receipt to the frozen execution configuration.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_track_a_e2e_wire_transport_matches_frozen_profile",
+        "tests/episode_construction/test_development_live.py::test_ep12_gateway_001_sdk_attempts_recover_and_keep_one_loop",
+        "tests/episode_construction/test_development_live.py::test_ep12_profile_003_real_attempt_deadline_and_retry_limit"
+      ]
+    },
+    {
+      "id": "EP12-GATEWAY-004",
+      "problem": "An SDK stream error lost the response identity and error code. A stream ending before a finish reason could appear successful.",
+      "implementation": "Preserve available stream error details in the attempt receipt and keep an unfinished stream outcome unresolved.",
+      "required_tests": [
+        "tests/sequential/test_model_gateway.py::test_sdk_stream_error_preserves_available_provider_metadata",
+        "tests/sequential/test_model_gateway.py::test_sdk_stream_ended_before_finish_stays_unknown"
+      ]
+    },
+    {
+      "id": "EP12-CONSTRUCTION-014",
+      "problem": "SCALE-01 used all ordinary repair rounds for citation errors. Adjacent opportunities received no feedback after their citations became verifiable.",
+      "implementation": "Report overlaps with citation errors when the available quotes and intervals permit a comparison. Allow one scoped relationship repair when final citation binding first makes the comparison actionable. Require bound evidence and preserve candidate intervals.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_track_a_construction_reports_bindable_overlap_with_citation_issues",
+        "tests/episode_construction/test_semantic_construction.py::test_track_a_construction_reopens_only_newly_bindable_relations"
+      ]
+    },
+    {
+      "id": "EP12-BATCH-001",
+      "problem": "A batch with a failed case returned process status zero. A failed worker could prevent other receipts from being reported.",
+      "implementation": "Collect all case receipts, verify deliverables with the frozen User reader and return the aggregate failure status.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_track_a_batch_reports_delivery_and_collects_after_a_worker_failure",
+        "tests/episode_construction/test_development_live.py::test_track_a_e2e_wire_transport_matches_frozen_profile"
+      ]
+    },
+    {
       "id": "EP12-E2E-003",
       "problem": "A construction question inserted a numeric late imaging conclusion and a current consent result directly into frozen User, bypassing the permission-bound evidence history.",
       "first_observed_stage": "Track_A_anchor_first_frozen_user_review",

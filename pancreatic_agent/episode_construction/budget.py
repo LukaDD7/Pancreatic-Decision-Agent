@@ -11,6 +11,7 @@ BASELINE_REQUEST_TOKENS = 131_072
 LEGACY_STAGE_INPUT_TOKENS = 100_000
 ORIGINAL_CASE_TOKEN_CAP = 500_000
 DEFAULT_DEVELOPMENT_MODEL = "deepseek-v4-pro-0813"
+DEFAULT_DEVELOPMENT_TRANSPORT_MODE = "nonstream"
 PROVIDER_CAPABILITIES_PATH = Path(__file__).resolve().parents[2] / "config/episode_provider_capabilities.json"
 CUMULATIVE_BUDGET_FIELDS = (
     "case_request_cap", "case_token_cap", "global_request_cap", "global_token_cap",
@@ -129,6 +130,7 @@ class EpisodeExecutionProfile:
     max_steps_per_turn: int | None
     provider_capacity: ProviderCapacity | None = None
     usage_warning_thresholds: dict[str, int | None] = field(default_factory=dict)
+    transport_mode: str | None = None
     max_turns_per_agent = 12
     max_tool_calls_per_step = 16
 
@@ -188,7 +190,9 @@ class EpisodeExecutionProfile:
             effective_request_tokens=effective, max_output_tokens=output,
             development=True, **overrides,
         )
-        return cls("development", budget, timeout, attempts, steps, capacity, warnings)
+        active_adapter = getattr(adapter, "adapter", adapter)
+        mode = "stream" if getattr(active_adapter, "streaming", False) else "nonstream"
+        return cls("development", budget, timeout, attempts, steps, capacity, warnings, mode)
 
     @classmethod
     def for_production(cls, budget=DEFAULT_EPISODE_BUDGET, *, http_max_attempts=1,
@@ -239,6 +243,7 @@ class EpisodeExecutionProfile:
             **({"temperature": self.temperature} if self.provider_capacity else {}),
             "provider_capacity": asdict(self.provider_capacity) if self.provider_capacity else None,
             "timeout_seconds": self.timeout_seconds,
+            **({"transport_mode": self.transport_mode} if self.transport_mode is not None else {}),
             "timeout_policy": ("CONNECT_ONLY_NO_LOCAL_READ_OR_ATTEMPT_DEADLINE"
                                if wait_for_provider_after_send else
                                "SDK_AND_ATTEMPT_WALL_TIME" if self.development else "SDK"),
@@ -264,7 +269,8 @@ def add_development_options(parser):
                         help="Report when this case reaches this many HTTP attempts")
     parser.add_argument("--warn-case-tokens", "--max-total-tokens", dest="case_token_cap", type=int,
                         help="Report when this case reaches this many provider-reported tokens")
-    parser.add_argument("--budget-config", type=Path, help="JSON overrides for the selected execution profile")
+    parser.add_argument("--budget-config", type=Path,
+                        help="JSON execution overrides, including transport_mode (stream or nonstream)")
 
 
 def development_overrides(args):
@@ -281,3 +287,10 @@ def development_overrides(args):
         ) if value is not None
     })
     return values
+
+
+def development_transport_options(overrides):
+    mode = overrides.pop("transport_mode", DEFAULT_DEVELOPMENT_TRANSPORT_MODE)
+    if mode not in ("stream", "nonstream"):
+        raise ValueError("INVALID_DEVELOPMENT_TRANSPORT_MODE")
+    return {"streaming": mode == "stream", "stream_idle_timeout_seconds": None}

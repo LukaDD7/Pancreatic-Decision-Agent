@@ -474,6 +474,70 @@ def test_ep12_v6_binds_distinct_intervals_and_retains_supported_overlapping_orde
     assert second["predecessor_source"] == "AGENT_CLINICAL_RELATION"
 
 
+def test_track_a_construction_reports_bindable_overlap_with_citation_issues():
+    task, tools, item = inputs()
+    missing_relation = {key: value for key, value in item.items() if key not in {"predecessor_cp", "relation_basis"}}
+    draft = {**missing_relation, "new_citations": [{"source_handle": "S1", "quote": "无法绑定。", "role": "reconstruction"}]}
+    corrected = {"checkpoint": "CP01", "review_reason": "核对两项管理判断。",
+                 "candidate": {"new_citations": [], "predecessor_cp": None,
+                               "relation_basis": "E01 支持独立机会。"}}
+    agent, requests = scripted([draft, item], [corrected])
+    artifacts = {}
+    review_construction(agent, task, tools, artifacts.__setitem__, max_repairs=0,
+                        incremental_v6=True, conservative_time=True)
+    feedback = requests[1]["candidates"]["CP01"]["issues"]
+    assert set(feedback) == {"reference_issues", "relation_issues"}
+    assert requests[1]["submission"]["adjacent_relationships"]["compare"] == {"CP01": ["CP02"]}
+    assert len(artifacts["cp-construction-validation"]["verified"]) == 2
+
+
+@pytest.mark.parametrize("outcome", ["grounded", "uncited", "nonoverlapping"])
+def test_track_a_construction_reopens_only_newly_bindable_relations(outcome):
+    task, tools, item = inputs()
+    without_proof = {key: value for key, value in item.items() if key not in {"predecessor_cp", "relation_basis"}}
+    without_proof["trigger_refs"] = ["UNKNOWN_REFERENCE"]
+    second = {**without_proof, "decision_window_start": "2020-01-01T11:00:00",
+              "decision_window_end": "2020-01-01T12:00:00", "anchor_type": "RELATIVE_INTERVAL"}
+    if outcome == "nonoverlapping":
+        second["decision_window_start"] = "2020-01-01T11:30:00"
+    siblings = [without_proof, second, {**item, "phase": "INTRAOPERATIVE"}]
+    patches = [
+        {"checkpoint": label, "review_reason": "已定位原文。", "candidate": {"trigger_refs": ["E01"]}}
+        for label in ("CP01", "CP02")
+    ]
+    late = [
+        {"checkpoint": "CP01", "review_reason": "核对与相邻判断的关系。",
+         "candidate": {"predecessor_cp": None, "relation_basis": "E01 支持初次评估。"}},
+        {"checkpoint": "CP02", "review_reason": "核对与相邻判断的关系。",
+         "candidate": {"predecessor_cp": "CP01", "relation_basis": (
+             "E01 支持后续评估。" if outcome == "grounded" else "两次时间接近。"
+         ), "decision_window_start": "2020-01-01T11:30:00"}},
+    ]
+    agent, requests = scripted(siblings, patches, late)
+    artifacts = {}
+    result = review_construction(agent, task, tools, artifacts.__setitem__, max_repairs=0,
+                                 incremental_v6=True, conservative_time=True)
+    rounds = artifacts["cp-construction-review-rounds"]
+    assert all(set(value["issues"]) == {"reference_issues"} for value in requests[1]["candidates"].values())
+    assert result["items"][2] == siblings[2]
+    validation = artifacts["cp-construction-validation"]
+    if outcome == "nonoverlapping":
+        assert len(rounds) == 1 and not validation["review_required"]
+        return
+    assert len(rounds) == 2 and rounds[1]["targets"] == ["CP01", "CP02"]
+    assert all(set(value["issues"]) == {"relation_issues"} for value in requests[2]["candidates"].values())
+    assert result["items"][1]["decision_window_start"] == second["decision_window_start"]
+    errors = [error["code"] for error in rounds[1]["errors"]]
+    assert "RELATION_REPAIR_FIELD_OUT_OF_SCOPE" in errors
+    if outcome == "grounded":
+        assert "RELATION_EVIDENCE_NOT_BOUND" not in errors
+        assert not validation["review_required"]
+        assert validation["verified"][1]["accepted_predecessor"] == "CP01"
+    else:
+        assert "RELATION_EVIDENCE_NOT_BOUND" in errors
+        assert [row["item_index"] for row in validation["review_required"]] == [1]
+
+
 def test_ep12_v6_requires_same_exam_support_from_after_acquisition():
     image = record("exam", "检查 · 合成", "本次检查所见。", clock("EXAMINED", "2020-01-01T09:00:00"),
                    clock("REPORTED", "2020-01-01T13:00:00"), clock("VERIFIED", "2020-01-01T14:00:00"))
