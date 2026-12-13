@@ -198,13 +198,15 @@ def review_dispositions(out):
 
 
 def tests_summary(root):
-    receipt = root / "regression.xml"
+    receipt = root / "regression-final.xml"
+    if not receipt.is_file():
+        receipt = root / "regression.xml"
     if not receipt.is_file():
         return ""
     suites = list(ElementTree.parse(receipt).iter("testsuite"))
     totals = {key: sum(int(suite.get(key, 0)) for suite in suites) for key in ("tests", "failures", "errors", "skipped")}
     return (f'回归共 {totals["tests"]} 项，失败 {totals["failures"]}、错误 {totals["errors"]}、跳过 {totals["skipped"]}。'
-            " [回归回执](../regression.xml)")
+            f" [回归回执](../{receipt.name})")
 
 
 def paired_table(index):
@@ -260,6 +262,22 @@ def replay_ledger(out):
     return result
 
 
+def replay_management_table(index, representatives):
+    groups = {"Frozen-repeat": ["额外 Frozen"], **representatives}
+    rows = []
+    for identity, names in groups.items():
+        reviews = [row for row in index if row["stage"] == "management" and row["key"].split("/")[1] == identity]
+        usable = [row for row in reviews if row["usable"]]
+        results = []
+        for row in usable:
+            preference = row["preference"]
+            if preference in {"A_BETTER", "B_BETTER"}:
+                preference = "原 Frozen" if row["labels"][preference[0]] == "baseline" else "重放候选"
+            results.append(preference)
+        rows.append(["、".join(names), 26, len(reviews), len(usable), distribution(results)])
+    return table(["重放候选", "计划配对", "已列账", "可用代理意见", "方向还原后的可用意见"], rows)
+
+
 def save_text(path, text):
     temp = path.with_name("." + path.name)
     temp.write_text(text, encoding="utf-8")
@@ -299,6 +317,7 @@ def generate(out, cases, blocked, v03, archive=False):
     strategies = optional(out / "freeze/strategy-lock.json", {})
     learning = optional(out / "comparison-index.json", {})
     replay_index = optional(out / "replay-index.json", [])
+    replay_reviews = optional(out / "replay-review-index.json", [])
     attempts, usage_table = accounted_usage(root, out)
     config = optional(out / "freeze/experiment.json", {})
     check = audit(out, cases) if config else {}
@@ -315,6 +334,9 @@ def generate(out, cases, blocked, v03, archive=False):
     reviews = Counter(row["stage"] for row in index)
     claims = learning.get("findings", [])
     joint = sum(row["verdict"] == "VERIFIED" for row in claims)
+    interventions = strategies.get("representatives", {})
+    replay_planned = 26 * (1 + len(interventions))
+    replay_complete = sum(row["complete"] for row in replay_index)
     lines = ["# Track B v0.4 可观察的序贯决策与自主反馈", "",
              "## 1. PI 结论", "",
              f"冻结交付覆盖 {len(cases)}/2 例、{sum(len(case.order) for case in cases.values())}/13 个时点。"
@@ -322,7 +344,7 @@ def generate(out, cases, blocked, v03, archive=False):
              f"主要生成送达台账 {distinct}/156 个独立请求对象，共 {len(main_calls)} 次物理调用。", "",
              f"共同管理评价列账 {reviews['common']}/104 个配对，纵向机制评价列账 {reviews['mechanism']}/52 个配对时点。"
              f"跨模型比较提出 {len(claims)} 项局部主张，双向核验共同支持 {joint} 项。"
-             f"当前通过检查的不同策略文本有 {len(strategies.get('representatives', {}))} 种。", "",
+             f"通过检查的不同策略文本有 {len(interventions)} 种，重放及额外 Frozen 共完成 {replay_complete}/{replay_planned} 个时点。", "",
              "可接受选项属于 Solver 的 A_agent。原文事实、候选自身条件响应及临床代理意见分列。"
              "两位开发患者无法支持跨患者效果或递归改进结论。", ""]
     if blocked:
@@ -361,6 +383,14 @@ def generate(out, cases, blocked, v03, archive=False):
                    [[PHENOMENA[row["phenomenon"]], BASIS[row["basis_kind"]],
                      *[row[k] if row["opportunities"] or k in {"opportunities", "opportunity_unknown", "excluded"} else "NA"
                        for k in fields]] for row in counts])
+    arm_counts = []
+    for arm in ("D1", "D2"):
+        by_basis = mechanism_counts([row for row in mechanisms if row["arm"] == arm])
+        for phenomenon in PHENOMENA:
+            subset = [row for row in by_basis if row["phenomenon"] == phenomenon]
+            arm_counts.append([arm, PHENOMENA[phenomenon],
+                               *[sum(row[field] for row in subset) for field in fields]])
+    lines += table(["臂", "现象", "机会", "可判定", "支持", "反驳", "未定", "机会未定", "排除"], arm_counts)
     linking = optional(out / "issue-linking-index.json", {})
     lines += table(["病例", "支持的逐点条目", "患者内首次发生问题组", "对应关系状态"],
                    [[p, row["supports"], row["group_count"] if row["status"] == "LINKED" else "NA", row["status"]]
@@ -408,13 +438,21 @@ def generate(out, cases, blocked, v03, archive=False):
                      strategies.get("groups", {}).get(group, {}).get("strategy_sha256") or "NA",
                      f"[提案及检查](strategies/{group}/strategy.json)" if (out / "strategies" / group / "strategy.json").is_file()
                      else "NA"] for group in GROUPS])
-    lines += [f"额外 Frozen 重复与改动策略重放共完成 {sum(row['complete'] for row in replay_index)}/"
-              f"{sum(row['planned'] for row in replay_index)} 个已列账时点。", ""]
-    lines += table(["策略假设", "对比", "可观察行为", "新潜在退化"],
-                   [[group, scope, distribution(row["classification"] for row in replay if row["group"] == group and row["scope"] == scope),
+    replay_review_counts = Counter(row["stage"] for row in replay_reviews)
+    accepted_groups = sum(len(names) for names in interventions.values())
+    lines += [(f"重放完成 {replay_complete}/{replay_planned} 个时点。共同管理配对列账 "
+               f"{replay_review_counts['management']}/{replay_planned}，"
+               f"策略行为配对 {replay_review_counts['target']}/{26 * accepted_groups}，"
+               f"同目标采样对照 {replay_review_counts['target-sampling']}/{26 * accepted_groups}。 "
+               "[重放轨迹索引](replay-index.json) · [评审索引](replay-review-index.json)"), ""]
+    lines += replay_management_table(replay_reviews, interventions)
+    lines += table(["策略假设", "对比", "计划配对", "行为回执", "可观察行为", "新潜在退化"],
+                   [[group, scope, 26,
+                     sum(row["group"] == group and row["scope"] == scope for row in replay),
+                     distribution(row["classification"] for row in replay if row["group"] == group and row["scope"] == scope),
                      sum(row["new_potential_regression"] for row in replay if row["group"] == group and row["scope"] == scope)]
-                    for group, scope in product(GROUPS, ("target", "target-sampling"))
-                    if any(row["group"] == group for row in replay)])
+                    for group, scope in product((group for names in interventions.values() for group in names),
+                                                ("target", "target-sampling"))])
     if (chain := root / "PI-学习链复核.md").is_file():
         lines += [chain.read_text(encoding="utf-8").strip(), ""]
     if (questions := root / "PI-争议题.md").is_file():
@@ -425,6 +463,9 @@ def generate(out, cases, blocked, v03, archive=False):
               "[D0 实际 System](freeze/D0.system.txt) · [D1/D2 实际 System](freeze/D2.system.txt) · "
               "[D0 Schema](freeze/d0-schema.json) · [D1/D2 Schema](freeze/d1-d2-schema.json) · "
               "[模型配置](freeze/experiment.json) · [冻结清单](snapshot.json) · [实际请求核对](wire-audit.json)", "",
+              "研究指令副本及原始回执在授权工作树的私有目录。"
+              "讨论 ZIP 内含去标识化的实际 User、原始回复、通用契约、逐例轨迹及逐文件摘要。 "
+              "[PI 指令](../PDAC_Track_B_v0.4_Codex.md)", "",
               "各角色请求和原始回复分别保存在 attempt 目录下的 request.json 和 response.json。"
               "主试验临床轨迹、引用许可、修订与核验的派生回执保存在同一私有目录。", ""]
     lines += usage_table
@@ -437,7 +478,11 @@ def generate(out, cases, blocked, v03, archive=False):
               tests_summary(root), "",
               "```bash", "python -m scripts.cohort_construction.track_b_observable --stage all --workers 12",
               "python -m scripts.cohort_construction.track_b_observable.legacy",
-              "python -m pytest -q scripts/cohort_construction/track_b_observable/test_pilot.py",
+              "python -m pytest -q scripts/cohort_construction/track_b_observable/test_pilot.py "
+              "scripts/cohort_construction/explicit_state_pairwise_evolution/test_pilot.py "
+              "scripts/cohort_construction/issue_level_evolution_pilot/test_study.py "
+              "scripts/cohort_construction/pairwise_evolution_pilot/test_pilot.py "
+              "scripts/cohort_construction/natural_decision_probe/test_probe.py tests/sequential/test_model_gateway.py",
               "python -m scripts.cohort_construction.track_b_observable.reporting --package", "```", "",
               "[物理尝试逐项账本](actual-attempts.json) · [主试验逐点账本](primary-ledger.json) · "
               "[共同评价和机制索引](independent-review-index.json) · [纵向复核明细](mechanism-ledger.json)", ""]
