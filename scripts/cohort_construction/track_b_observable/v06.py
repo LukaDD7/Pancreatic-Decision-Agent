@@ -13,11 +13,12 @@ import subprocess
 from typing import Literal
 
 from pancreatic_agent.episode_construction.runtime import digest
+from pydantic import ValidationError
 
 from ..natural_decision_probe.runner import ROOT, _replace_receipt, now, private_path
 from ..pairwise_evolution_pilot.execution import Gateway, freeze_file, write_text
 from .__main__ import DEEPSEEK, KIMI, parallel
-from .contracts import BASE_STRATEGY, solver_system
+from .contracts import BASE_STRATEGY, ObservableDecision, solver_system
 from .evidence import Timeline
 from .evolution import GROUPS, freeze_strategy
 from .inputs import Case, load, require, snapshot, text_hash
@@ -615,7 +616,7 @@ def replay_folds(out, cases, strategies, routes, roles, seed, workers, gateway):
 def evaluate_folds(out, cases, outputs, routes, roles, seed, workers, *, repeats=(1, 2)):
     common = {}
     longitudinal = {}
-    tasks = []
+    tasks = {}
     for fold, assignment in FOLDS.items():
         for patient, repeat in product(assignment["held_out"], repeats):
             timeline = Timeline(cases[patient])
@@ -624,11 +625,23 @@ def evaluate_folds(out, cases, outputs, routes, roles, seed, workers, *, repeats
                 candidate = by_checkpoint(outputs[fold, group, patient, repeat])
                 for cp in timeline.order:
                     key = f"{patient}/{group}/r{repeat}/{cp}"
-                    tasks.append((fold, group, patient, repeat, cp, timeline, baseline, candidate, key))
-    def paired(task):
-        fold, group, patient, repeat, cp, timeline, baseline, candidate, key = task
+                    task_id = f"{fold}/{key}"
+                    tasks[task_id] = (fold, group, patient, repeat, cp, timeline, baseline, candidate, key)
+
+    def paired(task_id):
+        fold, group, patient, repeat, cp, timeline, baseline, candidate, key = tasks[task_id]
         if cp not in baseline or cp not in candidate:
             return {"status": "CANDIDATE_UNAVAILABLE", "availability": "UNREVIEWED"}
+
+        candidate_issues = {
+            label: observable_output_issues(value)
+            for label, value in (("frozen", baseline[cp]), ("strategy", candidate[cp]))
+        }
+        candidate_issues = {label: issues for label, issues in candidate_issues.items() if issues}
+        if candidate_issues:
+            return {"status": "CANDIDATE_INVALID", "availability": "UNREVIEWED",
+                    "candidate_issues": candidate_issues}
+
         pair = {"frozen": baseline, "strategy": candidate}
         labels = mapping(seed, f"v06-fold-common/{fold}/{key}", "frozen", "strategy")
         common_review = evaluation(timeline, cp, pair, labels,
@@ -641,18 +654,21 @@ def evaluate_folds(out, cases, outputs, routes, roles, seed, workers, *, repeats
         return {"common": common_review, "longitudinal": longitudinal_review}
 
     with Gateway(routes, {"track-b-v05": "0.5", "track-b-v06": "0.6"}) as gateway:
-        assessed = parallel(tasks, paired, workers)
+        assessed = parallel(list(tasks), paired, workers)
     common_index, longitudinal_index = [], []
-    for task in tasks:
-        value = assessed[task]
+    for task_id, task in tasks.items():
+        value = assessed[task_id]
         fold, group, patient, repeat, cp = task[:5]
-        key = task[-1]
         if "common" not in value:
-            status = value.get("availability", value.get("status"))
+            status = value.get("status", "UNREVIEWED")
+            availability = value.get("availability", "UNREVIEWED")
             common_index.append({"fold": fold, "group": group, "patient": patient, "repeat": repeat,
-                                 "checkpoint": cp, "status": status, "usable": False})
+                                 "checkpoint": cp, "status": status, "availability": availability,
+                                 "usable": False,
+                                 "candidate_issues": value.get("candidate_issues")})
             longitudinal_index.append({"fold": fold, "group": group, "patient": patient, "repeat": repeat,
-                                       "checkpoint": cp, "status": status})
+                                       "checkpoint": cp, "status": status, "availability": availability,
+                                       "candidate_issues": value.get("candidate_issues")})
             continue
         common_index.append({"fold": fold, "group": group, "patient": patient, "repeat": repeat,
                              "checkpoint": cp, "status": value["common"].get("status", value["common"].get("availability")),
@@ -673,6 +689,20 @@ def evaluate_folds(out, cases, outputs, routes, roles, seed, workers, *, repeats
                   running=["报告汇总、去标识化及归档复核。"],
                   next_step="核对逐文件哈希、压缩包和脱敏请求重建。")
     return assessed
+
+
+def observable_output_issues(value):
+    if not isinstance(value, dict):
+        return [{"field": "$", "reason": "OUTPUT_NOT_OBJECT"}]
+    try:
+        ObservableDecision.model_validate(value)
+    except ValidationError as exc:
+        issues = sorted({
+            (".".join(map(str, issue["loc"])) or "$", issue["type"])
+            for issue in exc.errors(include_input=False, include_url=False, include_context=False)
+        })
+        return [{"field": field, "reason": reason} for field, reason in issues]
+    return []
 
 
 def audit_replay_inputs(out, cases, routes):

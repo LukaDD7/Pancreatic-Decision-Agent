@@ -14,6 +14,7 @@ from .contracts import BASE_STRATEGY
 from .evidence import Timeline
 from .mechanism import Phenomenon, direct_at_point
 from .test_pilot import ROUTE, TEST_MODEL, case, output, reply
+from . import v06
 from .v06 import (DEFAULT_PREVIOUS, DIRECT_EVENTS, FOLDS, PATIENTS, V06DirectBehavior,
                   V06Summary, audit_pilot_scope, load_cases, validate_actual_models)
 from .v06_reporting import direct_grid_totals, deliver, record_offline_recount
@@ -555,4 +556,67 @@ def test_v06_retains_the_only_unadopted_v05_solver_reply_without_rewriting_it():
     assert row["trajectory"] == "main/SCALE-09/deepseek-v4-pro-0813/D2/r2"
     assert digest(json.loads(before)) == digest(row)
     assert path.read_bytes() == before
+
+
+def test_v06_review_task_key_001_uses_string_keys_and_marks_missing_mode_unreviewed(out, monkeypatch):
+    patient = case("SYNTHETIC-FOLD")
+    baseline = {cp: output("D2") for cp in patient.order}
+    candidate = {cp: output("D2") for cp in patient.order}
+    invalid_cp = patient.order[1]
+    candidate[invalid_cp].pop("mode")
+    outputs = {
+        ("A", "Frozen", patient.patient, 1): {"checkpoints": [
+            {"cp": cp, "output": value} for cp, value in baseline.items()]},
+        ("A", "Contrast", patient.patient, 1): {"checkpoints": [
+            {"cp": cp, "output": value} for cp, value in candidate.items()]},
+    }
+
+    class StubGateway:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    calls = []
+
+    def evaluate(_timeline, cp, pair, labels, *_args, **_kwargs):
+        assert all("mode" in value[cp] for value in pair.values())
+        calls.append(("common", cp))
+        if cp == patient.order[-1]:
+            raise KeyError("mode")
+        return {"status": "COMPLETE", "preference": "A", "usable": True, "labels": labels}
+
+    def review_longitudinal(_timeline, cp, _pair, labels, *_args, **_kwargs):
+        calls.append(("longitudinal", cp))
+        return {"status": "COMPLETE", "labels": labels}
+
+    monkeypatch.setattr(v06, "FOLDS", {"A": {"held_out": (patient.patient,)}})
+    monkeypatch.setattr(v06, "GROUPS", ("Contrast",))
+    monkeypatch.setattr(v06, "Gateway", StubGateway)
+    monkeypatch.setattr(v06, "evaluation", evaluate)
+    monkeypatch.setattr(v06, "direct_at_point", review_longitudinal)
+
+    assessed = v06.evaluate_folds(out, {patient.patient: patient}, outputs, {TEST_MODEL: ROUTE},
+                                  {"evaluator": TEST_MODEL, "mechanism": TEST_MODEL},
+                                  "synthetic-seed", 2, repeats=(1,))
+
+    assert assessed and all(isinstance(key, str) for key in assessed)
+    assert len(calls) == 3
+    common = json.loads((out / "fold-reviews/common-index-r1.json").read_text(encoding="utf-8"))
+    longitudinal = json.loads((out / "fold-reviews/longitudinal-index-r1.json").read_text(encoding="utf-8"))
+    invalid_common = next(row for row in common if row["checkpoint"] == invalid_cp)
+    invalid_longitudinal = next(row for row in longitudinal if row["checkpoint"] == invalid_cp)
+    assert invalid_common["status"] == invalid_longitudinal["status"] == "CANDIDATE_INVALID"
+    assert invalid_common["availability"] == invalid_longitudinal["availability"] == "UNREVIEWED"
+    assert invalid_common["candidate_issues"]["strategy"] == [
+        {"field": "mode", "reason": "missing"},
+    ]
+    assert all(cp != invalid_cp for _, cp in calls)
+    blocked_common = next(row for row in common if row["checkpoint"] == patient.order[-1])
+    assert blocked_common["status"] == "EXECUTION_BLOCKED"
+    assert blocked_common["availability"] == "UNREVIEWED"
 
