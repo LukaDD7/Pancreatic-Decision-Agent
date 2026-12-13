@@ -39,6 +39,9 @@ SIGNATURE_PAIR = re.compile(
     rf"^[ \t　]*({SIGNATURE_ENTRY})[ \t　]*[/／][ \t　]*({SIGNATURE_ENTRY})[ \t　]*$",
     re.MULTILINE,
 )
+NUMBERED_AFFILIATION = re.compile(
+    r"(?:[\u4e00-\u9fff]{0,16}(?:大学|医学院))?附属第[一二三四五六七八九十百〇零0-9]{1,4}医院"
+)
 ABSOLUTE = re.compile(r"(?<!\d)(?:19|20)\d{2}[-/.年 ](?:0?[1-9]|1[0-2])(?:[-/.月 ](?:0?[1-9]|[12]\d|3[01]))?"
                       r"(?!\d)|(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
                       r"|(?<!\d)(?:19|20)\d{2}年(?!\d)")
@@ -57,6 +60,7 @@ def identifiers(cases, v03):
         names.update(name for match in SIGNATURE_PAIR.finditer(user) for name in match.groups()
                      if not name.startswith("["))
         facilities.update(match[0] for match in FACILITY_ALIAS.finditer(user))
+        facilities.update(match[0] for match in NUMBERED_AFFILIATION.finditer(user))
         names.update(match[1] for match in STAFF_TITLE.finditer(user)
                      if not match[1].endswith(("医师", "主任", "主治", "住院", "主诊", "主刀")))
         values["address"].update(match[1] for match in RESIDENCE_PREFIX.finditer(user))
@@ -72,6 +76,7 @@ def clean(value, origin, values, facilities):
         value = redact(value, origin, (), facilities, values["address"])
         value = FACILITY.sub("[机构已去标识化]", value)
         value = FACILITY_ALIAS.sub("[机构已去标识化]", value)
+        value = NUMBERED_AFFILIATION.sub("[机构已去标识化]", value)
         value = PLACE_OF_ORIGIN.sub("[籍贯已去标识化]", value)
         value = RESIDENCE_PREFIX.sub("[居住地已去标识化]", value)
         value = SERIAL.sub(lambda m: ((m[1] + " ") if m[1] else "") + "[流水号已去标识化]", value)
@@ -87,5 +92,6 @@ def verify_export(text, values, facilities):
     literals = set().union(values["name"], values["address"], values["identifier"], values["phone"], facilities)
     require(not any(value in text for value in literals if len(value) >= 2), "DISCUSSION_LITERAL_REMAINS")
     require(not any(pattern.search(text) for pattern in (
-        DATE, ABSOLUTE, SERIAL, SIGNATURE, SIGNATURE_PAIR, HOSPITAL, FACILITY_ALIAS, PLACE_OF_ORIGIN, RESIDENCE_PREFIX)),
+        DATE, ABSOLUTE, SERIAL, SIGNATURE, SIGNATURE_PAIR, HOSPITAL, FACILITY_ALIAS, NUMBERED_AFFILIATION,
+        PLACE_OF_ORIGIN, RESIDENCE_PREFIX)),
             "DISCUSSION_IDENTIFIER_PATTERN")

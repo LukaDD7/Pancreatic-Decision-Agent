@@ -303,3 +303,18 @@ def test_tb041_mixed_phenomena_keep_valid_linkage_and_preserve_the_raw_reply(out
     with Gateway({TEST_MODEL: ROUTE}, {}, sender=lambda *_: reply({"groups": initial[:-1]})) as gateway:
         result = link_events(case().patient, candidates, out / "missing", gateway, route, include_opportunities=True)
     assert result["status"] == "UNRESOLVED"
+
+
+def test_tb041_discussion_masks_numbered_affiliate_in_full_and_clipped_sources():
+    from .privacy import clean, verify_export
+
+    source = ["上级医院：某城医科大学附属第一医院。胰尾病灶腹腔干包绕。",
+              "大学附属第一医院行肝活检，提示腺癌。"]
+    values = {key: set() for key in ("name", "address", "identifier", "phone")}
+    for paragraph in source:
+        with pytest.raises(NeedsReview, match="DISCUSSION_IDENTIFIER_PATTERN"):
+            verify_export(paragraph, values, set())
+    redacted = clean(source, None, values, set())
+    assert redacted == ["上级医院：[机构已去标识化]。胰尾病灶腹腔干包绕。",
+                        "[机构已去标识化]行肝活检，提示腺癌。"]
+    verify_export("\n".join(redacted), values, set())
