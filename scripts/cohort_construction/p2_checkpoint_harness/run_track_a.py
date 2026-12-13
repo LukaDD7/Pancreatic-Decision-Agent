@@ -58,6 +58,8 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, required=True, help="Private root containing the frozen batch plan")
     parser.add_argument("--batch", required=True)
     parser.add_argument("--commit", required=True)
+    parser.add_argument("--patient", action="append",
+                        help="Dispatch only the specified, prescheduled patients in this batch")
     parser.add_argument("--workers", type=int, choices=(1, 2), default=2)
     args = parser.parse_args(argv)
     os.umask(0o077)
@@ -72,6 +74,10 @@ def main(argv=None):
         raise ValueError("TRACK_A_PLAN_REQUIRES_DISTINCT_PATIENTS")
     if sum(map(len, plan["batches"].values())) > 10:
         raise ValueError("TRACK_A_PLAN_EXCEEDS_TEN_PATIENTS")
+    if args.patient:
+        if len(set(args.patient)) != len(args.patient) or not set(args.patient) <= set(selected):
+            raise ValueError("PATIENT_SELECTION_OUTSIDE_TRACK_A_BATCH")
+        selected = [patient for patient in selected if patient in args.patient]
     cases = {row["alias"]: row for row in preflight["cases"] if row["status"] == "PREPARED"}
     package = Path(preflight["package"])
     settings = load_boyu_settings(code, default_model=DEFAULT_DEVELOPMENT_MODEL)
@@ -82,7 +88,8 @@ def main(argv=None):
     }
     assert_frozen_code(code, batch)
     output = root / args.batch
-    save_json(output / "batch.json", batch, immutable=True)
+    receipt_name = f"batch-{'-'.join(selected)}.json" if args.patient else "batch.json"
+    save_json(output / receipt_name, batch, immutable=True)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = {alias: pool.submit(run_case, code, output, package, cases[alias], batch) for alias in selected}
         for alias, future in futures.items():

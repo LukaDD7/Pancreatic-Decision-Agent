@@ -20,17 +20,18 @@ from pancreatic_agent.episode_construction.live import save_json
 from pancreatic_agent.episode_construction.runtime import digest
 from scripts.cohort_construction.natural_decision_probe import runner
 from .run_batch_validation import file_hash, read
-from .run_episode_live import freeze_general_user_inputs, visibility_output_path
+from .run_episode_live import GENERAL_QUESTION, freeze_general_user_inputs, visibility_output_path
 from .summarize_batch_validation import gateway_call_receipts
 
 STUB = "LOCAL_TRANSPORT_CHECK"
 MISSING = {"IN_FLIGHT", "EXTERNAL_OUTCOME_UNKNOWN"}
 
 
-def verify(archive, scratch):
+def verify(archive, scratch, *, receipt_dir=None):
     """Reproduce the authoritative file and exercise the existing sequential reader per segment."""
-    e2e = read(archive / "e2e-result.json")
-    path = archive / "frozen-user-inputs.json"
+    receipt_dir = receipt_dir or archive
+    e2e = read(receipt_dir / "e2e-result.json")
+    path = receipt_dir / "frozen-user-inputs.json"
     if e2e["frozen_user_inputs"] != str(path) or e2e["decision_model_called"]:
         raise ValueError("E2E_FROZEN_RECEIPT_NOT_DELIVERABLE")
     frozen = read(path)
@@ -42,7 +43,8 @@ def verify(archive, scratch):
     with TemporaryDirectory(dir=scratch) as temporary:
         local = Path(temporary)
         reproduced = local / path.name
-        freeze_general_user_inputs(episode, archive, reproduced, episode_hash)
+        question = GENERAL_QUESTION if e2e.get("general_question_applied") else None
+        freeze_general_user_inputs(episode, archive, reproduced, episode_hash, general_question=question)
         if file_hash(reproduced) != file_hash(path):
             raise ValueError("FROZEN_USER_REPRODUCTION_MISMATCH")
         groups = frozen.get("segments") or [{"turns": frozen["turns"], "scope": frozen["scope"]}]
@@ -85,6 +87,40 @@ def verify(archive, scratch):
             "segments": receipts, "decision_provider_calls": 0}
 
 
+
+def refreeze(archive, output):
+    """Re-export an existing Episode after the question-channel fix, using no provider."""
+    e2e = read(archive / "e2e-result.json")
+    original = archive / "frozen-user-inputs.json"
+    if e2e["frozen_user_inputs"] != str(original) or e2e.get("general_question_applied"):
+        raise ValueError("PRIOR_EPISODE_REFREEZE_NOT_APPLICABLE")
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    episode = Path(e2e["episode"])
+    frozen = output / original.name
+    turns, _ = freeze_general_user_inputs(
+        episode, archive, frozen, file_hash(episode), general_question=GENERAL_QUESTION,
+    )
+    first = read(original)
+    if len(turns) != len(first["turns"]) or len(turns) != e2e["frozen_user_turn_count"]:
+        raise ValueError("REFREEZE_CHECKPOINT_COVERAGE_CHANGED")
+    for before, after in zip(first["turns"], turns, strict=True):
+        prior = json.loads(before["user"])
+        updated = json.loads(after["user"])
+        prior["decision_question"] = GENERAL_QUESTION
+        if digest(prior) != digest(updated) or digest({**before, "user": after["user"]}) != digest(after):
+            raise ValueError("REFREEZE_CHANGED_EVIDENCE_OR_ORDER")
+    current = read(frozen)
+    if [segment["restart"] for segment in current.get("segments", [])] != [
+        segment["restart"] for segment in first.get("segments", [])
+    ]:
+        raise ValueError("REFREEZE_CHANGED_SEGMENT_BOUNDARIES")
+    revision = {**e2e, "general_question_applied": True, "frozen_user_inputs": str(frozen),
+                "original_frozen_sha256": file_hash(original), "refreeze_classification": "PROGRAM_REEXPORT"}
+    save_json(output / "e2e-result.json", revision, immutable=True)
+    check = verify(archive, output.parent, receipt_dir=output)
+    save_json(output / "verify.json", check, immutable=True)
+    return check
+
 def resources(directory, *, area):
     """Use the durable ledger for provider sends and recorded usage, including failed requests."""
     if directory is None or not (db := directory / "runs.sqlite3").is_file():
@@ -104,6 +140,7 @@ def resources(directory, *, area):
         result[stage] = {
             "logical": len(calls), "attempts": requests,
             "tokens": sum(usage.get("total_tokens") or 0 for _, _, usage, _, _ in calls),
+            "calls_with_reported_tokens": sum(usage.get("total_tokens") is not None for _, _, usage, _, _ in calls),
             "reported_peak_input": max((usage.get("prompt_tokens") or 0 for _, _, usage, _, _ in calls), default=0),
             "seconds": round((datetime.fromisoformat(max(row[4] for row in calls)) -
                               datetime.fromisoformat(min(row[3] for row in calls))).total_seconds(), 3),
@@ -197,6 +234,18 @@ def case_summary(stage, batch, alias, root):
             row["readable"] = True
         except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
             details["verification_failure"] = str(exc)
+    row["engineering_readback"] = row["readable"]
+    holds = root / "question-release-hold.json"
+    if row["readable"] and holds.is_file() and row["commit"] in read(holds)["affected_execution_commits"]:
+        row["publication_hold"] = "QUESTION_OUTSIDE_VERIFIED_EVIDENCE"
+        row["readable"] = False
+    revision = root / "question-refreeze" / alias / "verify.json"
+    if revision.is_file():
+        check = read(revision)
+        if not row.get("publication_hold") or check["sha256"] != file_hash(Path(check["frozen"])):
+            raise ValueError("TRACK_A_REFREEZE_INDEX_BINDING_MISMATCH")
+        row["rerun"] = 1
+        details["program_refreeze"] = check
     row["full"] = bool(row["readable"] and row["fresh_discovery"] and row["expected"] and not row["missing"])
     row["clean"] = bool(row["full"] and not (
         row["local_issue_cps"] or row["construction_review_cps"] or row["unresolved_provider_calls"]
@@ -221,7 +270,9 @@ def summarize(root, target, index):
             writer.writerow({key: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
                              if isinstance(value, (dict, bool)) else value for key, value in row.items()})
     save_json(index, {"private": True, "cases": details}, immutable=True)
-    return {key: sum(bool(row[key]) for row in rows) for key in ("started", "readable", "full", "clean")}
+    return {key: sum(bool(row.get(key)) for row in rows) for key in (
+        "started", "engineering_readback", "readable", "full", "clean", "rerun", "source_revision",
+    )}
 
 
 def main(argv=None):
@@ -229,15 +280,19 @@ def main(argv=None):
     actions = parser.add_subparsers(dest="action", required=True)
     checker = actions.add_parser("verify")
     checker.add_argument("archive", type=Path)
+    revision = actions.add_parser("refreeze")
+    revision.add_argument("archive", type=Path)
+    revision.add_argument("output", type=Path)
     report = actions.add_parser("summarize")
     report.add_argument("root", type=Path)
     report.add_argument("--tsv", required=True, type=Path)
     report.add_argument("--index", required=True, type=Path)
     args = parser.parse_args(argv)
     os.umask(0o077)
-    if args.action == "verify":
+    if args.action in {"verify", "refreeze"}:
         archive = args.archive.resolve()
-        receipt = verify(archive, archive.parent)
+        receipt = (verify(archive, archive.parent) if args.action == "verify"
+                   else refreeze(archive, args.output.resolve()))
         print(json.dumps({"sha256": receipt["sha256"], "orders": [r["order"] for r in receipt["segments"]],
                           "decision_provider_calls": 0}))
     else:

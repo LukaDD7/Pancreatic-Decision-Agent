@@ -5,6 +5,18 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "EP12-E2E-003",
+      "problem": "A construction question inserted a numeric late imaging conclusion and a current consent result directly into frozen User, bypassing the permission-bound evidence history.",
+      "first_observed_stage": "Track_A_anchor_first_frozen_user_review",
+      "root_cause_layer": "retrospective_question_at_live_e2e_freeze",
+      "implementation": "The live E2E uses the existing General Question. Construction keeps its original clinical question for Visibility and its private archive. Historical User strings remain reproducible under their original contract.",
+      "positive_control": "A timely result enters history at its own cutoff and the full checkpoint order is unchanged.",
+      "negative_control": "A late result and an example current answer present in Construction cannot reach User via its question.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_track_a_e2e_question_uses_only_the_authorized_user_surface"
+      ]
+    },
+    {
       "id": "EV-020",
       "problem": "An unbound negative opened the repair to unrelated sources, and one successful mask satisfied a different unresolved negative. A page-read failure also removed bound sibling assertions before retry.",
       "first_observed_stage": "visibility_repair_merge",

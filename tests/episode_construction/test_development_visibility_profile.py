@@ -1035,3 +1035,38 @@ def test_track_a_explicit_withdrawal_starts_a_new_local_dialogue(semantic_episod
     assert len(requests[-1]) == 2
     assert "合成传输回执" not in requests[-1][-1]["content"]
     assert "检验结果值" not in requests[-1][-1]["content"]
+
+
+def test_track_a_e2e_question_uses_only_the_authorized_user_surface(
+    semantic_episode, tmp_path, monkeypatch,
+):
+    from scripts.cohort_construction.p2_checkpoint_harness import run_episode_live
+
+    _, archive, items = semantic_episode
+    question = "检验结果已明确为18且本次同意已签署，是否安排下一步管理？"
+    items[1]["decision_question"] = question
+    experiment = archive / "cp-construction-experiment.json"
+    recorded = json.loads(experiment.read_bytes())
+    recorded["final"]["items"] = items
+    save_json(experiment, recorded)
+    validation = archive / "cp-construction-validation.json"
+    verified = json.loads(validation.read_bytes())
+    verified["verified"][1]["decision_question"] = question
+    save_json(validation, verified)
+    save_json(archive / "observation-scope.json", json.loads((tmp_path / "observation.json").read_bytes()))
+    reply = ProviderObservation(status="SUCCESS", raw_content='{"final":{"assertions":[]}}')
+    adapter = FixtureAdapter([reply, reply, reply])
+    monkeypatch.setattr(visibility_live, "OpenAISDKAdapter", lambda **kwargs: adapter)
+    options = SimpleNamespace(**dict.fromkeys((
+        "context_window", "max_output_tokens", "timeout_seconds", "http_max_attempts",
+        "max_steps_per_turn", "case_request_cap", "case_token_cap", "budget_config",
+    )))
+    assert run_episode_live.complete_e2e(archive, PATIENT, "synthetic", options)
+    document = json.loads((archive / "frozen-user-inputs.json").read_bytes())
+    assert [t["cp"] for t in document["turns"]] == ["CP02", "CP01", "CP03"]
+    users = [json.loads(t["user"]) for t in document["turns"]]
+    assert all(task["decision_question"] == GENERAL_QUESTION for task in users)
+    assert not users[0]["history"] and users[1]["history"]
+    assert "已签署" not in json.dumps(users, ensure_ascii=False)
+    assert question in experiment.read_text()
+    assert len(adapter.calls) == 3

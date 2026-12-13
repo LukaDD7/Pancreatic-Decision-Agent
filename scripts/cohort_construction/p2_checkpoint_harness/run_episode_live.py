@@ -51,7 +51,7 @@ def observation_scope(sources, alias):
     }
 
 
-def freeze_general_user_inputs(episode_path, construction_path, output_path, episode_sha256):
+def freeze_general_user_inputs(episode_path, construction_path, output_path, episode_sha256, *, general_question=None):
     from pancreatic_agent.episode_construction.evidence_visibility import POLICY_VERSION
     from scripts.cohort_construction.natural_decision_probe.batch import continuous_inputs, make_scope
     from scripts.cohort_construction.natural_decision_probe.evidence import (
@@ -90,7 +90,8 @@ def freeze_general_user_inputs(episode_path, construction_path, output_path, epi
             "checkpoint_exclusions": exclusions,
         }
         for group, restart in groups:
-            scoped_turns = freeze_turns(group, questions={item.cp: item.decision_question for item in group})
+            questions = {item.cp: general_question or item.decision_question for item in group}
+            scoped_turns = freeze_turns(group, questions=questions)
             scoped_permissions = make_scope("REAL_DEVELOPMENT_REPLAY", binding, scoped_turns)
             _check_turns(scoped_turns, scoped_permissions, sequential=True)
             segments.append({"turns": scoped_turns, "scope": scoped_permissions, "restart": restart})
@@ -282,7 +283,11 @@ def complete_e2e(output, alias, model, args):
         missing = {cp: rows[cp]["reason"] for cp in expected if cp not in episode["provisional_order"]}
         local_issues = [cp for cp, status in reviews.items() if status == "COMPLETED_WITH_SELECTION_ISSUES"]
         episode_sha = hashlib.sha256(episode_raw).hexdigest()
-        turns, scope = freeze_general_user_inputs(episode_path, output, frozen_input_path, episode_sha)
+        # Construction can read the entire retrospective record. Its free-text
+        # question is used for Visibility review, outside the released User.
+        turns, scope = freeze_general_user_inputs(
+            episode_path, output, frozen_input_path, episode_sha, general_question=GENERAL_QUESTION,
+        )
         if set(episode["provisional_order"]) != {t["cp"] for t in turns} or not turns:
             raise ValueError("FROZEN_USER_CHECKPOINT_COVERAGE_MISMATCH")
         frozen = json.loads(frozen_input_path.read_bytes())
@@ -304,6 +309,7 @@ def complete_e2e(output, alias, model, args):
         "episode": str(episode_path) if episode_path and episode_path.is_file() else None,
         "frozen_user_inputs": str(frozen_input_path) if complete else None,
         "frozen_user_turn_count": len(turns) if complete else 0,
+        "general_question_applied": complete,
         "frozen_segment_count": segment_count if complete else 0,
         "candidate_checkpoint_count": candidate_count,
         "expected_checkpoint_count": len(expected),
