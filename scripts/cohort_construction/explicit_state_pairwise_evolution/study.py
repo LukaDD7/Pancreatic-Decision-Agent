@@ -4,6 +4,8 @@ import re
 from itertools import product
 from typing import Literal
 
+from pydantic import ConfigDict
+
 from ..pairwise_evolution_pilot.comparison import Contract
 from ..pairwise_evolution_pilot.execution import freeze_file
 from .__main__ import collect, freeze_implementation, log, verify_solver_requests
@@ -24,6 +26,7 @@ class MechanismFinding(Contract):
 
 
 class Mechanism(Contract):
+    model_config = ConfigDict(extra="ignore")
     findings: list
 
 
@@ -153,6 +156,26 @@ def assessment_stage(out, a_timeline, a_runs, b_timeline, b_runs, strategies, st
     log(f"Evaluation: {sum(row['preference'] is not None for row in results.values())}/{len(results)} comparable views")
 
 
+def checked_mechanism_findings(response, timeline, run_pairs):
+    order = timeline.case.order
+    findings = []
+    for candidate in response.get("value", {}).get("findings", []):
+        try:
+            value = MechanismFinding.model_validate(candidate).model_dump(mode="json")
+        except ValueError:
+            continue
+        cp, repeat = value["checkpoint"], value["repeat"]
+        if cp not in order:
+            continue
+        bindings = timeline.bind(value["evidence_refs"], order[:order.index(cp) + 1])
+        if (not bindings and value["status"] != "INDETERMINATE"
+                or not all(usable(run, [cp]) for run in run_pairs[repeat].values())):
+            value["unbound_proposed_status"] = value["status"]
+            value["status"] = "INDETERMINATE"
+        findings.append({**value, "bindings": bindings})
+    return findings
+
+
 def mechanism_stage(out, timelines, b_runs, spec, group_hash, representatives, gateway, prompts, models, workers):
     baseline = group_hash["Frozen"]
     groups = [group for key, group in representatives.items() if key != baseline]
@@ -164,29 +187,17 @@ def mechanism_stage(out, timelines, b_runs, spec, group_hash, representatives, g
         arms = {"baseline": baseline, "updated": group_hash[group]}
         data = {"decision_contract": prompts["decision-contract"], "clinical_timeline": timeline.packet(order),
                 "claimed_behavior": spec[group]["strategy_update"], "fixed_repeats": []}
+        run_pairs = {}
         for repeat in PLAN["repeats"]:
+            run_pairs[repeat] = {name: b_runs[patient, key, repeat] for name, key in arms.items()}
             data["fixed_repeats"].append({"repeat": repeat, **{
                 name: [{field: row[field] for field in ("cp", "decision", "patient_state")}
-                       for row in b_runs[patient, key, repeat]["checkpoints"]] for name, key in arms.items()
+                       for row in run["checkpoints"]] for name, run in run_pairs[repeat].items()
             }})
         folder = out / "mechanism" / group / patient
         response = invoke("mechanism", data, folder / "call", out, gateway, prompts, models, Mechanism)
-        findings = []
-        for candidate in response.get("value", {}).get("findings", []):
-            try:
-                value = MechanismFinding.model_validate(candidate).model_dump(mode="json")
-            except ValueError:
-                continue
-            cp, repeat = value["checkpoint"], value["repeat"]
-            if cp not in order:
-                continue
-            bindings = timeline.bind(value["evidence_refs"], order[:order.index(cp) + 1])
-            if (not bindings and value["status"] != "INDETERMINATE"
-                    or not all(usable(b_runs[patient, key, repeat], [cp]) for key in arms.values())):
-                value["unbound_proposed_status"] = value["status"]
-                value["status"] = "INDETERMINATE"
-            findings.append({**value, "bindings": bindings})
-        result = {"group": group, "patient": patient, "response": response, "findings": findings}
+        result = {"group": group, "patient": patient, "response": response,
+                  "findings": checked_mechanism_findings(response, timeline, run_pairs)}
         freeze_file(folder / "mechanism.json", result)
         return result
 

@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
+from difflib import unified_diff
 from functools import partial
 from hashlib import sha256
 import json
@@ -12,20 +13,29 @@ import re
 from xml.etree import ElementTree
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from ..natural_decision_probe.runner import PRIVATE, private_path
+from ..natural_decision_probe.decision_contract import CONTRACT_PATH
+from ..natural_decision_probe.runner import PRIVATE, _checked_attempt, private_path
 from ..p2_checkpoint_harness.stages.privacy import deidentify_text
-from ..pairwise_evolution_pilot.execution import cost_rows
+from ..pairwise_evolution_pilot.execution import cost_rows, freeze_file, response_json
 from .audit import audit
 from .inputs import PLAN, SOURCE, open_split, read_manifest, sealed_consumer
-from .review import Timeline
+from .review import DIRECTION, Timeline, swap_labels
+from .study import Mechanism, checked_mechanism_findings
 
 REPORT = "EXPLICIT_STATE_PAIRWISE_EVOLUTION_REPORT_CN.md"
 ARCHIVE = "Track-B-v0.3-精简脱敏讨论.zip"
 DATE = re.compile(r"(?<!\d)(?P<year>(?:19|20)\d{2})[-/.年](?P<month>\d{1,2})[-/.月](?P<day>\d{1,2})日?(?!\d)")
+YEAR_MONTH = re.compile(r"(?<!\d)(?P<year>(?:19|20)\d{2})[-/年](?P<month>0?[1-9]|1[0-2])月?(?![\d./-])")
+ORIGIN_LABEL = re.compile(r"(籍贯\s*[:：]\s*)([\u4e00-\u9fff]{2,16})(?=[\s，,。；;]|$)")
 ACCESSION = re.compile(r"(?<![A-Za-z0-9])[A-Z]{1,3}[- ]?\d{7,}(?![A-Za-z0-9])|"
                        r"(?<=(?:影像号|检查号|病案号|住院号|登记号)[:：])\s*\d{5,}(?!\d)", re.I)
 HOSPITAL = re.compile(r"[\u4e00-\u9fff]{2,8}(?:省|市|区|县)(?:第[一二三四五六七八九十]+)?(?:中医|人民|中心|肿瘤|妇幼)?医院")
-MONTH_DAY = re.compile(r"(?<!\d)\d{1,2}月\d{1,2}日")
+MONTH_DAY = re.compile(
+    r"(?<!\d)\d{1,2}月\d{1,2}日|"
+    r"(?<![\d./-])(?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])(?!\d)"
+    r"(?=\s*(?:[0-2]\d:[0-5]\d|血气|静脉血|血常规|入院|出院|查房|复查|化疗|手术|检查|报告))"
+)
+REPEATED_DAY = re.compile(r"(\[相对日[+-]\d+\]|\[日期已遮蔽\])/(?:0?[1-9]|[12]\d|3[01])(?!\d)")
 STAFF_TITLE = re.compile(
     r"([王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林郑谢宋唐许韩曹邓程袁邵苏金沈陆钱吕蒋冯顾于潘杜戴梁曾叶罗许秦魏田任孟汪姜姚董][\u4e00-\u9fff]{1,2})"
     r"(?=(?:副?主任|主治|住院|主诊|主刀)?(?:医师|医生)|教授)"
@@ -102,7 +112,7 @@ def casebook(patient, timeline, runs):
     return "\n".join(lines)
 
 
-def redact(text, origin=None, staff=(), facilities=()):
+def redact(text, origin=None, staff=(), facilities=(), places=()):
     def relative(match):
         try:
             observed = date(*(int(match[key]) for key in ("year", "month", "day")))
@@ -110,31 +120,43 @@ def redact(text, origin=None, staff=(), facilities=()):
             return "[日期已遮蔽]"
         return f"[相对日{(observed - origin).days:+d}]" if origin else "[日期已遮蔽]"
 
-    text = DATE.sub(relative, text)
+    def month_relative(match):
+        if origin is None:
+            return "[年月已遮蔽]"
+        months = (int(match["year"]) - origin.year) * 12 + int(match["month"]) - origin.month
+        return f"[相对月{months:+d}]"
+
+    text = REPEATED_DAY.sub(r"\1", DATE.sub(relative, text))
+    text = YEAR_MONTH.sub(month_relative, text)
     text = MONTH_DAY.sub("[月日已遮蔽]", text)
     text = ACCESSION.sub("[流水号已去标识化]", text)
+    text = ORIGIN_LABEL.sub(r"\1[籍贯已去标识化]", text)
     # The original material can include a clipped name at the start of a source excerpt.
     names = set(staff) | {match[1] for match in STAFF_TITLE.finditer(text)
                           if not match[1].endswith(("医师", "主任", "主治", "住院", "主诊", "主刀"))}
     for facility in sorted(facilities, key=len, reverse=True):
         text = text.replace(facility, "[机构已去标识化]")
-    return HOSPITAL.sub("[机构已去标识化]", deidentify_text(text, {"name": names}))
+    return HOSPITAL.sub("[机构已去标识化]", deidentify_text(text, {"name": names, "address": places}))
 
 
-def redact_data(value, origin=None, staff=(), facilities=()):
+def redact_data(value, origin=None, staff=(), facilities=(), places=()):
     if isinstance(value, str):
-        return redact(value, origin, staff, facilities)
+        return redact(value, origin, staff, facilities, places)
     if isinstance(value, list):
-        return [redact_data(item, origin, staff, facilities) for item in value]
+        return [redact_data(item, origin, staff, facilities, places) for item in value]
     if isinstance(value, dict):
-        return {key: redact_data(item, origin, staff, facilities) for key, item in value.items()}
+        return {key: redact_data(item, origin, staff, facilities, places) for key, item in value.items()}
     return value
 
 
 def public_bindings(value):
     if isinstance(value, dict):
-        return {key: public_bindings(item) for key, item in value.items()
-                if key not in {"bindings", "permission_sha256", "response_sha256"}}
+        result = {key: public_bindings(item) for key, item in value.items()
+                  if key not in {"bindings", "permission_sha256", "response_sha256"}}
+        if "bindings" in value:
+            result["bindings"] = [{key: row[key] for key in ("reference", "checkpoint", "applicable_checkpoints")}
+                                  for row in value["bindings"]]
+        return result
     if isinstance(value, list):
         return [public_bindings(item) for item in value]
     return value
@@ -162,7 +184,7 @@ def export_calls(out):
         run_dir = prefix / arm / "r1"
         run = read(run_dir / "trajectory.json", {})
         lines = [f"# {PLAN['smoke_patient']} {arm} 实际 Solver 请求与回复", "",
-                 "User JSON 仅为阅读重新缩进。回执保存实际传输字节、请求 hash 和原始回复。", ""]
+                 "User JSON 仅为阅读重新缩进。回执保存发送的请求对象、SHA-256 和原始回复。", ""]
         for row in run.get("checkpoints", []):
             lines.extend([f"## {row['cp']}", "", *readable_call(run_dir / row["cp"] / "primary/request.json")])
             repair_path = run_dir / row["cp"] / "repair/request.json"
@@ -196,7 +218,10 @@ def a_report(a_runs, evaluation):
                       f"- A1 {decision['mode']}　{decision['next_step']}", ""])
     complete = sum(run["status"] == "COMPLETE" for runs in a_runs.values() for run in runs.values())
     decisions = sum(row["decision"] is not None for runs in a_runs.values() for run in runs.values() for row in run["checkpoints"])
-    lines.extend(["### 配对行为与重复运行", "", f"完成 {complete}/24 条计划轨迹，获得 {decisions}/104 个有效主要 Decision。", ""])
+    states = sum(row["patient_state"] is not None for runs in a_runs.values() for run in runs.values() for row in run["checkpoints"])
+    lines.extend(["### 配对行为与重复运行", "", f"完成 {complete}/24 条计划轨迹，获得 {decisions}/104 个有效 Decision 和 {states}/52 个显式 State。", ""])
+    lines.extend(["逐 CP 原文及轨迹见 " + " · ".join(
+        f"[{patient} 实际轨迹](readable/{patient}-Trajectories.md)" for patient in a_runs) + "。", ""])
     tab = []
     for patient, runs in sorted(a_runs.items()):
         for label, run in runs.items():
@@ -229,11 +254,54 @@ def a_report(a_runs, evaluation):
     for name, count in (("单点", 1), ("纵向区间", 2)):
         rows = [r for r in evaluation if r["stage"] == "memory-evaluation" and len(r["focus"]) == count]
         lines.extend([f"{name}盲化评估只输入共同的 Decision 字段。{distribution(r['preferred_arm'] or r['preference'] or '未评价' for r in rows)}。", ""])
-    lines.extend(["状态与行动的一致性支持机制假设。状态遗漏和同一条件的重复波动限制了对模型内部过程与因果关系的解释。", ""])
+    lines.extend(["状态与行动的一致性提供机制线索。同条件重复波动需要在病例解释中同时考虑。", ""])
     return lines
 
 
-def generate(out):
+def mechanism_results(out, cases, b_runs, plan):
+    results, recovered = [], []
+    model = plan["role_models"]["mechanism"]
+    for path in sorted(out.glob("mechanism/*/*/mechanism.json")):
+        original = read(path)
+        results.append(original)
+        if original["response"]["status"] != "FORMAT_INVALID":
+            continue
+        folder = path.parent / "call"
+        selected = folder / read(folder / "attempts.json")["selected"]
+        request = read(selected / "request.json")
+        receipt = _checked_attempt(selected, folder.relative_to(out).as_posix(), plan["routes"][model],
+                                   request["payload"]["messages"])
+        if receipt["status"] != "COMPLETE":
+            continue
+        try:
+            raw = response_json(receipt["raw_assistant_text"])
+            value = Mechanism.model_validate(raw).model_dump(mode="json")
+        except ValueError:
+            continue
+        extras = sorted(raw.keys() - value.keys())
+        if not extras:
+            continue
+        group, patient = original["group"], original["patient"]
+        pairs = {repeat: {arm: b_runs[patient][f"{arm}/r{repeat}"] for arm in ("Frozen", group)}
+                 for repeat in PLAN["repeats"]}
+        response = {**original["response"], "status": "COMPLETE", "value": value}
+        findings = checked_mechanism_findings(response, Timeline(cases[patient]), pairs)
+        recovery = {"issue_id": "ES03-MECH-001", "original_status": "FORMAT_INVALID",
+                    "ignored_summary_fields": extras, "response_sha256": receipt["response_sha256"],
+                    "original_published_result_sha256": sha256(path.read_bytes()).hexdigest()}
+        updated = {**original, "response": response, "findings": findings, "recovery": recovery}
+        freeze_file(out / "mechanism-recovered" / group / patient / "mechanism.json", updated)
+        recovered.append({"group": group, "patient": patient, "findings": len(findings), **recovery})
+        results[-1] = updated
+    if recovered:
+        freeze_file(out / "mechanism-recovered" / "index.json", {
+            "results": recovered, "new_model_calls": 0,
+            "parser_sha256": sha256(Path(__file__).with_name("study.py").read_bytes()).hexdigest(),
+        })
+    return results
+
+
+def generate(out, cases):
     a_runs, b_runs = (case_runs(out, stage) for stage in ("experiment-a", "independent-replay"))
     plan = read(out / "freeze/experiment.json")
     eval_index = read(out / "evaluation-index.json", {"comparisons": [], "same_strategy_no_contrast": []})
@@ -241,15 +309,18 @@ def generate(out):
     strategies = {group: read(out / "strategies" / group / "strategy.json") for group in PLAN["groups"]}
     pairwise = [read(path) for path in sorted(out.glob("comparator/**/comparison.json"))]
     verification = {row["id"]: row for row in (read(path) for path in sorted(out.glob("verification/**/verification.json")))}
-    mechanisms = [read(path) for path in sorted(out.glob("mechanism/**/mechanism.json"))]
+    mechanisms = mechanism_results(out, cases, b_runs, plan)
     lines = ["# Track B v0.3 显式患者状态与配对策略进化", "",
              f"冻结环境 `Research Replay Snapshot v2`　SHA-256 `{PLAN['snapshot_sha256']}`。", "",
              "学习组 SCALE-01、05、09 共 13 CP。Pilot Evaluation Cohort SCALE-06、08、10 共 8 CP。以往曾探索性接触后一组的部分结果。本次学习与冻结策略时仅加载学习组。", "",
              "## A. 实际实现与 Prompt", "",
              "同一个 Decision Agent 在每个 CP 通过一次主要模型调用形成管理建议。A1 同时输出 `patient_state`。v0.3 从源资料重新运行，每次从 Episode 起点开始。每个请求使用该 CP 的累计许可证据，并把同一条轨迹此前合法 Decision 输出呈现为 Agent 建议。", "",
              "A0 与 A1 共用原文、取证截止、问题、历史管理建议格式、v2 决策契约、基础策略和指南。A1 增加 State Instructions、`previous_patient_state` 与 `patient_state` 输出，首次传 `null`。后续仅承接最近一次状态。State 由 `clinical_evidence` 字符串、`clinical_assessment` 字符串和 `unresolved_issues` 字符串列表组成。", "",
+             "正式 User 的 `decision_question` 与时间字段保留。旧会话拼接说明改为两组共用的历史输入指令。程序按该 CP 的累计许可证据填写 `history`，按本轨迹此前的管理建议填写 `prior_decisions`。", "",
              "冻结 Snapshot 的旧 v2 Prompt 只用来核对来源。实际 Solver 采用 `81ea425` 中 v2 正式引用说明，明确行动引用填写本次 `history` 内的 `source`。Mode、Action 定义与决策任务沿用原契约。固定指南取自 v0.1 已核对知识范围，同一内容发送给各条件。", "",
+             "v0.2 从既有 Natural 轨迹和 Issue-level Analyzer 产物生成学习对象。本轮依据冻结源资料重新生成每条轨迹，原始 State–Decision 输出直接进入配对和学习。运行器负责累计证据物化、状态承接、格式修复、引文绑定、候选匿名和回执归档。", "",
              "[SCALE-09 A0 完整实际请求与输出](readable/SCALE-09-A0-Solver.md) · [SCALE-09 A1 完整实际请求与输出](readable/SCALE-09-A1-Solver.md) · [v2 Decision Schema](freeze/decision-schema.json) · [State Schema](freeze/state-schema.json)", "",
+             f"嵌入 Decision Contract 的 v2 契约片段文件 SHA-256 `{sha256(CONTRACT_PATH.read_bytes()).hexdigest()}`。冻结 Snapshot 对应的旧系统 Prompt SHA-256 `{plan['archived_natural_v2_prompt_sha256']}`。", "",
              *table(["Prompt 模块", "SHA-256"], [[f"[{name}](freeze/{name}.md)", f"`{sha}`"]
                                                  for name, sha in plan["prompt_sha256"].items()]),
              *table(["实际系统提示", "SHA-256"], [[f"[{name}](freeze/{name}.system.txt)", f"`{sha}`"]
@@ -257,7 +328,7 @@ def generate(out):
              "三个 Evolver 请求的系统文本、配置和目标模型原始轨迹相同。Contrast 增加另一模型的两次原始轨迹。Pairwise 在相同轨迹基础上增加通过双向核验的发现。程序保存完整原始回复、绑定过的引用和可部署正文。", ""]
     lines.extend(a_report(a_runs, evaluated))
     lines.extend(["## C. 完整 Episode 配对与独立核验", ""])
-    raw_categories, valid_categories = Counter(), Counter()
+    raw_categories, valid_categories, favored_model = Counter(), Counter(), Counter()
     for pair in pairwise:
         for entry in pair["findings"]:
             if "finding" in entry:
@@ -265,10 +336,14 @@ def generate(out):
                 raw_categories[category] += 1
                 if verification.get(entry["id"], {}).get("passed"):
                     valid_categories[category] += 1
+                    if category in DIRECTION:
+                        key = pair["blind_mapping"][category[0]]
+                        favored_model[PLAN["solver" if key == "target" else "challenger"]] += 1
     lines.extend(table(["比较主张", "Comparator 提出", "合法绑定及双向核验通过"],
                        [[category, raw_categories[category], valid_categories[category]] for category in
                         ("A_BETTER", "B_BETTER", "BOTH_REASONABLE", "BOTH_DEFICIENT", "INDETERMINATE")]))
     lines.extend([f"六个预先配对的完成情况　{distribution(pair['response']['status'] for pair in pairwise)}。逐项核验状态　{distribution(item['status'] for item in verification.values())}。A/B 随机且逐配对变化。", ""])
+    lines.extend([f"按实际候选计，双向核验通过的局部方向性发现分布为 {distribution(favored_model)}。计数单位是比较主张。", ""])
     for pair in pairwise:
         patient, repeat = pair["patient"], pair["repeat"]
         lines.extend([f"- {patient} r{repeat}，{len(pair['findings'])} 项原始发现。[Comparator 的实际请求与回复](comparator/{patient}/r{repeat}/call/) · [核验原顺序和交换顺序](verification/{patient}/)"])
@@ -287,8 +362,9 @@ def generate(out):
             lines.extend([f"**{entry['id']}　{finding['clinical_issue']}**", "",
                           f"候选 A　{finding['candidate_A']}", "", f"候选 B　{finding['candidate_B']}", "",
                           f"Comparator　{finding['comparison']}　{finding['basis']}　依据 {'、'.join(finding['evidence_refs'])}。", "",
-                          f"两种顺序的核验范围　{checked['original']['value']['verified_scope']}　{checked['swapped']['value']['verified_scope']}", ""])
-    lines.extend(["GLM 5.3 提议比较发现。Qwen 3.8 Max 检查事实、候选行为及局部比较主张。核验通过表示两个顺序均支持所记录的范围，仍需由独立临床专家审定。", "",
+                          f"原顺序核验范围　{checked['original']['value']['verified_scope']}", "",
+                          f"换序核验范围（还原为原始 A/B）　{swap_labels(checked['swapped']['value']['verified_scope'])}", ""])
+    lines.extend([f"`{plan['role_models']['comparator']}` 提议比较发现。`{plan['role_models']['verifier']}` 检查事实、候选行为及局部比较主张。核验通过表示两个顺序均支持所记录的范围，仍需由独立临床专家审定。", "",
                   "## D. 单次策略生成与正文冻结", ""])
     for group, strategy in strategies.items():
         if strategy is None:
@@ -305,6 +381,8 @@ def generate(out):
             lines.extend([f"原始行为　{result['observed_behavior']}", "", f"学习机会　{result['learning_opportunity']}", "",
                           f"机制假设　{result['mechanism_hypothesis']}", "", f"不确定性　{result['uncertainty']}", "",
                           f"支持材料　{'、'.join(result['supporting_material']) or '空'}。", ""])
+            support = strategy["supporting_material"]
+            lines.extend([f"支持材料按实际请求编号精确绑定 {len(support['bound'])} 项，未绑定 {len(support['unresolved'])} 项。", ""])
         if strategy["strategy_update"]:
             proposed = strategy["strategy_update"]
             lines.extend([f"适用条件　{proposed['applicable_when']}", "", f"预期表现　{proposed['expected_behavior']}", "",
@@ -315,6 +393,14 @@ def generate(out):
         lines.extend(["```text", (directory / "Decision-Strategy.md").read_text().rstrip(), "```", ""])
         diff = (directory / "Decision-Strategy.diff").read_text()
         lines.extend(["```diff", diff.rstrip(), "```", ""] if diff else ["有效 diff 为空。", ""])
+        proposed_text = strategy["response"].get("value", {}).get("decision_strategy")
+        if proposed_text and strategy["failure"] and not diff:
+            active_text = (directory / "Decision-Strategy.md").read_text()
+            proposal_diff = "".join(unified_diff(active_text.splitlines(keepends=True),
+                                                 (proposed_text.rstrip() + "\n").splitlines(keepends=True),
+                                                 fromfile="实际冻结策略", tofile="未部署提议"))
+            if proposal_diff:
+                lines.extend(["未部署提议的 diff", "", "```diff", proposal_diff.rstrip(), "```", ""])
     lines.extend(["## E. 独立回放与策略作用机制", ""])
     if b_runs:
         replay_rows = read(out / "independent-replay.json", [])
@@ -324,6 +410,8 @@ def generate(out):
         lines.extend(table(["患者", "实际策略代表与重复", "状态", "Mode 轨迹"], [
             [patient, name, run["status"], " → ".join(f"{row['cp']} {row['decision']['mode']}" for row in run["checkpoints"] if row["decision"])]
             for patient, runs in b_runs.items() for name, run in runs.items()]))
+        lines.extend(["完整逐 CP State、行动及条件见 " + " · ".join(
+            f"[{patient} 实际轨迹](readable/{patient}-Trajectories.md)" for patient in b_runs) + "。", ""])
     by_patient = defaultdict(list)
     for row in evaluated:
         if row["stage"] == "final-evaluation":
@@ -332,13 +420,20 @@ def generate(out):
     lines.extend(table(["患者", "固定配对", "评价单位", "评估者判断分布"],
                        [[p, pair, "单 CP" if size == 1 else "证据变化区间", distribution(values)]
                         for (p, pair, size), values in by_patient.items()]))
-    if eval_index["same_strategy_no_contrast"]:
-        lines.extend(["部分组的策略正文与哈希相同。实际合并情况见 [冻结策略映射](freeze/strategy-lock.json) 和 [评价索引](evaluation-index.json)。", ""])
+    lock = read(out / "freeze/strategy-lock.json", {"groups": {}})
+    equivalent = defaultdict(list)
+    for group, sha in lock["groups"].items():
+        equivalent[sha].append(group)
+    for groups in equivalent.values():
+        if len(groups) > 1:
+            lines.extend([f"{'、'.join(groups)} 共享同一策略正文和两条预定重复。涉及相同实际候选的不同配对标签复用这些轨迹，评价输出按重复观察解释。"
+                          "见 [冻结策略映射](freeze/strategy-lock.json) 和 [评价索引](evaluation-index.json)。", ""])
     lines.extend(["按预定重复编号比较不同策略，Frozen 的两次独立运行另作同策略波动对照。上表逐患者呈现 CP 和区间观察，无患者级显著性推断。", ""])
     for item in mechanisms:
         patient, group = item["patient"], item["group"]
+        stage = "mechanism-recovered" if item.get("recovery") else "mechanism"
         lines.extend([f"### {group} 在 {patient} 的行为核对", "",
-                      f"状态分布　{distribution(row['status'] for row in item['findings'])}。完整理由见 [回放机制记录](mechanism/{group}/{patient}/mechanism.json)。", ""])
+                      f"状态分布　{distribution(row['status'] for row in item['findings'])}。完整理由见 [回放机制记录]({stage}/{group}/{patient}/mechanism.json)。", ""])
         displayed = set()
         for finding in item["findings"]:
             status = finding["status"]
@@ -358,7 +453,11 @@ def generate(out):
     lines.extend([f"评价者在独立队列中报告 {len(risks)} 条潜在严重风险表述，其中 {sum(bool(row['bindings']) for row in risks)} 条引用通过时间绑定。同一行为可能被不同配对或区间重复评价。见 [逐条风险台账](serious-risks.json)。", ""])
     for item in risks[:8]:
         lines.append(f"- {item['patient']} {item['checkpoint']} {item['arm']}　{item['behavior']}　{item['reason']}。依据 {'、'.join(item['evidence_refs'])}。")
-    lines.extend(["", "样本规模和既往探索性接触限制跨患者推广。临床路径可接受性、未观察到的内部认知、评估者偏差与临床终局仍需独立研究。", "",
+    lines.append("")
+    notes = out / "research-observations.md"
+    if notes.is_file():
+        lines.extend([notes.read_text(encoding="utf-8"), ""])
+    lines.extend(["样本规模和既往探索性接触限制跨患者推广。临床路径可接受性、未观察到的内部认知、评估者偏差与临床终局仍需独立研究。", "",
                   "## F. 工程记录", ""])
     attempts = list(cost_rows(out))
     (out / "model-attempts.json").write_text(json_text(attempts))
@@ -399,6 +498,23 @@ def generate(out):
             "[路由修订回执](freeze/review-transport-recovery.json) · "
             f"[中止的原批比较与无患者数据诊断](../{interrupted.name}/)", "",
         ])
+    binding_repair = read(out / "freeze/evidence-binding-repair.json")
+    if binding_repair:
+        bound_now = Counter(entry["status"] for comparison in pairwise for entry in comparison["findings"])
+        lines.extend([
+            "ES03-REF-002。实际 Comparator 以较早 CP 的短号引用在较晚评估时点仍可读的相同证据。初版程序要求引文前缀直接等于目标 CP，误拒这些引文。修复核对实际请求中已呈现的起始 CP，以及目标 CP 可见的同一来源和坐标区段。晚于目标、已撤回、未知或未随请求呈现的区段仍不能绑定。",
+            "",
+            f"原六份 Comparator 回复逐字保留。修复前后的候选绑定数分别为 {binding_repair['binding_before']['BOUND']} 和 {bound_now['BOUND']}，新增的资格仅进入独立语义核验。见 [绑定修复回执](freeze/evidence-binding-repair.json) 与 [初版解析结果](freeze/prior-binding/)。", "",
+        ])
+    repaired_mechanisms = read(out / "mechanism-recovered/index.json")
+    if repaired_mechanisms:
+        repaired = repaired_mechanisms["results"]
+        lines.extend([
+            f"ES03-MECH-001。{len(repaired)} 份机制分析回复的 `findings` 是合法列表，额外的顶层摘要触发原解析器的整份拒收。"
+            f"修复限定在机制分析，沿用相同原始回复恢复 {sum(row['findings'] for row in repaired)} 项逐条结果，并重新执行对应 CP 的引文和轨迹校验。"
+            "原始回复、初次状态和新解析各有回执。恢复阶段新增模型请求 0 次。", "",
+            "[初版机制状态](mechanism-index.json) · [格式恢复台账](mechanism-recovered/index.json)", "",
+        ])
     preflight = read(PRIVATE / "route-preflight-v03/qwen/response.json")
     if preflight:
         used = preflight.get("usage") or {}
@@ -412,9 +528,6 @@ def generate(out):
         root = ElementTree.parse(out / "pytest.xml").getroot()
         suite = root.find("testsuite") if root.tag != "testsuite" else root
         lines.extend([f"回归测试 {suite.get('tests')} 项，通过 {int(suite.get('tests', '0')) - int(suite.get('failures', '0')) - int(suite.get('errors', '0')) - int(suite.get('skipped', '0'))} 项。见 [测试回执](pytest.xml)。", ""])
-    notes = out / "research-observations.md"
-    if notes.is_file():
-        lines.extend([notes.read_text(encoding="utf-8"), ""])
     (out / REPORT).write_text("\n".join(lines), encoding="utf-8")
     return a_runs, b_runs, strategies, pairwise, verification, mechanisms, eval_index, risks
 
@@ -425,13 +538,15 @@ def package(out, cases, a_runs, b_runs, strategies, pairwise, verification, mech
     local = read(out / "discussion-redactions.json", {})
     staff = set(local.get("staff_name_fragments", []))
     facilities = local.get("facilities", [])
+    places = set()
     for case in cases.values():
         for point in case.release.points:
             for source in point["evidence"]:
                 for part in source["excerpts"]:
                     staff.update(match[1] for match in STAFF_TITLE.finditer(part["text"])
                                  if not match[1].endswith(("医师", "主任", "主治", "住院", "主诊", "主刀")))
-    sanitize = partial(redact_data, staff=staff, facilities=facilities)
+                    places.update(match[2] for match in ORIGIN_LABEL.finditer(part["text"]))
+    sanitize = partial(redact_data, staff=staff, facilities=facilities, places=places)
     for patient, case in cases.items():
         timeline = Timeline(case)
         order = case.order
@@ -469,8 +584,8 @@ def package(out, cases, a_runs, b_runs, strategies, pairwise, verification, mech
     entries["00-阅读说明.md"] = "\n".join([
         "# Track B v0.3 讨论材料", "",
         "从 `病例` 的阅读页进入真实轨迹。原文 JSON 按 CP 列出当时可见的 E 段。配对、策略支持材料和最终盲评通过患者代号、CP、重复号及段号对齐。", "",
-        "病例使用交付代号。绝对日期改为以该病例首个 CP 为锚的相对日。跨病例的策略分析遮蔽绝对日期。直接标识、流水号及可识别机构名及临床人员姓名经过再次脱敏。项目原始坐标和网关回执保留在授权本地运行目录。", "",
-        "`策略` 提供实际 Evolver 输出、部署正文和 diff。支持材料中的 `T` 表示 DeepSeek，`C` 表示 Kimi，数字为患者代号尾号，`R` 为固定重复。`F` 可在配对文件中定位。", "",
+        "病例使用交付代号。绝对日期改为以该病例首个 CP 为锚的相对日。跨病例的策略分析遮蔽绝对日期。讨论材料再次去除直接标识、流水号、可识别机构名和临床人员姓名。项目原始坐标和网关回执保留在授权本地运行目录。", "",
+        "`策略` 提供实际 Evolver 输出、部署正文和 diff。支持材料中的 `T` 表示 DeepSeek，`C` 表示 Kimi，数字为患者代号尾号，`R` 为固定重复。`F` 可在配对文件中定位，`SCALE-xx/CPxx/Exxx` 对应同病例的原文 JSON。", "",
         "`评价` 包含固定重复配对、相同策略映射、评价理由、潜在风险和机制观察。自动评价的结论按具体证据和行为阅读。", "",
     ])
     observations = out / "research-observations.md"
@@ -506,7 +621,15 @@ def main():
         cases.update(open_split(args.snapshot, consumer, manifest, "evaluation"))
     export_calls(out)
     (out / "actual-packet-audit.json").write_text(json_text(audit(out, cases)), encoding="utf-8")
-    results = generate(out)
+    results = generate(out, cases)
+    a_runs, b_runs = results[:2]
+    readable = out / "readable"
+    for patient, case in cases.items():
+        runs = a_runs.get(patient, {}) | b_runs.get(patient, {})
+        if runs:
+            timeline = Timeline(case)
+            (readable / f"{patient}-Trajectories.md").write_text(casebook(patient, timeline, runs), encoding="utf-8")
+            (readable / f"{patient}-许可原文.json").write_text(json_text(timeline.packet(case.order)), encoding="utf-8")
     print(out / REPORT)
     if args.package:
         print(package(out, cases, *results))

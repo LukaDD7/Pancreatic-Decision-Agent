@@ -11,10 +11,12 @@ import pytest
 from ..natural_decision_probe import runner
 from ..natural_decision_probe.evidence import NeedsReview
 from .__main__ import verify_solver_requests
+from .audit import audit_review_packet
 from .evolution import evolve, learning_input
 from .inputs import Case, PLAN, compact, materialize, read_manifest, solver_system
 from .review import Evaluation, Timeline, blind, compare, evaluate, invoke, verify
 from .solver import trajectory
+from .study import mechanism_stage
 
 PATIENT = "SCALE-01"
 MODEL = PLAN["solver"]
@@ -189,6 +191,14 @@ def test_es03_blind_001_final_decision_only_at_licensed_time(case, prompts, tmp_
                    prompts, {"evaluator": MODEL}, "seed", "final-evaluation")
     wire = gateway.sent[0]["messages"][-1]["content"]
     assert all(text not in wire for text in ("独立患者状态样例", "Reflection", "Frozen", MODEL, "仅后续可用"))
+    user = json.loads(wire)
+    audit_review_packet(timeline, "evaluator", user)
+    with pytest.raises(NeedsReview, match="REVIEW_EVIDENCE_SCOPE"):
+        audit_review_packet(timeline, "evaluator", {**user, "clinical_timeline": timeline.packet(case.order)})
+    with pytest.raises(NeedsReview, match="REVIEW_CANDIDATE_SCOPE"):
+        contaminated = deepcopy(user)
+        contaminated["candidates"]["A"][0]["patient_state"] = reply()["patient_state"]
+        audit_review_packet(timeline, "evaluator", contaminated)
     assert row["preference"] == "INDETERMINATE" and row["preferred_arm"] is None
     clinical = blind({"decision": "Contrast-enhanced CT or frozen section. Reflection组。"})
     assert "Contrast-enhanced CT or frozen section" in clinical and "Reflection组" not in clinical
@@ -226,6 +236,10 @@ def test_es03_priv_001_discussion_redaction_preserves_clinical_measurements():
     assert "3.1cm" in exported and "112×10^9/L" in exported
     assert "X123456789" not in exported and "2000-01-04" not in exported
     assert "张某甲" not in exported and "主治医师查房" in exported
+    date_variants = redact("1-04静脉血血红蛋白127 g/L。2000/01/04/04血气。2-3 cm。", date(2000, 1, 3))
+    assert date_variants == "[月日已遮蔽]静脉血血红蛋白127 g/L。[相对日+1]血气。2-3 cm。"
+    demographics = redact("籍贯：某某市 年龄65岁。某某市人，1999-12就诊。", date(2000, 1, 3), places={"某某市"})
+    assert "某某市" not in demographics and "[相对月-1]就诊" in demographics and "65岁" in demographics
 
 
 def test_es03_gw_001_truncated_review_is_preserved_without_same_payload_regeneration(tmp_path, prompts, monkeypatch):
@@ -249,3 +263,26 @@ def test_es03_ref_002_retained_past_reference_binds_to_later_claim(case):
     assert not timeline.bind(["CP01/E002"], ["CP03"], presented=case.order, cover=True)
     timeline.checkpoints["CP03"]["available_evidence"].remove("E001")
     assert not timeline.bind(["CP01/E001"], ["CP03"], presented=case.order)
+
+
+def test_es03_mech_001_summary_field_does_not_discard_bound_findings(case, prompts, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    valid = {"checkpoint": "CP01", "repeat": 1, "status": "EXPECTED_OBSERVED", "reason": "核对结果",
+             "preserved_behavior": "仍保留原建议", "evidence_refs": ["CP01/E001"]}
+    future = {**valid, "evidence_refs": ["CP03/E002"]}
+    unknown = {**valid, "checkpoint": "CP99"}
+    gateway = MockGateway([{"findings": [valid, future, unknown], "overall_note": "原始研究摘要"}])
+    runs = runs_for(case)
+    replay = {(case.patient, key, repeat): runs[case.patient, MODEL, "A1", repeat]
+              for key in ("base", "updated") for repeat in PLAN["repeats"]}
+    mechanism_stage(tmp_path, {case.patient: Timeline(case)}, replay, {"Reflection": {"strategy_update": {}}},
+                    {"Frozen": "base", "Reflection": "updated"}, {"base": "Frozen", "updated": "Reflection"},
+                    gateway, prompts, {"mechanism": MODEL}, workers=1)
+    folder = tmp_path / "mechanism" / "Reflection" / case.patient
+    result = json.loads((folder / "mechanism.json").read_bytes())
+    assert result["response"]["status"] == "COMPLETE"
+    assert [row["status"] for row in result["findings"]] == ["EXPECTED_OBSERVED", "INDETERMINATE"]
+    assert result["findings"][0]["bindings"][0]["reference"] == "CP01/E001"
+    assert result["findings"][1]["bindings"] == []
+    raw = json.loads((folder / "call/response.json").read_bytes())["raw_assistant_text"]
+    assert json.loads(raw)["overall_note"] == "原始研究摘要" and len(gateway.sent) == 1
