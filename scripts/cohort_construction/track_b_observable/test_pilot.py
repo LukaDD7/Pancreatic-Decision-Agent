@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from ..natural_decision_probe.evidence import NeedsReview
-from ..natural_decision_probe.runner import PRIVATE
+from ..natural_decision_probe.runner import PRIVATE, completion
 from ..pairwise_evolution_pilot.execution import Gateway
 from .contracts import (
     BASE_STRATEGY,
@@ -24,7 +24,7 @@ from .evolution import GROUPS, freeze_strategy, learning_input
 from .inputs import Case, load, text_hash
 from .legacy import old_bind
 from .mechanism import at_point
-from .review import comparator, evaluation, shared_scope, verify_orientation
+from .review import comparator, evaluation, invoke, review_system, shared_scope, verify_orientation
 from .solver import Job, messages_for, trajectory
 
 TEST_MODEL = "synthetic-model"
@@ -215,6 +215,63 @@ def test_tb04_review_001_scope_and_repair_keep_siblings_and_raw_preference(out):
     assert observed["raw_preference"] == observed["preference"] == "A_BETTER"
     assert not observed["usable"]
     assert observed["availability"] == "TIME_SCOPE_UNRESOLVED"
+
+
+def test_tb04_review_004_provider_json_keyword_recovers_without_regenerating(out):
+    route = {**ROUTE, "parameters": {**ROUTE["parameters"], "response_format": {"type": "json_object"}}}
+    system = review_system("evolver")
+    assert "json" not in system.lower()
+    data = {"通用测试": "原任务内容"}
+    user = {"role": "user", "content": compact(data)}
+    folder = out / "proposals"
+    original = [{"role": "system", "content": system}, user]
+    rejected = completion(folder / "attempt-01", "proposals", route, original, lambda _: httpx.Response(400, json={
+        "error": {"message": "'messages' must contain the word 'json', to use 'response_format' of type 'json_object'."},
+    }))
+    sent = []
+
+    def transport(_, payload):
+        sent.append(payload)
+        assert payload["messages"][1] == user
+        assert payload["messages"][0]["content"].startswith(system)
+        assert "JSON" in payload["messages"][0]["content"][len(system):]
+        return reply({"proposed_strategy": None})
+
+    with Gateway({TEST_MODEL: route}, {}, sender=transport) as gateway:
+        recovered = invoke("evolver", data, folder, out, gateway, ROLES, single=True)
+        assert invoke("evolver", data, folder, out, gateway, ROLES, single=True) == recovered
+    assert recovered["status"] == "COMPLETE" and len(sent) == 1
+    assert recovered["compatibility_recovery"]["rejected_response_sha256"] == rejected["response_sha256"]
+    assert load(folder / "attempt-01/request.json")["payload"]["messages"] == original
+    assert (folder / "json-mode-retry/attempt-01/response.json").is_file()
+
+
+def test_tb04_review_005_rebind_unique_decorated_cp_with_local_ambiguity(out):
+    timeline = Timeline(case())
+    raw = {"checkpoint": "CP07（合成检查已经完成）", "clinical_issue": "合成问题",
+           "candidate_A": "先取证", "candidate_B": "同时评估", "supporting_fact": "合成结果已取得",
+           "comparison": "均可", "preference": "BOTH_REASONABLE", "evidence_refs": ["资料 7"]}
+    ambiguous = {**raw, "checkpoint": "CP07/CP03（两个时点）"}
+    calls = []
+
+    def transport(_, payload):
+        data = json.loads(payload["messages"][-1]["content"])
+        calls.append(data)
+        if "定向修订" in data:
+            assert data["定向修订"]["允许修改字段"] == ["checkpoint"]
+            assert data["定向修订"]["可用时点标签"] == ["CP07", "CP03"]
+            assert [point["checkpoint"] for point in data["clinical_timeline"]["时点"]] == ["CP01", "CP07"]
+            return reply({"checkpoint": None})
+        return reply({"findings": [raw, ambiguous]})
+
+    runs = {name: {cp: output() for cp in timeline.order} for name in ("target", "alternate")}
+    with Gateway({TEST_MODEL: ROUTE}, {}, sender=transport) as gateway:
+        result = comparator(timeline, runs, 1, out, gateway, ROLES, "seed")
+    fixed, unresolved = result["findings"]
+    assert fixed["availability"] == "INITIAL_VALID"
+    assert fixed["raw"] == raw and fixed["value"] == {**raw, "checkpoint": "CP07"}
+    assert unresolved["raw"] == ambiguous and unresolved["availability"] == "CHECKPOINT_UNRESOLVED"
+    assert len(calls) == 2
 
 
 def test_tb04_review_002_opportunities_do_not_consume_current_candidates(out):

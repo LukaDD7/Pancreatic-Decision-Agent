@@ -152,7 +152,9 @@ def learning_comparisons(out, timelines, d2, gateway, roles, seed, workers):
             for patient, repeat in product(CASES, REPEATS)
         ],
         "findings": [{"patient": patient, "repeat": repeat, "id": ref,
-                      "initial_availability": items[patient, repeat, ref]["availability"], "verdict": row["status"]}
+                      "initial_availability": items[patient, repeat, ref]["availability"],
+                      "checkpoint_binding": (items[patient, repeat, ref].get("checkpoint_binding") or {}).get("method"),
+                      "verdict": row["status"]}
                      for (patient, repeat, ref), row in verified.items()],
         "verification_calls": len(orientations),
     })

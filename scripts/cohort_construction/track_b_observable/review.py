@@ -19,10 +19,13 @@ from ..pairwise_evolution_pilot.comparison import mapping, mask
 from ..pairwise_evolution_pilot.execution import freeze_file, response_json, write_text
 from .contracts import GUIDELINES, HERE, V03_PROMPTS, Text, Wire, compact
 from .evidence import locator_problems
-from .inputs import text_hash
+from .inputs import load, text_hash
 from .solver import call
 
 REVIEW_PROMPTS = HERE / "review-prompts"
+CHECKPOINT_LABEL = re.compile(r"\bCP\d+\b")
+DECORATED_CHECKPOINT = re.compile(r"\s*(CP\d+)(?:\s*[(（][^\n]*[)）])?\s*")
+JSON_FORMAT_NOTICE = "\n\n只返回一个 JSON 对象。"
 ARM_NAMES = re.compile(
     r"(?<![A-Za-z0-9])D[012](?=\s*(?:组|臂|条件|(?:arm|condition)\b))|"
     r"(?<![A-Za-z])(?:Frozen|Reflection|Contrast|Pairwise)(?=\s*(?:组|条件|(?:group|arm|strategy)\b))",
@@ -89,14 +92,36 @@ def invoke(role, data, folder, out, gateway, roles, *, model=None, single=False)
     system = review_system(role)
     write_text(out / "freeze" / f"{role}.system.txt", system)
     messages = [{"role": "system", "content": system}, {"role": "user", "content": compact(data)}]
-    key = folder.relative_to(out).as_posix()
     route = gateway.routes[model]
-    if single:
-        attempt = folder / "attempt-01"
-        result = (_checked_attempt(attempt, key, route, messages) if attempt.exists() else
-                  completion(attempt, key, route, messages, lambda payload: gateway.send(model, payload)))
-    else:
-        result = call(folder, key, gateway, model, messages)
+    compatible = messages
+    if route["parameters"].get("response_format", {}).get("type") == "json_object" and "json" not in system.lower():
+        compatible = [{"role": "system", "content": system + JSON_FORMAT_NOTICE}, messages[1]]
+
+    def send(path, payload_messages):
+        key = path.relative_to(out).as_posix()
+        if not single:
+            return call(path, key, gateway, model, payload_messages)
+        attempt = path / "attempt-01"
+        if attempt.exists():
+            return _checked_attempt(attempt, key, route, payload_messages)
+        return completion(attempt, key, route, payload_messages, lambda payload: gateway.send(model, payload))
+
+    previous = folder / "attempt-01/request.json"
+    # Reopen a saved logical call with its exact original envelope.
+    if not previous.is_file() or load(previous)["payload"]["messages"] == compatible:
+        messages = compatible
+    result = send(folder, messages)
+    compatibility_recovery = None
+    body = result.get("response_body", "").lower()
+    if (messages != compatible and result.get("http_status") == 400
+            and result.get("raw_assistant_text") is None
+            and all(word in body for word in ("must contain the word", "json", "response_format", "json_object"))):
+        rejected = result
+        folder = folder / "json-mode-retry"
+        messages = compatible
+        result = send(folder, messages)
+        compatibility_recovery = {"reason": "PROVIDER_JSON_KEYWORD_REQUIRED", "http_status": 400,
+                                  "rejected_response_sha256": rejected["response_sha256"]}
     raw, status = None, result["status"]
     if status == "COMPLETE":
         try:
@@ -104,10 +129,13 @@ def invoke(role, data, folder, out, gateway, roles, *, model=None, single=False)
         except ValueError:
             status = "FORMAT_INVALID"
     # The raw response body remains in the transport receipt, including malformed JSON.
-    return {"status": status, "transport_status": result["status"], "raw": raw,
-            "model": model, "system_sha256": text_hash(system),
-            "response_sha256": result.get("response_sha256"), "call": key,
-            "malformed_text": result.get("raw_assistant_text") if status == "FORMAT_INVALID" else None}
+    receipt = {"status": status, "transport_status": result["status"], "raw": raw,
+               "model": model, "system_sha256": text_hash(messages[0]["content"]),
+               "response_sha256": result.get("response_sha256"), "call": folder.relative_to(out).as_posix(),
+               "malformed_text": result.get("raw_assistant_text") if status == "FORMAT_INVALID" else None}
+    if compatibility_recovery:
+        receipt["compatibility_recovery"] = compatibility_recovery
+    return receipt
 
 
 def validated(schema, raw):
@@ -148,7 +176,7 @@ def prefix_candidates(timeline, cp, trajectories, labels, phrases=()):
                     for point in timeline.prefix(cp)] for label, key in labels.items()}
 
 
-def repair_item(role, schema, raw, cp, timeline, data, folder, out, gateway, roles, *, model=None):
+def repair_item(role, schema, raw, cp, timeline, data, folder, out, gateway, roles, *, model=None, allow_repair=True):
     """Localize structural or locator errors and allow at most one role response."""
     value, format_issues = validated(schema, raw)
     refs = value.get("evidence_refs", []) if value else raw.get("evidence_refs", []) if isinstance(raw, dict) else []
@@ -163,6 +191,8 @@ def repair_item(role, schema, raw, cp, timeline, data, folder, out, gateway, rol
         return {**receipt, "value": value, "binding": bindings, "availability": "TIME_SCOPE_UNRESOLVED"}
     if not bad and not format_issues:
         return {**receipt, "value": value, "binding": bindings, "availability": "INITIAL_VALID"}
+    if not allow_repair:
+        return {**receipt, "value": value, "binding": bindings, "availability": "REPAIR_UNRESOLVED"}
 
     scope = {row["field"][0] for row in format_issues if row["field"]}
     if bad:
@@ -209,6 +239,29 @@ def repair_item(role, schema, raw, cp, timeline, data, folder, out, gateway, rol
     return {**receipt, "value": updated, "binding": updated_bindings, "availability": "ROLE_REPAIRED"}
 
 
+def locate_claim(raw, timeline, folder, out, gateway, roles):
+    """Remove a decorative locator suffix only when the CP identity is unique."""
+    supplied = raw.get("checkpoint") if isinstance(raw, dict) else None
+    if supplied in timeline.order:
+        return supplied, None
+    text = supplied if isinstance(supplied, str) else ""
+    mentioned = set(CHECKPOINT_LABEL.findall(text))
+    if (match := DECORATED_CHECKPOINT.fullmatch(text)) and mentioned == {match[1]} and match[1] in timeline.order:
+        return match[1], {"original": supplied, "method": "UNIQUE_DECORATED_LOCATOR"}
+    allowed = [point for point in timeline.order if point in mentioned] or list(timeline.order)
+    data = {"clinical_timeline": timeline.packet(allowed[0]), "focus": allowed[0], "定向修订": {
+        "原项": raw,
+        "原因": "该项需要明确一个原本所指的临床决策时点。focus 只限定可回查资料，定位依据为原项。",
+        "可用时点标签": allowed,
+        "允许修改字段": ["checkpoint"],
+        "要求": "只返回 {\"checkpoint\":\"所指的单个时点标签\"}。"
+                "如果原项涉及多个时点或不能定位，返回 {\"checkpoint\":null}。不要修改临床主张。"}}
+    fixed = invoke("comparator", data, folder, out, gateway, roles)
+    choice = fixed["raw"].get("checkpoint") if fixed["raw"] and set(fixed["raw"]) == {"checkpoint"} else None
+    return choice if choice in allowed else None, {
+        "original": supplied, "method": "ROLE_CLARIFICATION", "repair": fixed}
+
+
 def comparator(timeline, runs, repeat, out, gateway, roles, seed):
     key = f"{timeline.case.patient}/r{repeat}"
     folder = out / "comparison" / key
@@ -222,14 +275,21 @@ def comparator(timeline, runs, repeat, out, gateway, roles, seed):
     if isinstance(output, list):
         for i, raw in enumerate(output, 1):
             ref = f"F{i:02}"
-            cp = raw.get("checkpoint") if isinstance(raw, dict) else None
-            if cp not in timeline.order:
-                findings.append({"id": ref, "raw": raw, "value": None, "availability": "CHECKPOINT_UNRESOLVED"})
+            repair_dir = folder / "repair" / ref
+            cp, binding = locate_claim(raw, timeline, repair_dir / "checkpoint", out, gateway, roles)
+            if cp is None or not isinstance(raw, dict):
+                findings.append({"id": ref, "raw": raw, "value": None, "availability": "CHECKPOINT_UNRESOLVED",
+                                 "checkpoint_binding": binding})
                 continue
             local = {"clinical_timeline": timeline.packet(cp),
                      "candidates": prefix_candidates(timeline, cp, runs, labels), "focus": cp}
-            item = repair_item("comparator", Claim, raw, cp, timeline, local,
-                               folder / "repair" / ref, out, gateway, roles)
+            clarified = binding is not None and binding["method"] == "ROLE_CLARIFICATION"
+            item = repair_item("comparator", Claim, {**raw, "checkpoint": cp}, cp, timeline, local,
+                               repair_dir, out, gateway, roles, allow_repair=not clarified)
+            if binding is not None:
+                item.update(raw=raw, checkpoint_binding=binding)
+                if clarified and item["availability"] == "INITIAL_VALID":
+                    item["availability"] = "ROLE_REPAIRED"
             findings.append({"id": ref, **item})
     result = {"patient": timeline.case.patient, "repeat": repeat, "labels": labels, "call": response,
               "status": "COMPLETE" if isinstance(output, list) else "COMPARISON_UNAVAILABLE", "findings": findings}

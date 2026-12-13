@@ -31,6 +31,8 @@ python -m scripts.cohort_construction.track_b_observable.reporting --package
 | TB04-REVIEW-002 | 机制机会先于当前候选，首点没有虚构前驱。`test_tb04_review_002_opportunities_do_not_consume_current_candidates` |
 | TB04-LEARNING-001 | 学习条件嵌套，研究病例举例隔离，回放读取封存策略。`test_tb04_learning_001_nested_inputs_check_only_deployed_text_and_replay` |
 | TB04-REVIEW-003 | 换序只交换候选标签，保留 B 超及其他 A/B 医学术语。`test_tb04_review_003_swap_preserves_clinical_letter_terms` |
+| TB04-REVIEW-004 | JSON 模式网关拒绝发生在生成前。保留拒绝回执，以相同 User 和明确的 JSON 响应格式恢复。`test_tb04_review_004_provider_json_keyword_recovers_without_regenerating` |
+| TB04-REVIEW-005 | 只有一个明确 CP 的附注字段可确定性定位。多时点项仅接受一次局部澄清。`test_tb04_review_005_rebind_unique_decorated_cp_with_local_ambiguity` |
 | TB04-PRIVACY-001 | 讨论导出替换姓名、籍贯、机构、流水号和绝对日期，保留相对时间与临床测量。`test_tb04_privacy_001_discussion_projection_keeps_clinical_values` |
 | TB04-LEGACY-001 | 旧版整项定位拒绝可同时含合法、重复和晚期错引。`test_tb04_legacy_001_old_binding_drops_valid_sibling` |
 
