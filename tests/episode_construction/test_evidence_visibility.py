@@ -1192,7 +1192,8 @@ def test_track_a_repair_cannot_use_another_mask_as_proof(tmp_path, monkeypatch, 
         assert episode["provisional_order"] == ["CP01"]
         memory = (tmp_path / "memory/CP01.json").read_text()
         assert independent.text in memory
-        assert "第一处目标答案。" not in memory
+        assert "第一处目标答案。" not in memory and "第二处目标答案。" not in memory
+        assert "已确认既往记录。" in memory
 
 
 def test_track_a_repair_keeps_bound_siblings_after_page_read(tmp_path, monkeypatch):

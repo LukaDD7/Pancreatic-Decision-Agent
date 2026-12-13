@@ -894,7 +894,7 @@ def run_case(
         )
         supplemental = [row["source_handle"] for row in prior_review]
 
-        def materialize(assertions, *, held=()):
+        def materialize(assertions, *, held=(), held_ranges=()):
             return visibility.materialize(
                 assertions,
                 allowed_target_refs=review_options,
@@ -902,6 +902,7 @@ def run_case(
                 supplemental_selection_handles=supplemental,
                 previous_state=previous_state if label in eligible else None,
                 held_handles=held,
+                held_ranges=held_ranges,
             )
 
         save_json(research / label / "default-state.json", state, immutable=True)
@@ -996,12 +997,23 @@ def run_case(
                     issue["operation"] == UNAVAILABLE and not issue_handles(visibility, [issue])
                     for issue in remaining_issues
                 )
-                unresolved_scope = issue_handles(visibility, [
-                    issue for issue in remaining_issues if issue["operation"] == UNAVAILABLE
-                ])
-                if unresolved_scope:
+                unresolved_scope, unresolved_ranges = set(), set()
+                for issue in remaining_issues:
+                    if issue["operation"] != UNAVAILABLE:
+                        continue
+                    try:
+                        target = visibility.pool.resolve(issue.get("evidence"))
+                    except (TypeError, ValueError):
+                        unresolved_scope.update(issue_handles(visibility, [issue]))
+                    else:
+                        if target.anchor is None:
+                            unresolved_scope.add(target.handle)
+                        else:
+                            unresolved_ranges.add(target)
+                if unresolved_scope or unresolved_ranges:
                     state, memory = materialize(
-                        [r["assertion"] for r in state["assertions"]], held=held | unresolved_scope,
+                        [r["assertion"] for r in state["assertions"]],
+                        held=held | unresolved_scope, held_ranges=unresolved_ranges,
                     )
                 invalid_final = any(issue["operation"] == "FINAL" for issue in remaining_issues)
                 agent_receipt = {

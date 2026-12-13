@@ -1541,6 +1541,7 @@ class CheckpointVisibility:
         supplemental_selection_handles=(),
         previous_state=None,
         held_handles=(),
+        held_ranges=(),
     ):
         (
             legacy, selection_receipts, selections, selection_masks,
@@ -1590,6 +1591,11 @@ class CheckpointVisibility:
             ):
                 held_groups.add(group)
 
+        # A deterministically bound range may be withheld while its semantic
+        # assertion remains unresolved. Preserve independently verified siblings.
+        # UNRESOLVED ranges take the same subtraction path as negative assertions.
+        held_ranges = set(held_ranges)
+        overrides.update(dict.fromkeys(held_ranges, UNRESOLVED))
         memory, projection = self.materialize_memory(
             overrides, selections=selections, supplemental=supplemental_groups,
             history=self.history_ranges(previous_state), held_groups=held_groups,
@@ -1667,9 +1673,8 @@ class CheckpointVisibility:
                 **target.dump(),
                 "status": status,
                 "default_status": self.defaults[target.handle].status,
-                "reason": "OPPOSING_OVERLAPPING_ASSERTIONS"
-                if status == UNRESOLVED
-                else "AGENT_ASSERTION",
+                "reason": (REVIEW_FAILED if target in held_ranges else
+                           "OPPOSING_OVERLAPPING_ASSERTIONS" if status == UNRESOLVED else "AGENT_ASSERTION"),
                 "memory_released": any(
                     row["start"] <= target.anchor.start
                     and target.anchor.end <= row["end"]
