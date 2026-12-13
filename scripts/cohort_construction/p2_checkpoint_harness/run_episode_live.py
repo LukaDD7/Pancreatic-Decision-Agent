@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import ExitStack, closing
-from dataclasses import replace
 import fcntl
 import hashlib
 import json
@@ -53,41 +52,48 @@ def observation_scope(sources, alias):
 
 
 def freeze_general_user_inputs(episode_path, construction_path, output_path, episode_sha256):
-    from pancreatic_agent.episode_construction.evidence_visibility import DECISION_POLICY_VERSIONS
+    from pancreatic_agent.episode_construction.evidence_visibility import POLICY_VERSION
     from scripts.cohort_construction.natural_decision_probe.batch import continuous_inputs, make_scope
-    from scripts.cohort_construction.natural_decision_probe.evidence import compare, dialogue_order, load_episode
+    from scripts.cohort_construction.natural_decision_probe.evidence import (
+        dialogue_order, historical_restriction, load_episode,
+    )
     from scripts.cohort_construction.natural_decision_probe.runner import _check_turns, freeze_turns
 
     episode_path = Path(episode_path)
     manifest_path = episode_path.parent.parent / "run-manifest.json"
     manifest = json.loads(manifest_path.read_bytes()) if manifest_path.is_file() else {}
     segments = []
-    if manifest.get("policy_version") in DECISION_POLICY_VERSIONS:
-        _, snapshots, binding = load_episode(
+    if manifest.get("policy_version") == POLICY_VERSION:
+        episode, snapshots, binding = load_episode(
             episode_path, construction_path, expected=episode_sha256, verify_continuity=True,
         )
         groups = []
+        current = []
+        restart = None
         for snapshot in dialogue_order(snapshots):
-            previous = groups[-1][-1] if groups else None
-            # The existing Solver continues within a scope it can actually retain.
-            # If permission narrows, the next scope begins with its full current evidence.
-            if (previous is None or snapshot.receipt["predecessor_cp"] != previous.cp
-                    or any(row["loss_basis"] == "REVIEW" for row in compare(previous, snapshot)[0])):
-                groups.append([])
-            groups[-1].append(snapshot)
-        for group in groups:
-            # Research ordering intervals stay in the Episode receipt. The Solver
-            # receives the actual evidence cutoff and its recorded precision.
-            visible = [
-                replace(item, decision_time={key: item.decision_time[key] for key in ("original", "precision")})
-                for item in group
-            ]
-            scoped_turns = freeze_turns(visible, questions={item.cp: GENERAL_QUESTION for item in group})
-            scoped_permissions = make_scope("REAL_DEVELOPMENT_REPLAY", {
-                **binding, "authorization_basis": DEVELOPMENT_SCOPE, "append_only": True,
-            }, scoped_turns)
+            conflict = historical_restriction([*current, snapshot], explicit=True)
+            if conflict:
+                first, handle, _ = conflict
+                groups.append((current, restart))
+                restart = {"first_affected_checkpoint": current[first].cp, "source_handle": handle,
+                           "basis": "EXPLICIT_RANGE_OR_SOURCE_RESTRICTION"}
+                current = []
+            current.append(snapshot)
+        if current:
+            groups.append((current, restart))
+        exclusions = {
+            cp: row["reason"] for cp, row in episode["checkpoints"].items()
+            if row["status"] != "PROVISIONAL_READY"
+        }
+        binding = {
+            **binding, "authorization_basis": DEVELOPMENT_SCOPE, "append_only": True,
+            "checkpoint_exclusions": exclusions,
+        }
+        for group, restart in groups:
+            scoped_turns = freeze_turns(group, questions={item.cp: item.decision_question for item in group})
+            scoped_permissions = make_scope("REAL_DEVELOPMENT_REPLAY", binding, scoped_turns)
             _check_turns(scoped_turns, scoped_permissions, sequential=True)
-            segments.append({"turns": scoped_turns, "scope": scoped_permissions})
+            segments.append({"turns": scoped_turns, "scope": scoped_permissions, "restart": restart})
         turns = [turn for segment in segments for turn in segment["turns"]]
         scope = segments[0]["scope"] if len(segments) == 1 else None
     else:
@@ -96,15 +102,11 @@ def freeze_general_user_inputs(episode_path, construction_path, output_path, epi
         )
         _check_turns(turns, scope, sequential=True)
 
-    if not turns or any(
-        json.loads(turn["user"]).get("decision_question") != GENERAL_QUESTION
-        for turn in turns
-    ):
-        raise ValueError("FROZEN_USER_GENERAL_QUESTION_MISMATCH")
+    if not turns:
+        raise ValueError("NO_CONSUMABLE_CHECKPOINTS")
     save_json(output_path, {
         "classification": "FROZEN_DOWNSTREAM_USER_INPUT_NOT_EXECUTED",
         "decision_model_called": False,
-        "general_question": GENERAL_QUESTION,
         "episode": str(episode_path),
         "episode_sha256": episode_sha256,
         "turns": turns,
@@ -121,7 +123,7 @@ def visibility_output_path(construction_archive):
 
 def write_pre_run_freeze(output, case, profile, model):
     from pancreatic_agent.episode_construction.live import CONSTRUCTION_SYSTEM_PROMPT
-    from pancreatic_agent.episode_construction.visibility_live import DECISION_SYSTEM_PROMPT
+    from pancreatic_agent.episode_construction.visibility_live import SYSTEM_PROMPT
 
     commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True,
@@ -154,7 +156,7 @@ def write_pre_run_freeze(output, case, profile, model):
             for name, item in case.configured_skills.items()
         },
         "construction_system_prompt_sha256": digest(CONSTRUCTION_SYSTEM_PROMPT),
-        "visibility_system_prompt_sha256": digest(DECISION_SYSTEM_PROMPT),
+        "visibility_system_prompt_sha256": digest(SYSTEM_PROMPT),
         "visibility_execution": profile.run_config(wait_for_provider_after_send=True),
         "decision_model_called": False,
     }, immutable=True)
@@ -216,7 +218,7 @@ def complete_e2e(output, alias, model, args):
     visibility_args = [
         "--archive", str(output), "--output", str(visibility_output),
         "--observation-scope", str(output / "observation-scope.json"),
-        "--execute", "--model", model, "--visibility-policy", visibility_live.DECISION_POLICY_VERSION,
+        "--execute", "--model", model,
     ]
     for flag, value in (
         ("--context-window", args.context_window),

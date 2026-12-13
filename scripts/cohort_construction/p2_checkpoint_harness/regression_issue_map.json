@@ -10,11 +10,11 @@
       "first_observed_stage": "SCALE-05_Snapshot_v2_frozen_users",
       "root_cause_layer": "visibility_selection_scope_and_solver_export",
       "real_counterexample": "RR-LEAK-001 for SCALE-05 CP03 includes three source ranges in two earlier rounds notes.",
-      "implementation": "Bind narrative release to question-relative selection over all eligible sources. Keep the existing neutral Solver question and restart the existing dialogue at the current permission scope when source ranges or clocks are withdrawn.",
+      "implementation": "Review the current mixed sources and keep legal prior excerpts. The downstream renderer uses the candidate question and rebuilds the dialogue at a bound restriction, including a failed mask on a known source.",
       "positive_control": "An independent prior plan can reach a Solver turn. The same turn can retain a timely objective result and a selected patient fact.",
-      "negative_control": "Later Solver requests contain no retracted text, handoff text, unavailable report text or answer embedded in the Construction question. Unchanged permissions allow ordinary append-only continuation.",
+      "negative_control": "Later Solver requests contain no retracted text, fixed-exclusion document text or unavailable report text. The question stays neutral and ordinary projection changes allow append-only continuation.",
       "required_tests": [
-        "tests/episode_construction/test_development_visibility_profile.py::test_ess_leak_001_decision_pool_binds_question_source_and_history_through_solver"
+        "tests/episode_construction/test_development_visibility_profile.py::test_ess_leak_001_fixed_scope_binds_question_source_and_history_through_solver"
       ]
     },
     {
@@ -23,12 +23,25 @@
       "first_observed_stage": "SCALE-05_CP03_decision_evidence_v1_and_v1.1",
       "root_cause_layer": "selection_granularity_and_target_question_interpretation",
       "real_counterexample": "SCALE-05 CP03 had the same three RR-LEAK-001 hits under whole-source and excerpt-only selection. SCALE-09 transfer notes also contained repeated administration text with an unresolved clock.",
-      "implementation": "Configure excerpt-only mixed note types and clarify the current-plan case in the active prompt. Verify source scope and exact quotes in the existing selection materializer.",
+      "implementation": "Separate release and withhold ranges within a source. Keep a timely default projection where the specific target can be masked. Apply the two fixed document exclusions only at downstream release.",
       "positive_control": "A source-identical passage with a patient preference remains available.",
-      "negative_control": "Whole-source clearance is disallowed for a same-day round, mixed transfer or preoperative discussion. Prompt wording distinguishes a conditional same-decision plan from an independent previous plan.",
+      "negative_control": "The current plan stays masked in a round or transfer note. Preoperative discussion and summary are fully excluded downstream. An independent historical plan can enter when it is time-eligible.",
       "required_tests": [
-        "tests/episode_construction/test_evidence_visibility.py::test_ess_leak_002_mixed_document_cannot_clear_the_whole_source",
-        "tests/episode_construction/test_development_visibility_profile.py::test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan"
+        "tests/episode_construction/test_evidence_visibility.py::test_ess_leak_002_masks_current_plan_and_filters_only_two_document_types",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev014_current_reconstruction_note_requires_answer_mask"
+      ]
+    },
+    {
+      "id": "ESS-LEAK-003",
+      "problem": "The Decision loader accepted a fixed-exclusion document if its memory was produced by an older policy.",
+      "first_observed_stage": "track_a_archived_decision_input_recheck",
+      "root_cause_layer": "decision_source_boundary_at_load",
+      "real_counterexample": "Historical projections contained original excerpts of a preoperative discussion or summary, and could be loaded by the current Decision entry point.",
+      "implementation": "Validate the fixed downstream source boundary against bound sources on every Decision load. Historical files remain available for research inspection and require rematerialization if they contain excluded sources.",
+      "positive_control": "An archived continuation with a permitted original disease-course note still loads.",
+      "negative_control": "A correctly hashed older projection containing an excluded document cannot supply a current Decision request.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ess_leak_003_archived_projection_obeys_decision_source_boundary"
       ]
     },
     {
@@ -37,13 +50,52 @@
       "first_observed_stage": "SCALE-05_Snapshot_v2_temporal_audit",
       "root_cause_layer": "clock_projection_and_default_review_dispatch",
       "real_counterexample": "SCALE-05 cancellation and NAT discussion precede the documented formation of their apparent trigger records. SCALE-09 late-created notes state an earlier event date.",
-      "implementation": "Use conservative verified formation cutoffs and withhold unavailable or unresolved sources. Recognize precisely timed, bound objective triggers at the cutoff. Leave historical recovery and repair off the default Decision Evidence Pool path.",
+      "implementation": "Use recorded exam and report clocks for the default. Independently released prior original text can witness specific late findings. A scoped review may release the observation within a bound current event note, ahead of the masked management statement.",
       "positive_control": "A precisely bound trigger report at its documented issuance has visible findings, and a late-created note becomes eligible for historical use at a later CP.",
       "negative_control": "An unrelated overlapping report, an unissued result, late narrative, and time-ambiguous source all stay out. Overrides cannot release them.",
       "required_tests": [
         "tests/episode_construction/test_evidence_visibility.py::test_ess_time_001_conservative_clocks_and_the_bound_report_trigger",
         "tests/episode_construction/test_development_visibility_profile.py::test_ep12_v6_archive_rechecks_citations_and_keeps_only_primary_trajectory",
-        "tests/episode_construction/test_development_visibility_profile.py::test_ess_leak_001_decision_pool_binds_question_source_and_history_through_solver"
+        "tests/episode_construction/test_development_visibility_profile.py::test_ess_leak_001_fixed_scope_binds_question_source_and_history_through_solver"
+      ]
+    },
+    {
+      "id": "ESS-TIME-002",
+      "problem": "A positively timed admission note re-released a previously masked addendum at the next checkpoint while the dated addendum was still in the future.",
+      "first_observed_stage": "track_a_local_assembly_of_actual_decision_requests",
+      "root_cause_layer": "history_carryover_of_source_bound_time_restrictions",
+      "real_counterexample": "An admission narrative and its later signed diagnosis table share a document clock. Per-line date filtering suppressed the late timestamp but exposed the table text once the initial mask was absent.",
+      "implementation": "Preserve an exact narrative mask with a still-ineligible time in its bound original text. Recheck that time at every downstream cutoff before the mask expires.",
+      "positive_control": "The initial examination keeps its normal history and the addendum can enter after its time without reselecting the whole note.",
+      "negative_control": "Omission at the next turn does not expose the future addendum and creates no dialogue split.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ess_leak_001_fixed_scope_binds_question_source_and_history_through_solver"
+      ]
+    },
+    {
+      "id": "ESS-TIME-003",
+      "problem": "The default projection overlooked dotted dates in narrative original text.",
+      "first_observed_stage": "track_a_final_decision_request_audit",
+      "root_cause_layer": "narrative_original_date_tokenization",
+      "real_counterexample": "An admission form's creation clock preceded the cutoff, while an in-body assessment timestamp written with dotted separators followed it.",
+      "implementation": "Recognize dotted dates in the existing original-text clock parser. Keep semantic review of the factual scope of each completed form section.",
+      "positive_control": "A prior dotted date and a scheduled plan remain visible. The later observation becomes eligible at a subsequent cutoff.",
+      "negative_control": "Default projection at the earlier cutoff excludes an assessment with an explicitly later dotted timestamp.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_ess_time_003_dotted_dates_bound_default_narrative_excerpts"
+      ]
+    },
+    {
+      "id": "ESS-RECOVERY-001",
+      "problem": "The decision-pool path omitted delayed candidates and automatic repair. A later scoped path also restricted every observation in a bound event note to the Construction trigger range.",
+      "first_observed_stage": "decision-evidence-v1.2_materialization_and_Track_A_live_visibility",
+      "root_cause_layer": "global_selection_switch_and_source_interval_binding",
+      "implementation": "Generate pre-cutoff imaging candidates from examination and report clocks. Verify source-bound prior quotations. Permit preceding original clauses in a bound note and suppress the precise management answer. Leave unsupported report ranges unreleased.",
+      "positive_control": "A lawful earlier clinical witness is visible once. The formal report enters later on its own documented clock.",
+      "negative_control": "Exam completion, postdecision acquisition, alone later findings, and a witness in an excluded document do not release the report.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_track_a_late_result_preserves_only_earlier_available_original",
+        "tests/episode_construction/test_evidence_visibility.py::test_track_a_bound_late_entry_releases_only_prior_clause_and_keeps_it_in_history"
       ]
     },
     {
@@ -112,10 +164,10 @@
         "construction_questions": ["CP03 includes the formal operation arrangement and patient acceptance of risk", "CP04 presupposes scheduled surgery and no contraindication"]
       },
       "implementation": "Use bounded current-versus-prior examples in the retained V6 Skill and Visibility prompt. Split a same-decision signing status from otherwise eligible preparation facts when obtaining consent is part of the current question. Keep a prior plan available as history when the later question evaluates that plan.",
-      "positive_control": "A current preoperative discussion can retain objective findings while withholding its current operation decision. An already documented earlier conditional plan remains eligible as historical context at a later reassessment.",
+      "positive_control": "Objective findings in an independent permitted source can be retained while the current operation decision remains masked. An already documented earlier conditional plan remains eligible as historical context at a later reassessment.",
       "negative_control": "Do not withhold every source that mentions a surgical plan, and do not present the current discussion's new decision as an earlier plan.",
       "required_tests": [
-        "tests/episode_construction/test_development_visibility_profile.py::test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev014_current_reconstruction_note_requires_answer_mask",
         "tests/episode_construction/test_development_visibility_profile.py::test_ev017_later_heading_repair_keeps_earlier_evidence_and_masks_current_consent",
         "tests/episode_construction/test_development_live.py::test_ev015_construction_skill_question_examples"
       ]
@@ -167,7 +219,7 @@
       "positive_control": "Objective results and independently supported prior management can remain visible at the appropriate checkpoint.",
       "negative_control": "A note that repeats the current contraindication conclusion cannot release that sentence together with the objective findings.",
       "required_tests": [
-        "tests/episode_construction/test_development_visibility_profile.py::test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev014_current_reconstruction_note_requires_answer_mask",
         "tests/episode_construction/test_development_live.py::test_ev015_construction_skill_question_examples"
       ]
     },

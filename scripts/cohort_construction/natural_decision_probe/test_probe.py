@@ -408,7 +408,7 @@ def test_nsd_visibility_001_masks_current_answer_and_replays_only_the_suffix(tmp
         Checkpoint, CheckpointVisibility, VisibilityPool, clock_window,
     )
     from pancreatic_agent.episode_construction.visibility_live import (
-        SYSTEM_PROMPT, VisibilitySourceTools, model_input,
+        VisibilitySourceTools, model_input,
     )
     from scripts.cohort_construction.natural_decision_probe.decision_contract import MODE_START, revised_prompt
     from scripts.cohort_construction.natural_decision_probe.evidence import Snapshot, _documents
@@ -444,7 +444,6 @@ def test_nsd_visibility_001_masks_current_answer_and_replays_only_the_suffix(tmp
         "CP02": [{"role": "trigger", "source_handle": "S2", "quote": answer}],
     })
     review = model_input(archive, cp2_visibility, VisibilitySourceTools(pool, None), lambda _: True)
-    assert "相对于本次 decision_question" in SYSTEM_PROMPT
     assert review["decision_question"] == cp2.decision_question
     assert review["review_tasks"]["narrative_selection_sources"] == ["S2"]
 

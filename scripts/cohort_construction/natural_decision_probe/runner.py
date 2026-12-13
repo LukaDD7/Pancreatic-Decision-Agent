@@ -14,6 +14,7 @@ from zipfile import ZipFile
 
 import httpx
 
+from pancreatic_agent.episode_construction.evidence_visibility import POLICY_VERSION, subtract_ranges
 from pancreatic_agent.episode_construction.live import DEVELOPMENT_SCOPE
 from pancreatic_agent.episode_construction.runtime import digest
 from pancreatic_agent.sequential.contracts import parse_json_bytes
@@ -132,14 +133,30 @@ def freeze_turns(snapshots, *, rulings=None, questions=None, archived=False):
                 handles[key] = f"资料 {next_label}"
                 next_label += 1
         history = []
+        current_policy = snapshot.receipt.get("visibility_version") == POLICY_VERSION
         for key, (document, spans) in gains.items():
+            if current_policy and (earlier := shown.get(handles[key])):
+                seen = [span for entry in earlier for span in entry["ranges"]]
+                spans = tuple(
+                    (lo, hi, text[lo - start:hi - start])
+                    for start, end, text in spans
+                    for lo, hi in subtract_ranges(start, end, seen)
+                )
+                if not spans and (not document.observed_at or any(
+                    old["observed_at"] == document.observed_at for old in earlier
+                )):
+                    continue
             excerpts = [
                 {"field": field, "text": text[max(left, start) - start:min(right, end) - start]}
                 for left, right, field in document.fields
                 for start, end, text in spans
                 if max(left, start) < min(right, end)
             ]
-            rendered = {"type": document.kind, "excerpts": excerpts}
+            kind = document.kind
+            if current_policy:
+                category = (kind or "").partition(" · ")[0]
+                kind = category if category in {"检验", "影像", "病理", "临床文书"} else "临床原文"
+            rendered = {"type": kind, "excerpts": excerpts}
             if document.observed_at:
                 rendered["observed_at"] = document.observed_at
             history.append({"source": handles[key], "documents": [rendered]})
@@ -161,7 +178,10 @@ def freeze_turns(snapshots, *, rulings=None, questions=None, archived=False):
                     "change": "本轮补入该来源的新可见片段或检查时间记载。",
                     "source": by_version[event["later"]["projection_version"]],
                 })
-        current = {"checkpoint": snapshot.cp, "decision_time": snapshot.decision_time, "history": history}
+        decision_time = snapshot.decision_time
+        if current_policy:
+            decision_time = {key: decision_time[key] for key in ("original", "precision")}
+        current = {"checkpoint": snapshot.cp, "decision_time": decision_time, "history": history}
         if questions is not None:
             current["decision_question"] = questions[snapshot.cp]
         if previous is None or reset:

@@ -4,7 +4,7 @@ from collections import Counter
 from zipfile import ZipFile
 
 from pancreatic_agent.episode_construction.construction_review import SEMANTIC_CONSTRUCTION
-from pancreatic_agent.episode_construction.evidence_visibility import clock_window
+from pancreatic_agent.episode_construction.evidence_visibility import POLICY_VERSION, clock_window
 from pancreatic_agent.episode_construction.live import DEVELOPMENT_SCOPE
 from pancreatic_agent.episode_construction.runtime import digest
 
@@ -65,7 +65,7 @@ def continuous_inputs(
         gaps = {cp: row for cp, row in episode["checkpoints"].items() if row["status"] in {
             "NOT_MATERIALIZED", "TECHNICAL_FAILURE", "DEPENDENCY_UNAVAILABLE",
         }}
-        if gaps:
+        if gaps and any(item.receipt["visibility_version"] != POLICY_VERSION for item in snapshots):
             starts = {cp: clock_window(row["decision_boundary"], row["decision_boundary_precision"]).start
                       for cp, row in gaps.items()}
             blocked = min(starts, key=starts.__getitem__)

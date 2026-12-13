@@ -11,7 +11,7 @@ from .runtime import digest
 
 
 INCOMPLETE_VISIBILITY_REVIEWS = frozenset({
-    "FAILED_DEFAULTS_RETAINED", "FAILED_REVIEW_CANDIDATES_HELD",
+    "FAILED_DEFAULTS_RETAINED", "FAILED_REVIEW_CANDIDATES_HELD", "UNSAFE_VISIBILITY_RESULT",
 })
 
 
@@ -192,6 +192,14 @@ def episode_candidates(scope, checkpoints, candidate_statuses, *, semantic=None)
     return rows, eligible
 
 
+def visibility_predecessor(rows, label, permitted):
+    """Find the nearest consumable declared ancestor for development replay."""
+    parent = rows[label]["predecessor_cp"]
+    while parent is not None and parent not in permitted:
+        parent = rows[parent]["predecessor_cp"]
+    return parent
+
+
 def materialize_episode(
     scope, checkpoints, candidate_statuses, material, review_statuses, *, semantic=None,
 ):
@@ -203,9 +211,7 @@ def materialize_episode(
     for label in eligible:
         row = rows[label]
         memory = material.get(label)
-        if semantic is not None and row["predecessor_cp"] and row["predecessor_cp"] not in ordered:
-            row.update(status="DEPENDENCY_UNAVAILABLE", reason="VISIBILITY_PREDECESSOR_UNAVAILABLE")
-        elif review_statuses.get(label) in INCOMPLETE_VISIBILITY_REVIEWS:
+        if review_statuses.get(label) in INCOMPLETE_VISIBILITY_REVIEWS:
             row.update(reason="VISIBILITY_REVIEW_INCOMPLETE")
             if semantic is not None:
                 row["status"] = "TECHNICAL_FAILURE"
@@ -221,11 +227,16 @@ def materialize_episode(
                 memory_path=f"memory/{label}.json",
                 memory_content_sha256=digest(memory),
             )
+            if semantic is not None:
+                parent = visibility_predecessor(rows, label, ordered)
+                if parent != row["predecessor_cp"]:
+                    row["visibility_predecessor_cp"] = parent
             ordered.append(label)
 
     comparisons = []
     adjacency = pairwise(ordered) if semantic is None else (
-        (rows[label]["predecessor_cp"], label) for label in ordered if rows[label]["predecessor_cp"]
+        (parent, label) for label in ordered
+        if (parent := rows[label].get("visibility_predecessor_cp", rows[label]["predecessor_cp"])) is not None
     )
     for previous, current in adjacency:
         comparisons.append(

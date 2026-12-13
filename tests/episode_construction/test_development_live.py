@@ -238,9 +238,8 @@ def test_ev015_construction_skill_question_examples():
         / "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.2.1"
         / "cp-adjudication/SEMANTIC_RECONSTRUCTION.md"
     ).read_text(encoding="utf-8")
-    assert "当前证据是否支持形成根治性切除的正式实施计划" in skill
-    assert "避免把证据结论、既往治疗状态或资格写成预设事实" in skill
-    assert "与实际管理行动一起记入 observed_management" in skill
+    assert "拟行 EUS + FNA 留在 observed_management" in skill
+    assert "事实陈述必须有在截止前可取得的独立原文支撑" in skill
     assert "把 final.note 中识别出的独立管理机会落实到 final.items" in skill
 
 

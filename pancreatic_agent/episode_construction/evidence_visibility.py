@@ -2,28 +2,24 @@
 
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
+from hashlib import sha256
 
 from .binding import BindingError, SourceBinding, normalize_visibility_assertion
 from .runtime import BoundAnchor, SourceRecord, digest, identity
 from .semantic import Citation
 
-POLICY_VERSION = "evidence-visibility-v0.5"
-DECISION_POLICY_PATH = Path(__file__).resolve().parents[2] / "config/episode_decision_evidence_v1.json"
-DECISION_POLICY = json.loads(DECISION_POLICY_PATH.read_bytes())
-DECISION_POLICY_VERSION = DECISION_POLICY["version"]
-DECISION_POLICY_VERSIONS = frozenset({
-    "decision-evidence-v1", "decision-evidence-v1.1", DECISION_POLICY_VERSION,
+POLICY_VERSION = "evidence-visibility-v0.6"
+ARCHIVED_DECISION_POLICIES = frozenset({
+    "decision-evidence-v1", "decision-evidence-v1.1", "decision-evidence-v1.2",
 })
-DECISION_EXCLUDED_TYPES = frozenset(
-    kind.casefold() for kind in DECISION_POLICY["excluded_clinical_document_types"]
-)
+DECISION_EXCLUDED_TYPES = frozenset({"术前小结", "术前讨论"})
+DECISION_EXCLUSION = "DECISION_DOCUMENT_TYPE_EXCLUDED"
+REVIEW_FAILED = "REQUIRED_SOURCE_REVIEW_UNRESOLVED"
 CLINICAL_STATUS = "DEVELOPMENT_PROVISIONAL"
 NEUTRAL_DECISION_QUESTION = (
     "围绕患者的根治性切除管理目标，根据截至当前时点已获得的临床信息及此前决策历史，"
@@ -152,6 +148,24 @@ def clinical_type(source):
     return (source.clinical_source_type or "").partition(" · ")[0]
 
 
+def document_types(source):
+    return {
+        unicodedata.normalize("NFKC", kind).strip().casefold()
+        for kind in ((source.clinical_source_type or "").split(" · ", 1)[-1], source.source_title or "")
+    }
+
+
+def decision_excluded_handles(sources):
+    """Apply the fixed downstream boundary to source identities and exact copies."""
+    excluded = [source for source in sources.values() if document_types(source) & DECISION_EXCLUDED_TYPES]
+    excluded_ids = {source.source_id for source in excluded}
+    excluded_bodies = {source.text for source in excluded if source.text.strip()}
+    return {
+        handle for handle, source in sources.items()
+        if source.source_id in excluded_ids or source.text in excluded_bodies
+    }
+
+
 @dataclass(frozen=True)
 class Checkpoint:
     label: str
@@ -166,7 +180,6 @@ class Checkpoint:
     anchor_type: str | None = None
     window_start: str | None = None
     time_support: tuple[str, ...] = ()
-    research_question: str | None = None
     reconstructed_upper_bound: ClockWindow | None = None
 
     def earlier_documentary_clocks(self):
@@ -202,7 +215,7 @@ class DefaultJudgment:
 
 
 def default_temporal_policy(
-    source: SourceRecord, clocks, cp: Checkpoint, *, handle: str, decision_pool: bool = False
+    source: SourceRecord, clocks, cp: Checkpoint, *, handle: str
 ) -> DefaultJudgment:
     """Use event and document clocks as developmental proxies at a single CP."""
     if not source.authorized:
@@ -233,26 +246,18 @@ def default_temporal_policy(
     if clinical_type(source) == NARRATIVE_TYPE:
         recorded = body + created
         basis = tuple(clock.index for clock in recorded)
-        if (decision_pool and not created) or not recorded:
-            return DefaultJudgment(UNRESOLVED, "DOCUMENT_FORMATION_CLOCK_UNKNOWN" if decision_pool
-                                   else "DOCUMENT_CLOCK_UNKNOWN", basis)
-        if decision_pool and any(clock.window.relative_to(cp.boundary) == "AFTER" for clock in recorded):
+        if not recorded:
+            return DefaultJudgment(UNRESOLVED, "DOCUMENT_CLOCK_UNKNOWN", basis)
+        if any(clock.window.relative_to(cp.boundary) == "AFTER" for clock in recorded):
             return DefaultJudgment(UNAVAILABLE, "NARRATIVE_FORMED_AFTER_CP", basis)
         if not all(cp.clearly_before(clock.window) for clock in recorded):
             return DefaultJudgment(
                 UNRESOLVED, "NARRATIVE_CLOCK_LATE_OR_OVERLAPPING", basis
             )
-        day_start = cp.boundary.start.replace(hour=0, minute=0, second=0, microsecond=0)
-        decision_day = ClockWindow(day_start, day_start + timedelta(days=1), "DAY")
-        if not decision_pool and handle in cp.trigger_spans and any(
-            clock.window.relative_to(decision_day) == "OVERLAP" for clock in recorded
+        if handle in cp.trigger_spans and cp.boundary.precision != "MONTH" and any(
+            clock.window.start.date() == cp.boundary.start.date() for clock in recorded
         ):
-            # An earlier signature on the decision day can itself record the
-            # target decision. Preserve older historical triggers and review
-            # possible current decision material by excerpt.
-            return DefaultJudgment(
-                UNRESOLVED, "CURRENT_TRIGGER_NOTE_REQUIRES_SCOPE", basis
-            )
+            return DefaultJudgment(UNRESOLVED, "CURRENT_TRIGGER_NOTE_REQUIRES_SCOPE", basis)
         return DefaultJudgment(AVAILABLE, "NARRATIVE_RECORDED_BEFORE_CP_PROXY", basis)
     if clinical_type(source) not in OBJECTIVE_TYPES:
         return DefaultJudgment(UNRESOLVED, "SOURCE_TYPE_REQUIRES_REVIEW")
@@ -270,16 +275,6 @@ def default_temporal_policy(
         return DefaultJudgment(
             AVAILABLE, "REPORT_AND_ACQUISITION_BEFORE_CP_PROXY", basis
         )
-    if decision_pool:
-        issued = clocks_with(clocks, REPORT)
-        if (cp.anchor_type == "PRECEDING_EVIDENCE" and cp.boundary_status == "DISTINCT"
-                and cp.boundary.precision in {"MINUTE", "SECOND"}
-                and handle in cp.time_support and cp.trigger_spans.get(handle)
-                and issued and all(clock.window == cp.boundary for clock in issued)
-                and all(cp.clearly_before(clock.window) for clock in acquired)):
-            return DefaultJudgment(AVAILABLE, "BOUND_REPORT_ISSUANCE_AT_CP", basis)
-        if any(clock.window.relative_to(cp.boundary) == "AFTER" for clock in reported):
-            return DefaultJudgment(UNAVAILABLE, "REPORT_FORMED_AFTER_CP", basis)
     # A delayed report does not establish that the underlying finding was unseen.
     timing = {clock.window.relative_to(cp.boundary) for clock in relevant}
     if "UNKNOWN" in timing:
@@ -333,7 +328,7 @@ PROJECTION_FIELDS = {
 }
 _FIELD = re.compile(r"^\[([^\[\]\r\n]+)\][ \t]*\r?$", re.MULTILINE)
 _BODY_DATE = re.compile(
-    r"(?<!\d)(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})(?:日)?(?!\d)"
+    r"(?<!\d)(\d{4})[-./年](\d{1,2})[-./月](\d{1,2})(?:日)?(?!\d)"
     r"(?:[ T]*(\d{1,2})[:时](\d{2})(?::(\d{2}))?分?)?"
 )
 _FUTURE_PLAN_MARKERS = (
@@ -365,9 +360,6 @@ def _date_clause(text, match):
             right = min(right, position)
 
     return text[left:right]
-
-
-_MEASUREMENT = re.compile(r"[<>≤≥]?\s*\d+(?:\.\d+)?\s*[°%]?")
 
 
 def objective_spans(source):
@@ -572,65 +564,44 @@ class VisibilityPool:
 
 
 class CheckpointVisibility:
-    def __init__(self, cp: Checkpoint, pool: VisibilityPool, *, decision_pool=False):
+    def __init__(self, cp: Checkpoint, pool: VisibilityPool):
         self.cp, self.pool = cp, pool
-        self.decision_pool = decision_pool
-        self.policy_version = DECISION_POLICY_VERSION if decision_pool else POLICY_VERSION
+        self.policy_version = POLICY_VERSION
         self.defaults = {
-            handle: default_temporal_policy(
-                source, pool.clocks[handle], cp, handle=handle, decision_pool=decision_pool,
-            )
+            handle: default_temporal_policy(source, pool.clocks[handle], cp, handle=handle)
             for handle, source in pool.sources.items()
         }
-        self.excluded_documents = set()
-        if decision_pool:
-            groups = {pool.duplicate_keys[h] for h, judgment in self.defaults.items()
-                      if judgment.reason == "BOUND_REPORT_ISSUANCE_AT_CP"}
-            for key in groups:
-                for handle in pool.duplicate_groups[key]:
-                    if pool.sources[handle].authorized:
-                        self.defaults[handle] = DefaultJudgment(
-                            AVAILABLE, "BOUND_REPORT_ISSUANCE_AT_CP", self.defaults[handle].clock_indices,
-                        )
-            for handle, source in pool.sources.items():
-                if not source.authorized or clinical_type(source) != NARRATIVE_TYPE:
-                    continue
-                kinds = self.document_types(source)
-                if kinds & DECISION_EXCLUDED_TYPES:
-                    self.excluded_documents.update(pool.duplicate_groups[pool.duplicate_keys[handle]])
+        self.excluded_documents = decision_excluded_handles(pool.sources)
 
-    @staticmethod
-    def document_types(source):
-        return {
-            unicodedata.normalize("NFKC", kind).strip().casefold()
-            for kind in ((source.clinical_source_type or "").partition(" · ")[2], source.source_title or "")
-        }
-
-    def decision_excerpt_only(self, handle):
-        kinds = self.document_types(self.pool.sources[handle])
-        if kinds.intersection(DECISION_POLICY["excerpt_only_clinical_document_types"]):
-            return True
-        return self.cp.boundary is not None and any(
-            kind.endswith(tuple(DECISION_POLICY["same_day_excerpt_only_type_suffixes"])) for kind in kinds
-        ) and any(
-            clock.window.start.date() == self.cp.boundary.start.date()
+    def current_day_narrative(self, handle):
+        boundary = self.cp.boundary
+        if boundary is None or clinical_type(self.pool.sources[handle]) != NARRATIVE_TYPE:
+            return False
+        start = boundary.start.replace(hour=0, minute=0, second=0, microsecond=0)
+        day = ClockWindow(start, start + timedelta(days=1), "DAY")
+        return any(
+            clock.window.relative_to(day) == "OVERLAP"
             for clock in clocks_with(self.pool.clocks[handle], BODY | CREATED)
         )
 
-    def decision_narrative_handles(self):
-        """One source per eligible narrative copy group, regardless of CP citation."""
-        handles = {}
-        for handle, source in self.pool.sources.items():
-            if (clinical_type(source) == NARRATIVE_TYPE and self.defaults[handle].status == AVAILABLE
-                    and handle not in self.excluded_documents):
-                handles.setdefault(self.pool.duplicate_keys[handle], handle)
-        return sorted(handles.values())
+    def bound_event_note(self, handle):
+        """A delayed entry can witness local facts at its explicitly bound clinical event."""
+        cp = self.cp
+        return (
+            cp.boundary is not None
+            and cp.boundary.precision in {"MINUTE", "SECOND"}
+            and cp.anchor_type in {"CONTEMPORANEOUS_DOCUMENT", "DOCUMENTED_EVENT"}
+            and handle in cp.time_support
+            and bool(cp.trigger_spans.get(handle))
+            and any(clock.window.relative_to(cp.boundary) == "OVERLAP"
+                    for clock in clocks_with(self.pool.clocks[handle], BODY))
+        )
 
     def report_anchor_selection_handles(self):
         """Find bound report triggers whose issuance defines the information boundary."""
         cp, pool = self.cp, self.pool
         if (
-            self.decision_pool or cp.anchor_type != "PRECEDING_EVIDENCE"
+            cp.anchor_type != "PRECEDING_EVIDENCE"
             or cp.boundary_status != "DISTINCT"
             or cp.boundary is None
             or cp.boundary.precision not in {"SECOND", "MINUTE"}
@@ -652,53 +623,21 @@ class CheckpointVisibility:
         return sorted(handles.values())
 
     def delayed_report_candidates(self):
-        """Find objective reports acquired before CP but reported after CP."""
-
-        if self.decision_pool or self.cp.boundary is None:
+        """Index initial imaging candidates whose performed exam precedes the cutoff."""
+        if self.cp.boundary is None:
             return []
-
-        candidates = []
-
+        candidates = {}
         for handle, source in self.pool.sources.items():
-            if not source.authorized:
+            if (not source.authorized or clinical_type(source) != "影像"
+                    or self.defaults[handle].reason not in {
+                        "REPORT_CLOCK_UNKNOWN", "REPORT_AFTER_CP_FINDING_AVAILABILITY_UNKNOWN",
+                        "ACQUISITION_OR_REPORT_OVERLAPS_CP_PRECISION",
+                    }):
                 continue
-
-            if clinical_type(source) not in OBJECTIVE_TYPES:
-                continue
-
-            clocks = self.pool.clocks[handle]
-
-            acquired = clocks_with(clocks, ACQUISITION_ROLES)
-            reported = clocks_with(clocks, REPORT) or clocks_with(
-                clocks, VERIFIED
-            )
-
-            if not acquired or not reported:
-                continue
-
-            if self.defaults[handle].future_acquisition_guard:
-                continue
-
-            # All acquisitions must be clearly before CP.
-            if not all(
-                self.cp.clearly_before(clock.window)
-                for clock in acquired
-            ):
-                continue
-
-            # At least one report clock must be after CP.
-            if not any(
-                clock.window.relative_to(self.cp.boundary) == "AFTER"
-                for clock in reported
-            ):
-                continue
-
-            if self.defaults[handle].status != UNRESOLVED:
-                continue
-
-            candidates.append(handle)
-
-        return sorted(candidates)
+            acquired = clocks_with(self.pool.clocks[handle], ACQUISITION_ROLES)
+            if acquired and all(self.cp.clearly_before(clock.window) for clock in acquired):
+                candidates.setdefault(self.pool.duplicate_keys[handle], handle)
+        return sorted(candidates.values())
 
     def default_covers(self, target):
         group = self.pool.duplicate_groups[self.pool.duplicate_keys[target.handle]]
@@ -734,7 +673,9 @@ class CheckpointVisibility:
             ):
                 continue
             clocks = pool.clocks[handle]
-            if self.defaults[handle].future_acquisition_guard:
+            if (self.defaults[handle].future_acquisition_guard
+                    or (self.defaults[handle].reason == "NARRATIVE_FORMED_AFTER_CP"
+                        and not self.bound_event_note(handle))):
                 continue
             documented = clocks_with(clocks, BODY)
             created = clocks_with(clocks, CREATED)
@@ -745,9 +686,10 @@ class CheckpointVisibility:
                 clocks_for_use = clocks_with(clocks, REPORT) or clocks_with(
                     clocks, VERIFIED
                 )
-            elif self.defaults[handle].status == AVAILABLE and projection_safe(
-                support.anchor.exact_quote, cp
-            ):
+            elif (self.defaults[handle].status == AVAILABLE or (
+                self.defaults[handle].reason == "CURRENT_TRIGGER_NOTE_REQUIRES_SCOPE"
+                and all(cp.clearly_before(clock.window) for clock in documented + created)
+            )) and projection_safe(support.anchor.exact_quote, cp):
                 clocks_for_use = documented or created
             elif objective and any(
                 a.start <= support.anchor.start and support.anchor.end <= a.end
@@ -812,73 +754,6 @@ class CheckpointVisibility:
                     )
         return qualifying
 
-    def corroborate_result(self, target, shared_finding, timely):
-        """Require a shared original finding and record what could identify another exam."""
-        if not isinstance(shared_finding, str) or not shared_finding.strip():
-            raise ValueError("DELAYED_RESULT_REQUIRES_SHARED_FINDING")
-        text = target.anchor.exact_quote
-        if shared_finding not in text or re.search(r"[。；;、，,\r\n]", text):
-            raise ValueError("DELAYED_RESULT_REQUIRES_ONE_SHARED_FINDING_SCOPE")
-        pool = self.pool
-        acquired = clocks_with(pool.clocks[target.handle], ACQUISITION_ROLES)
-        kind = clinical_type(pool.sources[target.handle])
-
-        def numeric_tokens(values):
-            return {
-                re.sub(r"\s+", "", number)
-                for number in _MEASUREMENT.findall(
-                    unicodedata.normalize("NFKC", values)
-                )
-            }
-
-        numbers = numeric_tokens(text)
-        matching = []
-        alternatives = set()
-        for support, clock, timing in timely:
-            quote = support.anchor.exact_quote
-            if shared_finding not in quote or numbers - numeric_tokens(quote):
-                continue
-            dates = list(quoted_dates(quote))
-            if dates and any(
-                date is None
-                or any(a.window.relative_to(date) != "OVERLAP" for a in acquired)
-                for date in dates
-            ):
-                continue
-            competing = []
-            for handle, source in pool.sources.items():
-                if (
-                    clinical_type(source) != kind
-                    or not source.authorized
-                    or pool.duplicate_keys[handle] == pool.duplicate_keys[target.handle]
-                    or not any(
-                        shared_finding in source.text[start:end]
-                        for _, start, end in objective_spans(source)
-                    )
-                ):
-                    continue
-                observed = clocks_with(pool.clocks[handle], ACQUISITION_ROLES)
-                if observed and all(
-                    a.window.relative_to(clock.window) == "AFTER" for a in observed
-                ):
-                    continue
-                if (
-                    dates
-                    and observed
-                    and all(
-                        a.window.relative_to(date) in {"BEFORE", "AFTER"}
-                        for a in observed
-                        for date in dates
-                    )
-                ):
-                    continue
-                competing.append(handle)
-            if competing:
-                alternatives.update(competing)
-            else:
-                matching.append(timing)
-        return matching, sorted(alternatives)
-
     def current_note_witnesses(self, target, support):
         """Use the bound CP trigger as the paired-answer context."""
 
@@ -913,6 +788,8 @@ class CheckpointVisibility:
     def requires_selection_mask(self, handle):
         if clinical_type(self.pool.sources[handle]) != NARRATIVE_TYPE:
             return False
+        if self.defaults[handle].reason == "CURRENT_TRIGGER_NOTE_REQUIRES_SCOPE":
+            return True
         clocks = self.pool.clocks[handle]
         recorded = clocks_with(clocks, BODY) or clocks_with(clocks, CREATED)
         return any(
@@ -1054,11 +931,14 @@ class CheckpointVisibility:
 
             handle = row.get("source_handle")
 
+            if isinstance(handle, str) and handle in self.excluded_documents:
+                receipt.update(application="UNRESOLVED", reason=DECISION_EXCLUSION)
+                continue
+
             if (
                 not isinstance(handle, str)
                 or handle not in pool.sources
                 or pool.duplicate_keys[handle] not in review
-                or (self.decision_pool and handle != review[pool.duplicate_keys[handle]])
             ):
                 receipt["reason"] = "SOURCE_OUTSIDE_SELECTION_SCOPE"
                 issues.append({
@@ -1073,9 +953,9 @@ class CheckpointVisibility:
         for key, handle in review.items():
             rows = proposals.get(key, [])
 
-            if not rows and self.decision_pool:
-                continue
             if not rows:
+                if key in supplemental:
+                    continue
                 issues.append({
                     "source_handle": handle,
                     "reason": "MISSING_SOURCE_SELECTION",
@@ -1112,24 +992,20 @@ class CheckpointVisibility:
                 if self.defaults[handle].future_acquisition_guard:
                     raise ValueError(self.defaults[handle].reason)
 
-                if self.decision_pool:
-                    if self.defaults[handle].status != AVAILABLE or handle in self.excluded_documents:
-                        raise ValueError("SOURCE_OUTSIDE_DECISION_EVIDENCE_POOL")
-                    if row.get("use_default") is True:
-                        if self.decision_excerpt_only(handle):
-                            raise ValueError("MIXED_DOCUMENT_REQUIRES_EXCERPT_SELECTION")
-                        if (row.get("release") or row.get("withhold")
-                                or not isinstance(row.get("reason"), str) or not row["reason"].strip()):
-                            raise ValueError("INVALID_DEFAULT_SOURCE_SELECTION")
-                        selections[key] = None
-                        receipt.update(application="APPLIED", basis="AGENT_CLEARED_DEFAULT_NARRATIVE",
-                                       selected_ranges=[], withheld_ranges=[])
-                        continue
+                late_entry = self.defaults[handle].reason == "NARRATIVE_FORMED_AFTER_CP"
+                if late_entry and not self.bound_event_note(handle):
+                    raise ValueError("FORMATION_AFTER_CUTOFF")
+
+                use_default = row.get("use_default", False)
+                if type(use_default) is not bool or (
+                    use_default and self.defaults[handle].status != AVAILABLE
+                ):
+                    raise ValueError("DEFAULT_NOT_AVAILABLE_FOR_SOURCE")
 
                 if (
                     not isinstance(row.get("reason"), str)
                     or not row["reason"].strip()
-                    or not isinstance(row.get("release"), list)
+                    or not isinstance(row.get("release", [] if use_default else None), list)
                     or not isinstance(row.get("withhold", []), list)
                 ):
                     raise ValueError("INVALID_SOURCE_SELECTION")
@@ -1139,18 +1015,21 @@ class CheckpointVisibility:
                     for item in row.get("withhold", [])
                 ]
                 receipt["withheld_ranges"] = [mask.dump() for mask in masks]
-                if (not self.decision_pool and key in required and row["release"]
+                releases = row.get("release", [])
+                if (key in required and releases
                         and self.requires_selection_mask(handle) and not masks):
                     raise ValueError("CURRENT_NOTE_REQUIRES_PAIRED_ANSWER_MASK")
 
                 targets = []
                 excerpt_receipts = []
 
-                for item in row["release"]:
+                for item in releases:
                     try:
                         target = self.bind_selection_excerpt(handle, item)
                         if any(target.overlaps(mask) for mask in masks):
                             raise ValueError("NARRATIVE_RELEASE_OVERLAPS_WITHHELD_RANGE")
+                        if late_entry and not any(target.anchor.end <= mask.anchor.start for mask in masks):
+                            raise ValueError("LATE_ENTRY_REQUIRES_BOUND_PREDECISION_CLAUSE_AND_MASK")
                         if selection_has_explicit_future_date(
                             target.anchor.exact_quote,
                             self.cp,
@@ -1175,8 +1054,10 @@ class CheckpointVisibility:
                             "reason": str(exc),
                         })
 
-                selections[key] = targets
+                selections[key] = None if use_default else targets
                 selection_masks.update(dict.fromkeys(masks, UNAVAILABLE))
+                if use_default:
+                    selection_masks.update(dict.fromkeys(targets, AVAILABLE))
 
                 rejected = sum(
                     r["application"] == "REJECTED"
@@ -1243,6 +1124,9 @@ class CheckpointVisibility:
                 support = [self.pool.resolve(ref) for ref in support_refs]
                 receipt["support"] = [evidence.dump() for evidence in support]
                 default = self.defaults[target.handle]
+                if target.handle in self.excluded_documents:
+                    receipt.update(application="UNRESOLVED", reason=DECISION_EXCLUSION)
+                    continue
                 basis = "BOUND_PROVISIONAL_ASSERTION"
                 scoped_release = False
                 if (
@@ -1307,7 +1191,7 @@ class CheckpointVisibility:
                         kind = clinical_type(source)
                         objective = kind in OBJECTIVE_TYPES
                         if objective and not any(
-                            lo < target.anchor.end and target.anchor.start < hi
+                            lo <= target.anchor.start < target.anchor.end <= hi
                             for _, lo, hi in objective_spans(source)
                         ):
                             raise ValueError("OUTSIDE_ORIGINAL_RESULT_SECTION")
@@ -1322,14 +1206,23 @@ class CheckpointVisibility:
                             else self.current_note_witnesses(target, support)
                         )
                         if not timely and not witnesses:
+                            if objective:
+                                receipt.update(application="UNRESOLVED", reason="NO_TIMELY_CROSS_SOURCE_QUOTATION")
+                                continue
                             raise ValueError("NO_TIMELY_CROSS_SOURCE_QUOTATION")
                         receipt["timely_support"] = [timing for _, _, timing in timely]
                         if objective:
-                            basis = "AGENT_ADJUDICATED_EARLY_RESULT_PROXY"
-                            receipt["semantic_judgment"] = {
-                                "reason": row["reason"],
-                                "shared_finding": row.get("shared_finding"),
-                            }
+                            # The proposal links a late result to a clinical-use witness.
+                            # The downstream text must come from the independently released witness.
+                            receipt.update(
+                                application="WITNESS_BOUND",
+                                basis="EARLIER_ORIGINAL_WITNESS",
+                                semantic_judgment={
+                                    "reason": row["reason"],
+                                    "shared_finding": row.get("shared_finding"),
+                                },
+                            )
+                            continue
                         elif any(
                             target.anchor.exact_quote in witness.anchor.exact_quote
                             for witness, _, _ in timely
@@ -1404,7 +1297,7 @@ class CheckpointVisibility:
             effective.pop(target)
         return receipts, effective
 
-    def materialize_memory(self, overridden, selections=None, supplemental=()):
+    def materialize_memory(self, overridden, selections=None, supplemental=(), *, history=None, held_groups=()):
         """Publish exact original excerpts selected by the effective CP state."""
         pool, cp = self.pool, self.cp
         entries, provenance, withheld = [], {}, []
@@ -1418,8 +1311,9 @@ class CheckpointVisibility:
                 continue
             handle = group[0]
             source = pool.sources[handle]
-            if handle in self.excluded_documents:
-                withheld.append({"source_handles": group, "reason": "DECISION_DOCUMENT_TYPE_EXCLUDED"})
+            if handle in self.excluded_documents or copy_key in held_groups:
+                reason = DECISION_EXCLUSION if handle in self.excluded_documents else REVIEW_FAILED
+                withheld.append({"source_handles": group, "reason": reason})
                 continue
             masks, positives = [], []
             for target, status in operations[copy_key]:
@@ -1438,22 +1332,14 @@ class CheckpointVisibility:
                 else None
             )
 
-            narrative_requires_selection = self.decision_pool and clinical_type(source) == NARRATIVE_TYPE
-            use_default = selected is None and (
-                not narrative_requires_selection or (selections is not None and copy_key in selections)
-            )
-            default_available = (use_default or copy_key in supplemental) and all(
-                self.defaults[h].status == AVAILABLE for h in group
-            )
+            use_default = selected is None or copy_key in supplemental
+            default_available = use_default and all(self.defaults[h].status == AVAILABLE for h in group)
 
-            parts = (
-                [
-                    (target.anchor.start, target.anchor.end, "原文")
-                    for target in selected
-                ]
-                if selected is not None
-                else []
-            )
+            parts = [(target.anchor.start, target.anchor.end, "原文") for target in selected or ()]
+            if use_default and history and not any(
+                self.defaults[h].future_acquisition_guard for h in group
+            ):
+                parts.extend(history.get(copy_key, ()))
 
             if default_available and not candidates:
                 withheld.append({
@@ -1466,7 +1352,7 @@ class CheckpointVisibility:
             for label, start, end in candidates if default_available else ():
                 if projection_safe(source.text[start:end], cp):
                     parts.append((start, end, label))
-            for anchor in positives if not self.decision_pool else ():
+            for anchor in positives:
                 if anchor is None or any(
                     start <= anchor.start and anchor.end <= end
                     for start, end, _ in parts
@@ -1522,7 +1408,7 @@ class CheckpointVisibility:
                 for start, end, _ in parts
             ]
 
-            for _, start, end in candidates if default_available or (narrative_requires_selection and parts) else ():
+            for _, start, end in candidates if default_available else ():
                 for a, b in subtract_ranges(
                     start, end, released_ranges
                 ):
@@ -1536,17 +1422,19 @@ class CheckpointVisibility:
                     })
 
             if not parts:
-                if narrative_requires_selection and self.defaults[handle].status == AVAILABLE:
-                    withheld.append({"source_handles": group, "reason": "DECISION_NARRATIVE_NO_RELEASE"})
                 continue
 
             material = []
-            for start, end, label in sorted(parts):
-                if material and start < material[-1][1] and label == material[-1][2]:
-                    prior_start, prior_end, _ = material[-1]
-                    material[-1] = (prior_start, max(prior_end, end), label)
-                else:
-                    material.append((start, end, label))
+            for start, end, label in sorted(parts, key=lambda part: (part[0], -part[1], part[2])):
+                if material and start < material[-1][1]:
+                    prior_start, prior_end, prior_label = material[-1]
+                    if end <= prior_end:
+                        continue
+                    if label == prior_label:
+                        material[-1] = (prior_start, end, label)
+                        continue
+                    start = prior_end
+                material.append((start, end, label))
             entry = {
                 "evidence": pool.evidence_ids[handle],
                 "type": source.clinical_source_type,
@@ -1586,12 +1474,63 @@ class CheckpointVisibility:
                 "policy_version": self.policy_version,
                 "clinical_status": CLINICAL_STATUS,
                 "checkpoint_id": cp.checkpoint_id,
-                "status": ("PROVISIONAL_MATERIAL" if entries or (not self.decision_pool and cp.anchor_type and cp.boundary)
-                           else "HELD"),
+                "status": "PROVISIONAL_MATERIAL" if entries or (cp.anchor_type and cp.boundary) else "HELD",
                 "evidence": entries,
             },
             {"provenance": provenance, "withheld": withheld},
         )
+
+    def history_applies(self, previous_state):
+        if previous_state is None or self.cp.boundary is None:
+            return False
+        prior = previous_state["decision_boundary"]
+        window = clock_window(prior["original"], prior["precision"])
+        cutoff = self.cp.boundary
+        return window is not None and window.relative_to(cutoff) != "UNKNOWN" and window.start <= cutoff.start
+
+    def history_ranges(self, previous_state):
+        if not self.history_applies(previous_state):
+            return {}
+        ranges = defaultdict(set)
+        for spans in previous_state["memory_projection"]["provenance"].values():
+            for span in spans:
+                handle = span["source_handle"]
+                source = self.pool.binding.require(self.pool.handles[handle])
+                start, end = span["start"], span["end"]
+                if (source.source_id != span["source_id"] or source.source_version != span["source_version"]
+                        or not 0 <= start < end <= len(source.text)):
+                    raise ValueError("VISIBILITY_HISTORY_PROVENANCE_MISMATCH")
+                if not projection_safe(source.text[start:end], self.cp):
+                    continue
+                field = next((label for label, lo, hi in original_spans(source)
+                              if lo <= start and end <= hi), "原文")
+                ranges[self.pool.duplicate_keys[handle]].add((start, end, field))
+        return ranges
+
+    def history_time_masks(self, previous_state):
+        """Keep an exact, dated narrative restriction while its time is still outside the cutoff."""
+        if not self.history_applies(previous_state):
+            return {}
+        masks = {}
+        for entry in previous_state["unavailable"]:
+            if entry["reason"] != "AGENT_ASSERTION" or not entry.get("anchor"):
+                continue
+            handle = entry["source_handle"]
+            source = self.pool.binding.require(self.pool.handles[handle])
+            if clinical_type(source) != NARRATIVE_TYPE:
+                continue
+            anchor = BoundAnchor.model_validate(entry["anchor"], strict=True)
+            if (
+                (anchor.patient_id, anchor.source_id, anchor.source_version)
+                != (source.patient_id, source.source_id, source.source_version)
+                or not 0 <= anchor.start < anchor.end <= len(source.text)
+                or anchor.exact_quote != source.text[anchor.start:anchor.end]
+                or anchor.source_sha256 != (source.text_sha256 or sha256(source.text.encode()).hexdigest())
+            ):
+                raise ValueError("VISIBILITY_HISTORY_PROVENANCE_MISMATCH")
+            if not projection_safe(anchor.exact_quote, self.cp):
+                masks[Evidence(handle, anchor)] = UNAVAILABLE
+        return masks
 
     def materialize(
         self,
@@ -1600,28 +1539,18 @@ class CheckpointVisibility:
         allowed_target_refs=None,
         required_selection_handles=(),
         supplemental_selection_handles=(),
+        previous_state=None,
+        held_handles=(),
     ):
-        if self.decision_pool:
-            required_selection_handles = self.decision_narrative_handles()
-            supplemental_selection_handles = ()
         (
             legacy, selection_receipts, selections, selection_masks,
             reviewed_groups, supplemental_groups, selection_issues,
         ) = self.apply_source_selections(
             assertions, required_selection_handles, supplemental_selection_handles,
         )
-
-        if self.decision_pool:
-            receipts, overrides = [
-                {"assertion": row if isinstance(row, dict) else None, "application": "REJECTED",
-                 "reason": "DECISION_POOL_SOURCE_SELECTION_ONLY"}
-                for _, row in legacy
-            ], {}
-        else:
-            receipts, overrides = self.apply_assertions(
-                [row for _, row in legacy],
-                allowed_target_refs=allowed_target_refs,
-            )
+        receipts, overrides = self.apply_assertions(
+            [row for _, row in legacy], allowed_target_refs=allowed_target_refs,
+        )
 
         # Restore original assertion indices.
         for receipt, (index, _) in zip(receipts, legacy):
@@ -1632,6 +1561,8 @@ class CheckpointVisibility:
             if (
                 handle in self.pool.duplicate_keys
                 and self.pool.duplicate_keys[handle] in reviewed_groups
+                and (receipt.get("normalized_assertion") or receipt["assertion"]).get("operation") == AVAILABLE
+                and receipt["application"] != "WITNESS_BOUND"
             ):
                 receipt.update(
                     application="REJECTED",
@@ -1643,18 +1574,31 @@ class CheckpointVisibility:
         overrides = {
             target: status
             for target, status in overrides.items()
-            if self.pool.duplicate_keys[target.handle] not in reviewed_groups
+            if status != AVAILABLE or self.pool.duplicate_keys[target.handle] not in reviewed_groups
         }
 
         overrides.update(selection_masks)
+        overrides.update(self.history_time_masks(previous_state))
+        held_groups = {self.pool.duplicate_keys[h] for h in held_handles if h in self.pool.sources}
+        # Required review blocks only the affected copy group when the review did not bind.
+        for handle in required_selection_handles:
+            group = self.pool.duplicate_keys[handle]
+            if not any(
+                receipt["application"] in {"PARTIAL", "APPLIED"}
+                and self.pool.duplicate_keys[receipt["assertion"]["source_handle"]] == group
+                for receipt in selection_receipts
+            ):
+                held_groups.add(group)
+
         memory, projection = self.materialize_memory(
             overrides, selections=selections, supplemental=supplemental_groups,
+            history=self.history_ranges(previous_state), held_groups=held_groups,
         )
 
         # Expose selected excerpts in the existing fragment audit.
         for targets in selections.values():
             for target in targets or ():
-                overrides[target] = AVAILABLE
+                overrides.setdefault(target, AVAILABLE)
 
         receipts = sorted(
             receipts + selection_receipts,
@@ -1670,6 +1614,20 @@ class CheckpointVisibility:
                         "version": version,
                     }
                 )
+        for receipt in receipts:
+            if receipt["application"] != "WITNESS_BOUND":
+                continue
+            visible_witnesses = []
+            for item in receipt["timely_support"]:
+                witness = item["support"]
+                anchor = witness["anchor"]
+                if any(left <= anchor["start"] and anchor["end"] <= right
+                       for left, right in ((r["start"], r["end"]) for r in released[witness["source_handle"]])):
+                    visible_witnesses.append(witness)
+            receipt["released_witnesses"] = visible_witnesses
+            receipt["application"] = "SUPPORTED_BY_VISIBLE_WITNESS" if visible_witnesses else "UNRESOLVED"
+            if not visible_witnesses:
+                receipt["reason"] = "NO_LEGALLY_RELEASED_WITNESS"
         restricted = {
             handle for row in projection["withheld"] for handle in row["source_handles"]
         }
@@ -1678,10 +1636,11 @@ class CheckpointVisibility:
             status = overrides.get(Evidence(handle), default.status)
             reason = default.reason if status == default.status else "AGENT_ASSERTION"
             if handle in self.excluded_documents:
-                status, reason = UNAVAILABLE, "DECISION_DOCUMENT_TYPE_EXCLUDED"
-            if status == AVAILABLE and (
-                handle in restricted or not released.get(handle)
-            ):
+                status, reason = UNAVAILABLE, DECISION_EXCLUSION
+            if self.pool.duplicate_keys[handle] in held_groups and handle not in self.excluded_documents:
+                status, reason = UNRESOLVED, REVIEW_FAILED
+            if (status == AVAILABLE and (handle in restricted or not released.get(handle))
+                    or status == UNAVAILABLE and released.get(handle)):
                 status, reason = UNRESOLVED, "SOURCE_CONTAINS_UNRELEASED_MATERIAL"
             if (
                 not released.get(handle)

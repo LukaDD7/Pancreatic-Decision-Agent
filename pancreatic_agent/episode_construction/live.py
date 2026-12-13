@@ -67,7 +67,7 @@ LIVE_SYSTEM_PROMPT=("你是PDAC回顾性Episode构建的本阶段Agent。临床�
 
 CONSTRUCTION_SYSTEM_PROMPT = (
     "依据许可纵向病历重建患者特异的临床管理机会。区分临床事件时间、文书形成时间与研究信息截止。"
-    "从原文判断何处值得独立评价，将历史行动留在重建依据中。"
+    "从完整许可原文判断何处值得独立评价。题干问当时的问题，将本次实际行动及回顾结论留在重建依据。"
     "按随请求注入的 Construction Skill 使用 final.items 提交。"
 )
 

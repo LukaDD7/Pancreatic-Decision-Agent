@@ -138,86 +138,45 @@ def test_ev001_late_report_scope_reaches_memory_without_audit_or_unverified_deta
         clock("EXAMINED", "2020-01-01 10:00:00"),
         clock("REPORTED", "2020-01-02 16:05:00"),
     )
+    known = "阅片提示动脉A相邻"
     note = record(
-        "note",
-        "临床文书 · 测试",
-        "阅片提示动脉A相邻，取消手术。后来发现复发。",
+        "note", "临床文书 · 查房记录", known + "，取消手术。后来发现复发。",
         clock("DOCUMENTED_IN_BODY", "2020-01-02 08:10:00", "MINUTE"),
-        clock("CREATED", "2020-01-03 09:11:00"),
+        clock("CREATED", "2020-01-02 08:11:00"),
     )
-    use = quote("S2", "阅片提示动脉A相邻")
+    use = quote("S2", known)
     pool = pool_of(report, note, refs={"E1": quote("S1", "动脉A相邻")})
-    cp = checkpoint(
-        "2020-01-02",
-        trigger_records={"S2": pool.clocks["S2"][:1]},
-        trigger_spans={"S2": [pool.resolve(use).anchor]},
-    )
+    cp = checkpoint("2020-01-02T09:00:00")
     scope = CheckpointVisibility(cp, pool)
-    assert scope.defaults["S1"].status == UNRESOLVED
-    assert scope.defaults["S2"].status == UNRESOLVED
-    state, memory = scope.materialize(
-        [
-            assertion(
-                "S1", AVAILABLE, use
-            ),  # A cross-source witness only covers the quoted finding.
-            assertion("E1", AVAILABLE, use, shared_finding="动脉A"),
-            assertion("E1", AVAILABLE, quote("S2", "后来发现复发")),
-            assertion("E999", AVAILABLE, use),
-            assertion(quote("S1", "动脉A相邻181°"), AVAILABLE, use),
-        ]
-    )
+    selection = {"operation": "SELECT_SOURCE", "source_handle": "S2", "reason": "分开阅片和本次管理",
+                 "release": [{"quote": known, "reason": "先有阅片"}],
+                 "withhold": [{"quote": "取消手术。后来发现复发。", "reason": "决定及后续"}]}
+    state, memory = scope.materialize([
+        assertion("S1", AVAILABLE, use),
+        assertion("E1", AVAILABLE, use, shared_finding="动脉A相邻"),
+        assertion("E1", AVAILABLE, quote("S2", "后来发现复发")),
+        assertion("E999", AVAILABLE, use),
+        assertion(quote("S1", "动脉A相邻181°"), AVAILABLE, use),
+        selection,
+    ], required_selection_handles=["S2"])
     assert [entry["application"] for entry in state["assertions"]] == [
-        "REJECTED",
-        "APPLIED",
-        "REJECTED",
-        "REJECTED",
-        "REJECTED",
+        "REJECTED", "SUPPORTED_BY_VISIBLE_WITNESS", "UNRESOLVED", "REJECTED", "REJECTED", "APPLIED",
     ]
     support = state["assertions"][1]["timely_support"][0]
     assert support["clock_index"] == 0
-    assert support["acquisition_to_use_seconds"] == [
-        {"clock_index": 0, "min": 79799, "max": 79860}
-    ]
-    assert state["available"][0]["anchor"]["exact_quote"] == "动脉A相邻"
-    assert state["available"][0]["memory_released"]
-    assert state["decision_boundary"]["precision"] == "DAY"
-    assert memory["evidence"][0]["excerpts"] == [
-        {"field": "original_findings", "text": "动脉A相邻"}
-    ]
-    assert "取消手术" not in json.dumps(memory, ensure_ascii=False)
-    assert state["assertions"][-1]["reason"] == "DEEP-B08: exact quote missing"
-    later = CheckpointVisibility(checkpoint("2020-01-04", "CP02"), pool).materialize(
-        []
-    )[1]
-    changes = evidence_changes(memory, later)
-    assert changes["revised"] == [
-        {
-            "evidence": memory["evidence"][0]["evidence"],
-            "prior_versions": [memory["evidence"][0]["version"]],
-            "versions": [later["evidence"][0]["version"]],
-        }
-    ]
+    assert support["acquisition_to_use_seconds"] == [{"clock_index": 0, "min": 79799, "max": 79860}]
+    assert [entry["excerpts"] for entry in memory["evidence"]] == [[{"field": "原文", "text": known}]]
+    assert state["assertions"][4]["reason"] == "DEEP-B08: exact quote missing"
+    assert pool.sources["S1"].availability.status == "UNKNOWN"
 
     scoped, _ = scope.materialize(
-        [
-            assertion(quote("S1", "动脉A相邻180°。\n未见肝内病灶。"), AVAILABLE, use),
-            assertion("E1", AVAILABLE, use, shared_finding="动脉A"),
-        ],
+        [assertion("E999", AVAILABLE, use), assertion("E1", AVAILABLE, use)],
         allowed_target_refs={"E1"},
     )
     assert scoped["assertions"][0]["reason"] == "ASSERTION_OUTSIDE_SCOPED_REVIEW"
-    assert scoped["assertions"][1]["application"] == "APPLIED"
+    assert scoped["assertions"][1]["application"] == "SUPPORTED_BY_VISIBLE_WITNESS"
     negative, _ = scope.materialize([assertion("E1", UNAVAILABLE, "S2")])
-    assert (
-        negative["assertions"][0]["reason"]
-        == "UNAVAILABLE_OVERRIDE_REQUIRES_QUOTED_BASIS"
-    )
-
-    # Same calendar day, different CP: the next decision's use is not a witness here.
-    earlier = CheckpointVisibility(checkpoint("2020-01-02", "CP00"), pool)
-    pre, _ = earlier.materialize([assertion("E1", AVAILABLE, use)])
-    assert pre["assertions"][0]["reason"] == "NO_TIMELY_CROSS_SOURCE_QUOTATION"
-    assert pool.sources["S1"].availability.status == "UNKNOWN"
+    assert negative["assertions"][0]["reason"] == "UNAVAILABLE_OVERRIDE_REQUIRES_QUOTED_BASIS"
 
 
 def test_ev002_early_original_results_future_acquisition_and_unknown_boundary():
@@ -260,7 +219,7 @@ def test_ev002_early_original_results_future_acquisition_and_unknown_boundary():
     assert state["assertions"][0]["application"] == "CONFIRMED"
     assert state["assertions"][1]["reason"] == "ACQUISITION_AFTER_CP"
     assert state["unavailable"][0]["source_handle"] == "S2"
-    assert state["unresolved"][0]["source_handle"] == "S3"
+    assert state["unavailable"][1]["source_handle"] == "S3"
     assert len(memory["evidence"]) == 1
     assert {row["text"] for row in memory["evidence"][0]["excerpts"]} == {
         "98",
@@ -398,13 +357,11 @@ def test_ev004_late_result_respects_acquisition_time_and_agent_exam_judgment():
         ]
     )
     assert state["assertions"][0]["reason"] == "NO_TIMELY_CROSS_SOURCE_QUOTATION"
-    assert state["assertions"][1]["application"] == "APPLIED"
-    assert state["assertions"][1]["basis"] == "AGENT_ADJUDICATED_EARLY_RESULT_PROXY"
-    assert state["assertions"][1]["semantic_judgment"]["shared_finding"] is None
-    assert any(
-        e["excerpts"] == [{"field": "original_findings", "text": "动脉A相邻180°。"}]
-        for e in memory["evidence"]
-    )
+    assert state["assertions"][1]["application"] == "SUPPORTED_BY_VISIBLE_WITNESS"
+    assert state["assertions"][1]["basis"] == "EARLIER_ORIGINAL_WITNESS"
+    assert state["assertions"][1]["released_witnesses"][0]["source_handle"] == "S3"
+    assert "贴近病灶" in json.dumps(memory, ensure_ascii=False)
+    assert "180°" not in json.dumps(memory, ensure_ascii=False)
 
 
 def test_ev005_mixed_note_projects_prior_management_and_a_paired_current_clause():
@@ -499,8 +456,8 @@ def test_ev009_failed_narrative_review_keeps_default_evidence_out_of_episode(tmp
 
 
 def test_ev010_fixed_predecessor_is_in_agent_and_materialization_scope(tmp_path, monkeypatch):
-    prior = record("late", "临床文书 · 合成", "术中探查见结节。后续发生感染。",
-                   clock("CREATED", "2020-01-05 10:00:00"))
+    prior = record("late", "临床文书 · 合成", "较早探查见结节。2020-01-05 术后发生感染。",
+                   clock("CREATED", "2020-01-02 10:00:00"))
     unrelated = record("other", "临床文书 · 合成", "另外一份文书。",
                        clock("CREATED", "2020-01-05 13:00:00"))
     pool = pool_of(prior, unrelated)
@@ -515,7 +472,8 @@ def test_ev010_fixed_predecessor_is_in_agent_and_materialization_scope(tmp_path,
         return {"operation": "SELECT_SOURCE", "source_handle": handle, "reason": "已发生事实",
                 "release": [{"quote": text, "reason": "前置活动"}], "withhold": []}
 
-    accepted = selection("S1", "术中探查见结节。")
+    accepted = {**selection("S1", "较早探查见结节。"),
+                "withhold": [{"quote": "2020-01-05 术后发生感染。", "reason": "后续临床事实"}]}
     previous, _ = CheckpointVisibility(checkpoints["CP01"], pool).materialize(
         [accepted], required_selection_handles=["S1"],
     )
@@ -526,7 +484,7 @@ def test_ev010_fixed_predecessor_is_in_agent_and_materialization_scope(tmp_path,
                                               prior_review=prior_review)
         assert payload["review_tasks"]["supplemental_narrative_sources"] == ["S1"]
         assert payload["sources"][0]["text"] == prior.text
-        return [accepted, selection("S2", unrelated.text)], {}
+        return [], {}
 
     monkeypatch.setattr(visibility_live, "run_agent", run_agent)
     scope = ObservationScope.parse({"observation_id": "test", "start": "2020-01-01", "end": "2020-01-04"})
@@ -535,9 +493,8 @@ def test_ev010_fixed_predecessor_is_in_agent_and_materialization_scope(tmp_path,
     state = json.loads((tmp_path / "research/CP02/evidence-state.json").read_text())
     memory = json.loads((tmp_path / "memory/CP02.json").read_text())
     assert state["agent"]["predecessor_checkpoint_id"] == previous["checkpoint_id"]
-    assert state["assertions"][0]["application"] == "APPLIED"
-    assert state["assertions"][1]["reason"] == "SOURCE_OUTSIDE_SELECTION_SCOPE"
-    assert [entry["excerpts"] for entry in memory["evidence"]] == [[{"field": "原文", "text": "术中探查见结节。"}]]
+    assert state["assertions"] == []
+    assert [entry["excerpts"] for entry in memory["evidence"]] == [[{"field": "原文", "text": "较早探查见结节。"}]]
 
 
 @pytest.mark.parametrize("control", [
@@ -588,7 +545,7 @@ def test_ev011_boundary_report_selection_requires_a_bound_report_trigger(tmp_pat
     monkeypatch.setattr(visibility_live, "run_agent", run_agent)
     visibility_live.run_case(archive, ["CP01"], tmp_path, transport=object())
     state = json.loads((tmp_path / "research/CP01/evidence-state.json").read_text())
-    accepted, refused = state["assertions"]
+    accepted, refused = sorted(state["assertions"], key=lambda row: row["assertion"]["source_handle"])
     assert refused["reason"] == "SOURCE_OUTSIDE_SELECTION_SCOPE"
     if expected:
         assert accepted["basis"] == "AGENT_ADJUDICATED_BOUNDARY_REPORT_SELECTION"
@@ -650,7 +607,7 @@ def test_ev013_visibility_final_preserves_review_and_source_guards(tmp_path, sha
         assert [item["excerpts"] for item in memory["evidence"]] == [[{"field": "原文", "text": quote_text}]]
     else:
         assert transport.calls == 2
-        assert state["agent"]["status"] == "FAILED_REVIEW_CANDIDATES_HELD"
+        assert state["agent"]["status"] == "UNSAFE_VISIBILITY_RESULT"
         assert not memory_path.exists()
 
 
@@ -945,6 +902,21 @@ def test_ev_future_plan_marker_does_not_release_adjacent_future_outcome():
     assert not evidence_visibility.projection_safe(text, cp)
 
 
+def test_ess_time_003_dotted_dates_bound_default_narrative_excerpts():
+    earlier = "2020.01.02 08:00 记录了入院时查体。"
+    later = "2020.01.02 15:00 确认了新的体征。"
+    plan = "拟于2020.01.03 09:00复查。"
+    pool = pool_of(record(
+        "note", "临床文书 · 合成", "\n".join((earlier, later, plan)),
+        clock("CREATED", "2020-01-02 09:01:00"),
+    ))
+    initial, _ = CheckpointVisibility(checkpoint("2020-01-02T11:00"), pool).materialize_memory({})
+    assert [x["text"] for x in initial["evidence"][0]["excerpts"]] == [earlier, plan]
+
+    following, _ = CheckpointVisibility(checkpoint("2020-01-02T16:00"), pool).materialize_memory({})
+    assert [x["text"] for x in following["evidence"][0]["excerpts"]] == [earlier, later, plan]
+
+
 def test_ev007_binding_repairs_nested_assertion_and_preserves_exact_projection():
     body = "[original_findings]\n合成部位邻近动脉。\n[original_impression]\n性质待定。"
     witness = "阅片后记录了合成部位和可能的相邻结构。"
@@ -961,7 +933,7 @@ def test_ev007_binding_repairs_nested_assertion_and_preserves_exact_projection()
     )
     scope = CheckpointVisibility(checkpoint("2020-01-03"), pool)
     canonical = {
-        **assertion(quote("S1", body), AVAILABLE, quote("S2", witness)),
+        **assertion(quote("S1", "合成部位邻近动脉。"), AVAILABLE, quote("S2", witness)),
         "note": "仅供审计的说明。",
     }
     action = {
@@ -982,16 +954,9 @@ def test_ev007_binding_repairs_nested_assertion_and_preserves_exact_projection()
         "from": "evidence",
         "moved_fields": ["operation", "reason", "supported_by"],
     }
-    assert receipt["application"] == "APPLIED"
+    assert receipt["application"] == "SUPPORTED_BY_VISIBLE_WITNESS"
     assert memory == scope.materialize([canonical])[1]
-    [report] = [
-        row for row in memory["evidence"] if row["evidence"] == pool.evidence_ids["S1"]
-    ]
-    assert report["excerpts"] == [
-        {"field": "original_findings", "text": "合成部位邻近动脉。"},
-        {"field": "original_impression", "text": "性质待定。"},
-    ]
-    assert canonical["note"] not in json.dumps(memory, ensure_ascii=False)
+    assert [entry["excerpts"] for entry in memory["evidence"]] == [[{"field": "原文", "text": witness}]]
 
 
 def test_ev007_conflicting_and_incomplete_nesting_only_rejects_affected_assertions():
@@ -1035,18 +1000,17 @@ def test_ev008_recovers_report_when_only_reason_is_nested():
         record("witness", "临床文书 · 合成", witness, clock("CREATED", "2020-01-01 11:00:00")),
     )
     scope = CheckpointVisibility(checkpoint("2020-01-03"), pool)
-    regular = assertion(quote("S1", raw), AVAILABLE, quote("S2", witness))
+    regular = assertion(quote("S1", "合成部位邻近动脉。"), AVAILABLE, quote("S2", witness))
     mixed = {**regular, "evidence": {**regular["evidence"], "reason": regular["reason"]}}
     del mixed["reason"]
     conflict = {**mixed, "reason": "第二份解释"}
     state, memory = scope.materialize([mixed, conflict])
     moved, rejected = state["assertions"]
     assert moved["assertion"] == mixed and moved["normalized_assertion"] == regular
-    assert moved["normalization"]["issue_id"] == "EV-008" and moved["application"] == "APPLIED"
+    assert moved["normalization"]["issue_id"] == "EV-008" and moved["application"] == "SUPPORTED_BY_VISIBLE_WITNESS"
     assert rejected["reason"] == "AMBIGUOUS_NESTED_ASSERTION_FIELDS"
     assert memory == scope.materialize([regular])[1]
-    report = next(item for item in memory["evidence"] if item["evidence"] == pool.evidence_ids["S1"])
-    assert [item["text"] for item in report["excerpts"]] == ["合成部位邻近动脉。", "性质待定。"]
+    assert [entry["excerpts"] for entry in memory["evidence"]] == [[{"field": "原文", "text": witness}]]
 
 
 def test_ess_time_001_conservative_clocks_and_the_bound_report_trigger():
@@ -1067,60 +1031,121 @@ def test_ess_time_001_conservative_clocks_and_the_bound_report_trigger():
     trigger = sources.resolve(quote("S1", "关键发现甲")).anchor
     cp = checkpoint("2020-01-02T10:00", anchor_type="PRECEDING_EVIDENCE",
                     boundary_status="DISTINCT", time_support=("S1",), trigger_spans={"S1": [trigger]})
-    visibility = CheckpointVisibility(cp, sources, decision_pool=True)
+    visibility = CheckpointVisibility(cp, sources)
     state, memory = visibility.materialize([
-        assertion(quote("S3", "晚报告结果"), AVAILABLE),
-        {"operation": "SELECT_SOURCE", "source_handle": "S5", "use_default": True, "reason": "回顾"},
-    ])
-    assert visibility.delayed_report_candidates() == visibility.report_anchor_selection_handles() == []
-    assert [row["reason"] for row in state["assertions"]] == [
-        "DECISION_POOL_SOURCE_SELECTION_ONLY", "SOURCE_OUTSIDE_SELECTION_SCOPE",
-    ]
-    assert visibility.defaults["S1"].reason == "BOUND_REPORT_ISSUANCE_AT_CP"
-    assert visibility.defaults["S2"].status == visibility.defaults["S4"].status == UNRESOLVED
-    assert visibility.defaults["S3"].reason == "REPORT_FORMED_AFTER_CP"
+        assertion(quote("S3", "晚报告结果"), AVAILABLE, quote("S2", "同分钟另一个结果")),
+        {"operation": "SELECT_SOURCE", "source_handle": "S1", "reason": "与当前复评直接绑定",
+         "release": [{"quote": "关键发现甲", "reason": "报告形成时可用"}]},
+    ], required_selection_handles=visibility.report_anchor_selection_handles())
+    assert visibility.report_anchor_selection_handles() == ["S1"]
+    assert set(visibility.delayed_report_candidates()) == {"S1", "S2", "S3", "S4"}
+    assert state["assertions"][0]["application"] == "UNRESOLVED"
+    assert visibility.defaults["S1"].status == visibility.defaults["S2"].status == UNRESOLVED
+    assert visibility.defaults["S4"].status == UNRESOLVED
+    assert visibility.defaults["S3"].reason == "REPORT_AFTER_CP_FINDING_AVAILABILITY_UNKNOWN"
     assert visibility.defaults["S5"].reason == "NARRATIVE_FORMED_AFTER_CP"
     assert visibility.defaults["S6"].status == UNRESOLVED
-    assert [entry["excerpts"] for entry in memory["evidence"]] == [
-        [{"field": "original_impression", "text": "关键发现甲"}],
-    ]
+    assert [entry["excerpts"] for entry in memory["evidence"]] == [[{"field": "原文", "text": "关键发现甲"}]]
 
-    later = CheckpointVisibility(checkpoint("2020-01-03"), sources, decision_pool=True)
-    _, current = later.materialize([
-        {"operation": "SELECT_SOURCE", "source_handle": "S5", "use_default": True, "reason": "已形成的病史"},
-    ])
+    _, current = CheckpointVisibility(checkpoint("2020-01-03"), sources).materialize([])
     assert "较早正文所述病史。" in json.dumps(current, ensure_ascii=False)
     assert "报告时钟未知的结果" not in json.dumps(current, ensure_ascii=False)
 
 
-@pytest.mark.parametrize("kind, recorded", [
-    ("主治医师查房记录", "2020-01-02T09:57:00"),
-    ("转出记录", "2020-01-01T15:00:00"),
-    ("术前讨论", "2020-01-01T15:00:00"),
-])
-def test_ess_leak_002_mixed_document_cannot_clear_the_whole_source(kind, recorded):
+@pytest.mark.parametrize("kind", ["主治医师查房记录", "转出记录", "术前讨论", "术前小结"])
+def test_ess_leak_002_masks_current_plan_and_filters_only_two_document_types(kind):
     fact = "患者已表达顾虑。"
     answer = "若家属同意，拟行方案甲。"
+    historical = "既往检查提示合成发现。"
     pool = pool_of(
-        record("mixed", f"临床文书 · {kind}", fact + "\n" + answer, clock("CREATED", recorded)),
-        record("note", "临床文书 · 综合", "既往检查提示合成发现。",
-               clock("CREATED", "2020-01-01T14:00:00")),
+        record("mixed", f"临床文书 · {kind}", fact + "\n" + answer, clock("CREATED", "2020-01-02T09:57:00")),
+        record("note", "临床文书 · 综合", historical, clock("CREATED", "2020-01-01T14:00:00")),
     )
-    scope = CheckpointVisibility(checkpoint("2020-01-02T10:00"), pool, decision_pool=True)
-    whole = {"operation": "SELECT_SOURCE", "source_handle": "S1", "use_default": True,
-             "reason": "时间早于截止。"}
-    implicit = {**whole, "source_handle": "S2"}
-    state, memory = scope.materialize([whole, implicit])
-    assert state["assertions"][0]["reason"] == "MIXED_DOCUMENT_REQUIRES_EXCERPT_SELECTION"
-    assert "既往检查提示合成发现" in json.dumps(memory, ensure_ascii=False)
-    assert answer not in json.dumps(memory, ensure_ascii=False)
+    scope = CheckpointVisibility(checkpoint("2020-01-02T10:00"), pool)
+    mask = {"operation": "SELECT_SOURCE", "source_handle": "S1", "use_default": True,
+            "withhold": [{"quote": answer, "reason": "本次目标答复"}], "reason": "分开事实和判断"}
+    state, memory = scope.materialize([mask], required_selection_handles=["S1"] if not scope.excluded_documents else [])
+    wire = json.dumps(memory, ensure_ascii=False)
+    assert (fact in wire) == (kind in {"主治医师查房记录", "转出记录"})
+    assert historical in wire and answer not in wire
+    assert state["assertions"][0]["application"] == ("UNRESOLVED" if scope.excluded_documents else "APPLIED")
 
-    state, memory = scope.materialize([
-        {"operation": "SELECT_SOURCE", "source_handle": "S1", "reason": "独有患者偏好。",
-         "release": [{"quote": fact, "reason": "该患者已表达的顾虑。"}]},
-        implicit,
-    ])
-    assert state["assertions"][0]["application"] == "APPLIED"
-    excerpts = json.dumps(memory, ensure_ascii=False)
-    assert fact in excerpts
-    assert answer not in excerpts
+
+@pytest.mark.parametrize(("scenario", "support_type", "acquired", "earlier_has_finding"), [
+    ("T1", "临床文书 · 查房记录", "2020-01-01T09:00:00", True),
+    ("T2", "临床文书 · 病程记录", "2020-01-01T09:00:00", False),
+    ("T3", "临床文书 · 病程记录", "2020-01-04T09:00:00", False),
+    ("T4", "影像 · MRI", "2020-01-01T09:00:00", True),
+    ("T5", "临床文书 · 病程记录", "2020-01-01T09:00:00", True),
+    ("T6", "临床文书 · 病程记录", "2020-01-01T09:00:00", True),
+    ("T7", "临床文书 · 术前小结", "2020-01-01T09:00:00", True),
+])
+def test_track_a_late_result_preserves_only_earlier_available_original(
+    scenario, support_type, acquired, earlier_has_finding,
+):
+    original = "肿块邻近动脉。"
+    later_only = "动脉接触范围160°，另见肝病灶。"
+    earlier = original if earlier_has_finding else "已完成增强检查，报告待回。"
+    if support_type.startswith("影像"):
+        body = "[original_findings]\n" + earlier
+        clocks = (clock("EXAMINED", acquired), clock("REPORTED", "2020-01-01T12:00:00"))
+    else:
+        body = earlier
+        clocks = (clock("CREATED", "2020-01-01T12:00:00"),)
+    report_text = "[original_impression]\n" + original + later_only
+    pool = pool_of(
+        record("prior", support_type, body, *clocks),
+        record("formal", "影像 · CT", report_text, clock("EXAMINED", acquired),
+               clock("REPORTED", "2020-01-04T10:00:00")),
+    )
+    cp = CheckpointVisibility(checkpoint("2020-01-02T10:00:00"), pool)
+    assertions = [
+        assertion(quote("S2", original if scenario != "T5" else later_only),
+                  AVAILABLE, quote("S1", earlier), shared_finding=original),
+    ] if earlier_has_finding else []
+    state, memory = cp.materialize(assertions)
+    wire = json.dumps(memory, ensure_ascii=False)
+    assert cp.delayed_report_candidates() == ([] if scenario == "T3" else ["S2"])
+    assert later_only not in wire and pool.evidence_ids["S2"] not in wire
+    assert (original in wire) == (earlier_has_finding and scenario != "T7")
+    if scenario == "T7":
+        assert state["assertions"][0]["application"] == "UNRESOLVED"
+    elif assertions:
+        assert state["assertions"][0]["released_witnesses"][0]["source_handle"] == "S1"
+    if scenario == "T6":
+        _, later = CheckpointVisibility(checkpoint("2020-01-05T10:00:00", "CP02"), pool).materialize(
+            [], previous_state=state,
+        )
+        assert {entry["evidence"] for entry in later["evidence"]} == set(pool.evidence_ids.values())
+        assert later_only in json.dumps(later, ensure_ascii=False)
+
+
+def test_track_a_bound_late_entry_releases_only_prior_clause_and_keeps_it_in_history():
+    examined = "查房先核对了既往上腹部症状。"
+    fact = "复核既有影像见血管受累。"
+    decision = "本次决定改行观察。"
+    other = "次日复核有额外发现。"
+    note = record("note", "临床文书 · 查房记录", examined + fact + decision + other,
+                  clock("DOCUMENTED_IN_BODY", "2020-01-02T09:00:00", "MINUTE"),
+                  clock("CREATED", "2020-01-03T12:00:00"))
+    pool = pool_of(note)
+    bound = pool.resolve(quote("S1", fact + decision)).anchor
+    cp = checkpoint("2020-01-02T09:00", anchor_type="CONTEMPORANEOUS_DOCUMENT",
+                    time_support=("S1",), trigger_spans={"S1": [bound]})
+    choice = {"operation": "SELECT_SOURCE", "source_handle": "S1", "reason": "临床用证先于决定",
+              "release": [{"quote": examined, "reason": "查房先核实的症状"},
+                          {"quote": fact, "reason": "前置阅片"},
+                          {"quote": other, "reason": "故意加入后续发现"}],
+              "withhold": [{"quote": decision, "reason": "当前答案"}]}
+    scoped = CheckpointVisibility(cp, pool)
+    state, memory = scoped.materialize([choice], required_selection_handles=["S1"])
+    text = json.dumps(memory, ensure_ascii=False)
+    assert examined in text and fact in text and decision not in text and other not in text
+    assert state["assertions"][0]["application"] == "PARTIAL"
+    assert not state["unavailable"][0:1] or all(not row.get("memory_ranges") for row in state["unavailable"])
+    _, ordinary = CheckpointVisibility(checkpoint("2020-01-02T09:00"), pool).materialize(
+        [choice], required_selection_handles=["S1"],
+    )
+    assert not ordinary["evidence"]
+    _, later = CheckpointVisibility(checkpoint("2020-01-02T10:00", "CP02"), pool).materialize([], previous_state=state)
+    assert later["evidence"] == memory["evidence"]

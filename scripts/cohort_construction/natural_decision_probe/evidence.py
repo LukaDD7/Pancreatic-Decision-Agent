@@ -14,10 +14,15 @@ from pancreatic_agent.episode_construction.episode_materialization import (
     ObservationScope,
     episode_candidates,
     evidence_changes,
+    visibility_predecessor,
 )
 from pancreatic_agent.episode_construction.evidence_visibility import (
     CLINICAL_STATUS,
+    DECISION_EXCLUSION,
+    POLICY_VERSION,
+    REVIEW_FAILED,
     clock_window,
+    decision_excluded_handles,
     subtract_ranges,
 )
 from pancreatic_agent.episode_construction.live import (
@@ -293,7 +298,14 @@ def load_episode(
         raise NeedsReview("PUBLISHED_ORDER_OR_SCOPE_MISMATCH")
     parents = {}
     for index, cp in enumerate(order):
-        parent = rows[cp].get("predecessor_cp") if semantic else order[index - 1] if index else None
+        if semantic:
+            parent = rows[cp]["predecessor_cp"]
+            if "visibility_predecessor_cp" in rows[cp]:
+                parent = rows[cp]["visibility_predecessor_cp"]
+                if parent != visibility_predecessor(rows, cp, parents):
+                    raise NeedsReview(f"PUBLISHED_PREDECESSOR_MISMATCH: {cp}")
+        else:
+            parent = order[index - 1] if index else None
         if parent is not None and parent not in parents:
             raise NeedsReview(f"PUBLISHED_PREDECESSOR_MISMATCH: {cp}")
         parents[cp] = parent
@@ -320,7 +332,9 @@ def load_episode(
         signature = manifest["archive_file_sha256"], manifest["patient_alias"]
         if archive_binding is None:
             if semantic:
-                archive = Archive(construction, expected_hashes=signature[0])
+                archive = Archive(
+                    construction, expected_hashes=signature[0], archived_policy=manifest["policy_version"],
+                )
                 if (archive.construction_version != version or archive.hashes != signature[0]
                         or archive.alias != signature[1]):
                     raise NeedsReview("RUN_CONSTRUCTION_BINDING_MISMATCH")
@@ -328,9 +342,12 @@ def load_episode(
                 sources, delivery_hash = archive.pool.sources, archive.ingress["delivery_file_sha256"]
             else:
                 sources, delivery_hash, items = _archive(construction, manifest)
+            active_policy = manifest["policy_version"]
+            excluded_sources = decision_excluded_handles(sources)
             archive_binding = signature
         if (
-            signature != archive_binding
+            manifest["policy_version"] != active_policy
+            or signature != archive_binding
             or manifest["clinical_status"] != episode["clinical_status"]
             or manifest["observation_scope"] != episode["observation_scope"]
             or cp not in manifest["checkpoints"]
@@ -373,6 +390,8 @@ def load_episode(
             raise NeedsReview(f"CHECKPOINT_PACKAGE_OR_TIME_MISMATCH: {cp}")
         previous_end = end.start
         documents = _documents(memory, state, sources)
+        if any(h in excluded_sources for doc in documents.values() for h, _, _ in doc.sources):
+            raise NeedsReview(DECISION_EXCLUSION)
         question = None
         if semantic or verify_continuity:
             predecessor = snapshots.get(parents[cp])
@@ -535,19 +554,24 @@ def compare(before, after, rulings=(), *, retain_history=False):
     return events, increments
 
 
-def check_historical_access(snapshots):
-    """Reject a verified hard restriction that intersects any previously released source."""
+def historical_restriction(snapshots, *, explicit=False):
+    """Locate the first released passage affected by a source-bound restriction."""
     released = defaultdict(list)
+    restrictions = {
+        "SOURCE_NOT_AUTHORIZED", "ACQUISITION_AFTER_CP", "IDENTICAL_COPY_RESTRICTED", DECISION_EXCLUSION,
+    }
     earliest = None
-    hard_restrictions = {"SOURCE_NOT_AUTHORIZED", "ACQUISITION_AFTER_CP", "IDENTICAL_COPY_RESTRICTED"}
     for position, snapshot in enumerate(snapshots):
         if snapshot.visibility is not None:
             state = snapshot.visibility
             if state["checkpoint_id"] != snapshot.receipt["checkpoint_id"]:
                 raise NeedsReview("REVOCATION_STATE_NOT_BOUND")
             for entry in state["unavailable"] + state["unresolved"]:
-                handle = entry["source_handle"]
-                if entry["reason"] not in hard_restrictions or handle not in released:
+                handle, reason = entry["source_handle"], entry["reason"]
+                genuine = reason in restrictions or explicit and (
+                    reason == REVIEW_FAILED or reason == "AGENT_ASSERTION" and entry in state["unavailable"]
+                )
+                if not genuine or handle not in released:
                     continue
                 anchor = entry.get("anchor")
                 for first, doc in released[handle]:
@@ -557,14 +581,20 @@ def check_historical_access(snapshots):
                         for h, sid, version in doc.sources
                     ):
                         if earliest is None or first < earliest[0]:
-                            earliest = first, handle, snapshot.cp
+                            earliest = first, handle, position
                         break
         for doc in snapshot.documents.values():
             for handle, _, _ in doc.sources:
                 released[handle].append((position, doc))
-    if earliest is not None:
-        first, handle, detected_at = earliest
-        raise NeedsReview(f"REPAIR_VISIBILITY_FROM: {snapshots[first].cp} ({handle}, {detected_at})")
+    return earliest
+
+
+def check_historical_access(snapshots):
+    """Fail if a previously released original overlaps an active restriction."""
+    explicit = any(item.receipt.get("visibility_version") == POLICY_VERSION for item in snapshots)
+    if conflict := historical_restriction(snapshots, explicit=explicit):
+        first, handle, detected_at = conflict
+        raise NeedsReview(f"REPAIR_VISIBILITY_FROM: {snapshots[first].cp} ({handle}, {snapshots[detected_at].cp})")
 
 
 def narrower_projection_resets(snapshots, states):
