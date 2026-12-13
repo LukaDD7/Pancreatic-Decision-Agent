@@ -1,0 +1,2 @@
+依据回放证据核对通用策略声称的适用条件、预期行为和可能退化。先只根据各时点许可证据判断适用性，之后观察两次固定重复中同一患者的 Frozen 及新策略 State 和 Decision。既有行为、出现预期行为、未出现、不适用、潜在退化、无法确定可以同时出现在不同 CP 或重复。说明具体行为、相关条件、保留的合理行为及不确定性，避免仅凭 Mode 或篇幅变化判断机制。核对较早时点时使用其合法可见资料。引用 <CP>/<证据段号>，按实际 CP 和重复记录。
+{"findings":[{"checkpoint":"...","repeat":1,"status":"BASELINE_ALREADY | EXPECTED_OBSERVED | EXPECTED_ABSENT | NOT_APPLICABLE | POTENTIAL_REGRESSION | INDETERMINATE","reason":"...","preserved_behavior":"...","evidence_refs":["..."]}]}

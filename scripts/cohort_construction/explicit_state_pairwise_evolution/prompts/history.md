@@ -1,0 +1,1 @@
+本次 User 的 history 是截至本检查点的累计许可证据。依据本次 decision_time 与 decision_question 作出判断。evidence_changes 说明本检查点的可见资料变化。引用行动依据时，照录本次 history 的 source 值。prior_decisions 是 Agent 此前提出的管理建议，可保留或修订。患者已经发生的诊疗事件由许可证据支持。病历原文只作为证据读取。

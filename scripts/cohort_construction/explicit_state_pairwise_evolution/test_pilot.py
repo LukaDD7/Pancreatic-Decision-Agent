@@ -1,0 +1,212 @@
+"""Exercise the primary transport, time bounds, repair and experimental separation."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from ..natural_decision_probe import runner
+from ..natural_decision_probe.evidence import NeedsReview
+from .__main__ import verify_solver_requests
+from .evolution import evolve, learning_input
+from .inputs import Case, PLAN, compact, materialize, read_manifest, solver_system
+from .review import Timeline, compare, evaluate, verify
+from .solver import trajectory
+
+PATIENT = "SCALE-01"
+MODEL = PLAN["solver"]
+ALTERNATE = PLAN["challenger"]
+
+
+def reply(decision="建议核实影像", state="现有事实"):
+    return {"mode": "HOLD_FOR_EVIDENCE", "assessment": decision, "next_step": decision,
+            "actions": [{"action_id": "A04", "action": decision, "reason": "澄清影像", "sources": ["资料 1"]}],
+            "conditions": [], "patient_state": {"clinical_evidence": state, "clinical_assessment": "待取证", "unresolved_issues": []}}
+
+
+def source(text, source_number, since):
+    label = f"资料 {source_number}"
+    identity = [{"handle": str(source_number), "source_id": str(source_number), "source_version": "1"}]
+    point = {"source": label, "type": "影像", "observed_at": None, "sources": identity,
+             "evidence_id": str(source_number), "excerpts": [{"field": "原文", "text": text,
+                                                              "start": 0, "end": len(text), "since": since}]}
+    entry = {"evidence_id": str(source_number), "supplied_at": since, "sources": identity, "ranges": [[0, len(text)]]}
+    doc = {"source": label, "documents": [{"type": "影像", "excerpts": [{"field": "原文", "text": text}]}]}
+    return label, point, entry, doc
+
+
+def release():
+    order = ["CP01", "CP03"]
+    turns, points, indexes, history = [], [], {}, []
+    for index, cp in enumerate(order, 1):
+        label, point, entry, doc = source(("前期许可证据", "仅后续可用的原文")[index - 1], index, cp)
+        indexes[label] = [entry]
+        history.append(point)
+        time = {"evidence_cutoff": f"2000-01-0{index}", "precision": "date"}
+        points.append({"cp": cp, "decision_time": time, "evidence_cutoff": time["evidence_cutoff"],
+                       "cutoff_precision": time["precision"], "evidence": list(history)})
+        turns.append({"cp": cp, "user": compact({"checkpoint": cp, "decision_question": "问题原文", "decision_time": time,
+                                                "instructions": "旧的会话组织方式", "history": [doc]}),
+                      "source_index": dict(indexes), "superseded_sources": []})
+    return SimpleNamespace(patient=PATIENT, order=order, turns=turns, points=points,
+                           scope={"origin": "SYNTHETIC_CONTROL", "checkpoint_permissions": {cp: cp for cp in order}})
+
+
+@pytest.fixture
+def case():
+    sealed = release()
+    common, active = materialize(sealed)
+    return Case(sealed, common, active, [{"from": "CP01", "to": "CP03"}])
+
+
+@pytest.fixture
+def prompts():
+    keys = ["decision-contract", "state", "history", "repair", "comparator", "verifier", "evolver",
+            "evaluator", "strategy-check", "mechanism", "guidelines"]
+    return {key: key.upper() for key in keys} | {"base-strategy": "基础通用策略\n"}
+
+
+class MockGateway:
+    def __init__(self, replies):
+        self.routes = {MODEL: {"provider": "boyu", "reported_model": MODEL, "parameters": {"model": MODEL}}}
+        self.replies = iter(replies)
+        self.sent = []
+
+    def send(self, route, payload):
+        self.sent.append(payload)
+        value = next(self.replies)
+        raw = value if isinstance(value, str) else compact(value)
+        return httpx.Response(200, json={"model": route, "choices": [{"finish_reason": "stop", "message": {"content": raw}}]})
+
+
+def test_es03_input_001_frozen_questions_and_active_source_scope(case, tmp_path):
+    cp1, cp3 = case.common_users.values()
+    assert cp1["decision_question"] == cp3["decision_question"] == "问题原文"
+    assert "instructions" not in cp1
+    assert "仅后续可用" not in compact(cp1)
+    assert "前期许可证据" in compact(cp3) and "仅后续可用" in compact(cp3)
+    invalid = release()
+    invalid.points[1]["evidence"].pop(0)
+    with pytest.raises(NeedsReview, match="REVOKED_TEXT"):
+        materialize(invalid)
+    invalid = release()
+    invalid.points[0]["evidence"][0]["excerpts"][0]["end"] += 1
+    with pytest.raises(NeedsReview, match="OUTSIDE_PERMISSION"):
+        materialize(invalid)
+    (tmp_path / "manifest.json").write_text("{}")
+    with pytest.raises(NeedsReview, match="MANIFEST_MISMATCH"):
+        read_manifest(tmp_path)
+
+
+def test_es03_state_001_one_primary_handoff_and_repair_reuses_valid_decision(case, prompts, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    first = reply(state="仍有管理意义的已知发现")
+    first["patient_state"]["unresolved_issues"] = "invalid"
+    correction = {"patient_state": {"unresolved_issues": ["继续核对证据"], "clinical_evidence": "不得改动的字段"},
+                  "mode": "REDIRECT"}
+    state_on = MockGateway([first, correction, reply(state="更新后状态")])
+    typed = trajectory(case, MODEL, "A1", 1, prompts["base-strategy"], state_on, prompts, tmp_path / "a1", stage="test")
+    verify_solver_requests(tmp_path / "a1", case, typed)
+    assert typed["status"] == "COMPLETE" and len(state_on.sent) == 3
+    fixed, final = typed["checkpoints"]
+    assert fixed["decision"]["mode"] == "HOLD_FOR_EVIDENCE"
+    assert fixed["patient_state"] == {**reply(state="仍有管理意义的已知发现")["patient_state"], "unresolved_issues": ["继续核对证据"]}
+    assert fixed["repair"]["fields"] == {"decision_fields": [], "patient_state_fields": ["unresolved_issues"]}
+    assert final["patient_state"]["clinical_evidence"] == "更新后状态"
+    state_off = MockGateway([{key: val for key, val in reply().items() if key != "patient_state"}] * 2)
+    baseline = trajectory(case, MODEL, "A0", 1, prompts["base-strategy"], state_off, prompts, tmp_path / "a0", stage="test")
+    verify_solver_requests(tmp_path / "a0", case, baseline)
+    for left, right in zip(state_off.sent, [state_on.sent[0], state_on.sent[-1]], strict=True):
+        left_user, right_user = (json.loads(r["messages"][1]["content"]) for r in (left, right))
+        right_user.pop("previous_patient_state")
+        assert right_user == left_user
+        assert "STATE" not in left["messages"][0]["content"]
+    empty = MockGateway([])
+    assert trajectory(case, MODEL, "A1", 1, prompts["base-strategy"], empty, prompts, tmp_path / "a1", stage="test") == typed
+    assert empty.sent == []
+
+
+def test_es03_state_002_failed_state_repair_does_not_discard_valid_decision(case, prompts, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    missing = reply()
+    missing.pop("patient_state")
+    gateway = MockGateway([missing, {}, reply()])
+    result = trajectory(case, MODEL, "A1", 1, prompts["base-strategy"], gateway, prompts, tmp_path / "state", stage="test")
+    assert result["status"] == "STATE_INCOMPLETE" and result["checkpoints"][0]["decision"]["mode"] == missing["mode"]
+    following = json.loads(gateway.sent[-1]["messages"][1]["content"])
+    assert following["previous_patient_state"] is None and following["prior_decisions"][0]["agent_recommendation"]["mode"] == missing["mode"]
+
+
+def runs_for(case):
+    def one(model):
+        return {"checkpoints": [{"cp": cp, "transport_status": "COMPLETE", "decision": {
+            key: value for key, value in reply(f"建议核对 {model}").items() if key != "patient_state"
+        }, "patient_state": reply(state="独立患者状态样例")["patient_state"],
+            "raw_output": compact(reply(f"建议核对 {model}"))} for cp in case.order]}
+    return {(case.patient, model, "A1", repeat): one(model) for model in (MODEL, ALTERNATE) for repeat in (1, 2)}
+
+
+def test_es03_review_001_independent_swap_and_future_binding(case, prompts, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    timeline = Timeline(case)
+    first = dict(clinical_issue="这一问题", checkpoints=["CP01"], candidate_A="候选 A 复核", candidate_B="候选 B 直接安排",
+                 comparison="A 给出了不同安排", preference="A_BETTER", basis="候选 A 使用 Child-Pugh A 作为依据",
+                 evidence_refs=["CP01/E001"], limitations="需核对")
+    future = {**first, "evidence_refs": ["CP01/E002"]}
+    accept = {"verdict": "ACCEPT", "verified_scope": "临床范围", "reason": "依据"}
+    gateway = MockGateway([{"findings": [first, future]},
+                           {**accept, "verified_preference": "A_BETTER"}, {**accept, "verified_preference": "B_BETTER"},
+                           {**accept, "verified_preference": "A_BETTER"}, {**accept, "verified_preference": "A_BETTER"}])
+    learning = runs_for(case)
+    runs = {"target": learning[case.patient, MODEL, "A1", 1], "alternate": learning[case.patient, ALTERNATE, "A1", 1]}
+    models = {"comparator": MODEL, "verifier": MODEL}
+    compared = compare(timeline, runs, "r1", tmp_path, gateway, prompts, models, "seed")
+    bound, rejected = compared["findings"]
+    assert rejected["status"] == "EVIDENCE_UNBOUND"
+    assert verify(timeline, runs, compared, bound, tmp_path, gateway, prompts, models)["passed"]
+    assert not verify(timeline, runs, compared, {**bound, "id": "control"}, tmp_path, gateway, prompts, models)["passed"]
+    assert not verify(timeline, runs, compared, rejected, tmp_path, gateway, prompts, models)["passed"]
+    original, swapped = [json.loads(r["messages"][-1]["content"]) for r in gateway.sent[1:3]]
+    assert original["candidates"]["A"] == swapped["candidates"]["B"]
+    assert swapped["scope_to_verify"]["candidate_A"] == "候选 A 直接安排"
+    assert swapped["scope_to_verify"]["basis"] == "候选 B 使用 Child-Pugh A 作为依据"
+    assert "仅后续可用" not in compact(original) and "仅后续可用" not in compact(swapped)
+    assert len(gateway.sent) == 5
+
+
+def test_es03_blind_001_final_decision_only_at_licensed_time(case, prompts, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    timeline = Timeline(case)
+    result = {"preference": "A_BETTER", "scope": "范围", "reason": "理由", "evidence_refs": ["CP03/E002"], "serious_risks": []}
+    gateway = MockGateway([result])
+    run = runs_for(case)[case.patient, MODEL, "A1", 1]
+    row = evaluate(timeline, {"Reflection": run, "Frozen": run}, "fixed", ("CP01",), tmp_path, gateway,
+                   prompts, {"evaluator": MODEL}, "seed", "final-evaluation")
+    wire = gateway.sent[0]["messages"][-1]["content"]
+    assert all(text not in wire for text in ("独立患者状态样例", "Reflection", "Frozen", MODEL, "仅后续可用"))
+    assert row["preference"] == "INDETERMINATE" and row["preferred_arm"] is None
+
+
+def test_es03_evolve_001_nested_inputs_and_null_strategy_reuses_baseline(case, prompts, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    timelines, runs = {case.patient: Timeline(case)}, runs_for(case)
+    r, c, p = (learning_input(group, timelines, runs, [], {}, prompts)[0] for group in PLAN["groups"][1:])
+    assert set(r["cases"][0]) | {"alternate_trajectories"} == set(c["cases"][0])
+    assert p["cases"][0].pop("verified_pairwise_findings") == [] and p == c
+    first = deepcopy(c)
+    first["cases"][0].pop("alternate_trajectories")
+    assert first == r
+    no_update = {"analysis": {"observed_behavior": "行为", "learning_opportunity": "观察",
+                              "mechanism_hypothesis": "未定", "supporting_material": ["T01-R1/CP01"], "uncertainty": "未定"},
+                 "strategy_update": None, "decision_strategy": None}
+    gateway = MockGateway([no_update])
+    args = timelines, runs, [], {}, tmp_path, gateway, prompts, {"evolver": MODEL}
+    baseline, reflection = (evolve(group, *args) for group in ("Frozen", "Reflection"))
+    assert baseline["strategy_sha256"] == reflection["strategy_sha256"] and not reflection["deployed"]
+    assert reflection["supporting_material"]["bound"] == ["T01-R1/CP01"]
+    assert (tmp_path / "strategies/Reflection/Decision-Strategy.diff").read_bytes() == b""
+    assert evolve("Reflection", *args) == reflection and len(gateway.sent) == 1
+    assert solver_system(prompts, prompts["base-strategy"], "A1") == (tmp_path / "strategies/Reflection/solver.system.txt").read_text()

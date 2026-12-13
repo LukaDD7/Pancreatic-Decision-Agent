@@ -1,0 +1,32 @@
+{
+  "version": "0.3",
+  "base_commit": "81ea425f15f92502f655fb74376cadee052d703d",
+  "snapshot_sha256": "044c5d82dea2e6dc2c6348080a009ea4ea16a84999dd4f24ff45b7be4cc0281e",
+  "learning": {
+    "SCALE-01": ["kimi-k3.1-pro", 3],
+    "SCALE-05": ["deepseek-v4-pro-0813", 5],
+    "SCALE-09": ["kimi-k3.1-pro", 5]
+  },
+  "evaluation": {
+    "SCALE-06": ["deepseek-v4-pro-0813", 3],
+    "SCALE-08": ["deepseek-v4-pro-0813", 2],
+    "SCALE-10": ["kimi-k3.1-pro", 3]
+  },
+  "reserve": ["SCALE-03", "SCALE-04", "SCALE-07"],
+  "smoke_patient": "SCALE-09",
+  "solver": "deepseek-v4-pro-0813",
+  "challenger": "kimi-k3.1-pro",
+  "comparator": "z-ai/glm-5.3",
+  "verifier_preferred": "qwen3.8-max",
+  "verifier_fallback": "z-ai/glm-5.3",
+  "evolver": "deepseek-v4-pro-0813",
+  "evaluator": "z-ai/glm-5.3",
+  "strategy-check": "z-ai/glm-5.3",
+  "mechanism": "z-ai/glm-5.3",
+  "conditions": ["A0", "A1"],
+  "repeats": [1, 2],
+  "groups": ["Frozen", "Reflection", "Contrast", "Pairwise"],
+  "evaluation_pairs": [["Reflection", "Frozen"], ["Contrast", "Reflection"], ["Pairwise", "Contrast"], ["Pairwise", "Frozen"]],
+  "evaluation_unit": ["current checkpoint", "Track A reviewed material evidence-change interval"],
+  "strategy_proposals_per_update_group": 1
+}
