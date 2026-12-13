@@ -74,6 +74,20 @@
       ]
     },
     {
+      "id": "ESS-REPLY-001",
+      "problem": "A Construction tool continuation returned a one-element JSON array enclosing a complete tool_calls object. The Agent rejected the wrapper and had to ask the provider to restate the tool call after successive tool results.",
+      "first_observed_stage": "SCALE-09_qwen_Construction_tool_continuation",
+      "root_cause_layer": "agent_reply_envelope_after_provider_tool_message",
+      "real_counterexample": "The first Qwen SCALE-09 run recorded eight provider replies shaped as a singleton array containing a named read_source call; no final candidate was submitted before the run stopped.",
+      "implementation": "Normalize one tool-only envelope when every inner call names a registered tool and has object arguments. Retain the raw Gateway receipt and use the existing tool validation and permissions.",
+      "positive_control": "Construction executes the enclosed tool request, returns its verified source text, and reaches a normal final without a format retry.",
+      "negative_control": "Wrapped final, multiple envelopes, and unsupported tool names still require the standard format correction.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ess_reply_001_wrapped_construction_tool_reply_reaches_next_step",
+        "tests/episode_construction/test_development_live.py::test_ep12_discovery_003_other_arrays_require_valid_final"
+      ]
+    },
+    {
       "id": "EP12-INGRESS-001",
       "problem": "Independent consent forms and unrelated administrative consent documents entered the research source pool because no deterministic metadata filter existed before Discovery.",
       "first_observed_stage": "authorized_delivery_ingress",

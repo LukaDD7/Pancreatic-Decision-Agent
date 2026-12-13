@@ -293,6 +293,9 @@ def test_ep12_discovery_003_bare_tool_array_continues_discovery(development_cli)
 @pytest.mark.parametrize("raw", [
     "[]",
     json.dumps([DISCOVERY]),
+    '[{"final":{"items":[]}}]',
+    '[{"tool_calls":[{"name":"unknown","arguments":{}}]}]',
+    '[{"tool_calls":[{"name":"read_source","arguments":{}}]},{"text":"ambiguous"}]',
     '[{"name":"read_source","arguments":{}},{"name":"unknown","arguments":{}}]',
     '[{"name":"read_source","arguments":"{}"}]',
     '[{"name":"unknown","name":"read_source","arguments":{}}]',
@@ -307,6 +310,34 @@ def test_ep12_discovery_003_other_arrays_require_valid_final(development_cli, ra
     assert json.loads((root / "failure.json").read_text())["error"] == (
         "STAGE_NOT_COMPLETE:discovery:format_failed"
     )
+
+
+def test_ess_reply_001_wrapped_construction_tool_reply_reaches_next_step(development_cli):
+    run, _, _ = development_cli
+    list_sources = {"tool_calls": [{"name": "list_sources", "arguments": {"limit": 1}}]}
+    read_source = {"tool_calls": [{"name": "read_source", "arguments": {"source_handle": "S0001"}}]}
+    finish = {"final": {"items": [], "no_cp_reason": "Synthetic source S0001 contains no independent management decision."}}
+    raw = json.dumps([read_source])
+    root, adapter = run(
+        [
+            observation([DISCOVERY]),
+            ProviderObservation(status="SUCCESS", raw_content=json.dumps(list_sources)),
+            ProviderObservation(status="SUCCESS", raw_content=raw),
+            ProviderObservation(status="SUCCESS", raw_content=json.dumps(finish)),
+        ],
+        "--semantic-construction",
+    )
+    assert len(adapter.calls) == 4
+    assert adapter.calls[2].messages[-1].role == "tool"
+    assert adapter.calls[3].messages[-1].role == "tool"
+    assert BODY in adapter.calls[3].messages[-1].content
+    assert json.loads((root / "cp-construction-experiment.json").read_text())["final"] == finish["final"]
+    session, = (root / "harness/sessions").glob("cp-construction-experiment*.jsonl")
+    events = [json.loads(row) for row in session.read_text().splitlines()]
+    assert any(event.get("payload", {}).get("shape") == "singleton_tool_envelope" for event in events)
+    results = [json.loads(file.read_text()) for file in (root / "requests").glob("*.result.json")]
+    assert any(result["raw_content"] == raw and result["error_code"] == "PROVIDER_OUTPUT_NOT_OBJECT"
+               for result in results)
 
 
 @pytest.mark.parametrize("model, temperature, context, output_limit, discovery_temperature", [

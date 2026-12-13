@@ -426,7 +426,7 @@ class Agent:
         log, from a model that got the protocol right — so the next reader
         cannot tell whether the instruction is still needed.
         """
-        if shape in ("bare_call", "bare_tool_array", "wire_calls"):
+        if shape in ("bare_call", "bare_tool_array", "singleton_tool_envelope", "wire_calls"):
             self.session.append(S.POLICY_EVENT, dict(
                 kind="reply_normalized", shape=shape, repair=repair),
                 turn=turn, step=step)
@@ -598,6 +598,7 @@ def _read_reply(text, tools):
     * a bare ``{name, arguments}`` whose ``name`` is a registered tool — one call
       with no wrapper
     * a nonempty array of complete ``{name, arguments}`` calls to registered tools
+    * one array-wrapped ``{tool_calls: [...]}`` object with the same complete calls
 
     Everything else — ``{"skill": "discovery"}``, ``{"status": "ok"}``,
     ``{"thinking": "..."}``, or a reply with no usable field at all — is a
@@ -610,15 +611,19 @@ def _read_reply(text, tools):
         return None, "上一条回复不是可解析的 JSON 对象。", "unparseable"
 
     if isinstance(parsed, list):
-        if parsed and all(
+        calls, shape = parsed, "bare_tool_array"
+        if (len(parsed) == 1 and isinstance(parsed[0], dict) and set(parsed[0]) == {"tool_calls"}
+                and isinstance(parsed[0]["tool_calls"], list)):
+            calls, shape = parsed[0]["tool_calls"], "singleton_tool_envelope"
+        if calls and all(
             isinstance(call, dict)
             and set(call) == {"name", "arguments"}
             and isinstance(call["name"], str)
             and call["name"] in tools
             and isinstance(call["arguments"], dict)
-            for call in parsed
+            for call in calls
         ):
-            return dict(tool_calls=parsed), None, "bare_tool_array"
+            return dict(tool_calls=calls), None, shape
         return None, (
             "上一条回复是顶层数组。请按本阶段契约明确提交工具调用或 final 对象；"
             "如需提交结果，把数组放入 final 中相应的字段。"
