@@ -23,6 +23,7 @@ from .privacy import clean, identifiers, verify_export
 from .reporting import BASIS, PHENOMENA, distribution, optional, read_runs, save_text
 from .solver import Job
 from .v041 import OLD, OUTPUT
+from .v041_feedback import replay_rows
 from .v041_ingress import wrapper
 
 TITLE = "Track B v0.4.1 中文研究报告"
@@ -404,7 +405,7 @@ def clinical_item(item):
     return {key: item[key] for key in ("id", "raw", "value", "availability", "checkpoint_binding") if key in item}
 
 
-def archive_feedback(out, timelines, independent, claims, events, emit):
+def archive_feedback(out, old, timelines, independent, claims, events, emit):
     for patient, timeline in timelines.items():
         historical = []
         for row in claims:
@@ -449,11 +450,10 @@ def archive_feedback(out, timelines, independent, claims, events, emit):
     lock = optional(out / "feedback/historical-strategies.json", {})
     emit("05-旧版策略封存与实际反馈输入.json", {group: compact_strategy(row) for group, row in lock.items()})
     for patient, timeline in timelines.items():
-        replay = {(row["entry"]["group"], row["entry"]["scope"], row.get("repeat"), row["entry"]["cp"]): row
-                  for claim in claims if claim["patient"] == patient for row in claim["replay"]}
+        replay = [row for cp in timeline.order for row in replay_rows(old, patient, cp)]
         emit(f"06-旧版策略回放/{patient}.json", [
             {part: row[part] for part in ("entry", "repeat", "common_management", "actual", "missing") if part in row}
-            for row in replay.values()], patient)
+            for row in replay], patient)
 
 
 def write_report(out, old):
@@ -611,8 +611,16 @@ def write_report(out, old):
             row["actual_sources"] = source_book(timeline, row["cp"], refs)
         emit(f"09-D1真实配对反事实/{patient}.json", pairs, patient)
     anchor_cases = cohorts[0][1]
-    archive_feedback(out, {name: timelines[name] for name in anchor_cases}, independent, comparisons, events, emit)
+    archive_feedback(out, old, {name: timelines[name] for name in anchor_cases}, independent, comparisons, events, emit)
     count_by_status = Counter(review["verdict"]["classification"] for review in independent.values() if review.get("verdict"))
+    event_rows = []
+    for material in events:
+        event = material["original"]
+        key = "events/" + "/".join(str(event[field]) for field in ("patient", "model", "repeat", "arm", "cp", "id"))
+        reviewed = independent.get(key, {}).get("verdict") or {}
+        event_rows.append([event["patient"], event["cp"], event["model"], f"{event['arm']} r{event['repeat']}",
+                           PHENOMENA[event["phenomenon"]], CATEGORY.get(reviewed.get("classification"), "未评"),
+                           brief(reviewed.get("action_impact", ""), 150)])
     lines += ["## 旧反馈复判账", "",
               *table(["复判分类", "主张和事件合计"], [[CATEGORY[key], count_by_status[key]] for key in CATEGORY]),
               *table(["材料", "真实时点", "原双向", "确切提案回指", "遮蔽复判", "复判范围"], [
@@ -621,7 +629,7 @@ def write_report(out, old):
                    CATEGORY.get(claim_verdict(row).get("classification"), "未评"),
                    brief(claim_verdict(row).get("scope_limit", ""), 120)]
                   for row in comparisons
-              ])]
+              ]), "", *table(["病例", "时点", "模型", "候选", "原事件", "遮蔽复判", "复判所见行动影响"], event_rows)]
     index_rows = []
     for patient, row in inventory["patients"].items():
         folder = out / "expansion" / patient
@@ -648,9 +656,16 @@ def write_report(out, old):
         suites = list(ElementTree.parse(xml).getroot().iter("testsuite"))
         regression = "、".join(f"{title} {sum(int(s.attrib.get(key, '0')) for s in suites)}" for title, key in (
             ("测试", "tests"), ("失败", "failures"), ("错误", "errors"), ("跳过", "skipped")))
+    retries = sum(Path(row["attempt_path"]).name != "attempt-01" or "json-mode-retry" in Path(row["attempt_path"]).parts
+                  for row in all_attempts)
+    repairs = sum(any("repair" in part for part in Path(row["attempt_path"]).parts) for row in all_attempts)
+    failures = sum(row["status"] != "COMPLETE" for row in all_attempts)
+    lock = optional(out / "freeze/v041-deployment-lock.json", {})
     lines += ["## 回归与实际模型使用", "", f"{regression}。实际物理尝试 {len(all_attempts)} 次。"
+              f"其中重试 {retries} 次、定向修订请求 {repairs} 次、物理尝试未完成 {failures} 次。"
               "请求累计秒为各物理尝试耗时之和。网络重试、局部修订与主模型独立重复各自留痕。"
               "用量未知计数单列。", "", *attempts,
+              f"扩样执行版本 `{lock['commit']}`。" if lock else "扩样版本待锁定。", "",
               "讨论包包含脱敏后的真实节选和逐项理由。原始模型请求、回复与 SHA-256 定位保留在授权私有记录。", ""]
     emit(REPORT, "\n".join(lines))
     emit("00-阅读入口.md", "# Track B v0.4.1 讨论包\n\n"
