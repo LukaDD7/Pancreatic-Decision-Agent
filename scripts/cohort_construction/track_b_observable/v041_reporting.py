@@ -580,6 +580,8 @@ def write_report(out, old):
             if root == out and index.is_relative_to(out / "expansion"):
                 continue
             relative = index.relative_to(root.parent if root != out else root).parent.as_posix()
+            if relative == ".":
+                relative = "原两例"
             index_value = load(index)
             findings = []
             for seed in index_value["findings"]:
@@ -601,6 +603,10 @@ def write_report(out, old):
             lines += [f"{scope} 的跨模型账列 {len(findings)} 项，其中 "
                       f"{sum(row['verdict'] == 'VERIFIED' for row in findings)} 项通过双向核验。"
                       "发现数量按局部主张计。", ""]
+            if new:
+                assessed = [CATEGORY.get((row["independent"]["assessment"] or {}).get("classification"), "未评")
+                            for row in findings]
+                lines += [f"遮蔽复判分布为 {distribution(assessed)}。", ""]
     for patient, pairs in diagnostics(out, old).items():
         timeline = timelines[patient]
         for row in pairs:
