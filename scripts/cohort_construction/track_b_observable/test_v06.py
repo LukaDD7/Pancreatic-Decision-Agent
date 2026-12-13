@@ -388,6 +388,22 @@ def test_v06_longitudinal_grouping_uses_the_shared_validity_statuses(out, monkey
     assert index["patients"]["SCALE-05"]["items"] == 1
 
 
+def test_v06_route_lock_accepts_only_execution_commits_recorded_in_plan_history():
+    from .v06 import recorded_execution_commits
+
+    frozen = {
+        "execution_commit": "current",
+        "pre_grouping_fix_execution_commit": "pilot",
+        "version_amendments": [{
+            "previous_execution_commit": "older",
+            "verification_commit": "current",
+        }],
+    }
+
+    assert recorded_execution_commits(frozen) == {"current", "pilot", "older"}
+    assert "unrecorded" not in recorded_execution_commits(frozen)
+
+
 def test_v06_frozen_v05_recount_reproduces_45_pairs_and_7_1_mode_changes(out):
     if not (DEFAULT_PREVIOUS / "batch/anchors/freeze/experiment.json").is_file():
         pytest.skip("frozen v0.5 private handoff is unavailable in this environment")

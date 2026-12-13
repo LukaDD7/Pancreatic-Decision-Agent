@@ -817,6 +817,16 @@ def main():
             report(out, args.previous, cases, inventory)
 
 
+def recorded_execution_commits(fixed):
+    commits = {fixed["execution_commit"]}
+    commits.update(value for key, value in fixed.items()
+                   if key.startswith("pre_") and key.endswith("execution_commit") and isinstance(value, str))
+    for amendment in fixed.get("version_amendments", []):
+        commits.update(value for key, value in amendment.items()
+                       if key.endswith("execution_commit") and isinstance(value, str))
+    return commits
+
+
 def recover_plan(out, previous):
     fixed = load(out / "plan.json")
     inventory = load(out / "inventory/selection.json")
@@ -838,7 +848,7 @@ def recover_plan(out, previous):
     if route_lock.is_file():
         locked = load(route_lock)
         require(locked["routes"] == routes and locked["roles"] == roles, "V06_ROUTE_LOCK_CHANGED")
-        require(locked["execution_commit"] == fixed["execution_commit"], "V06_ROUTE_COMMIT_CHANGED")
+        require(locked["execution_commit"] in recorded_execution_commits(fixed), "V06_ROUTE_COMMIT_CHANGED")
     return cases, routes, roles, seed, fixed
 
 
