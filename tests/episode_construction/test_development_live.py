@@ -950,6 +950,33 @@ def test_development_recovery_does_not_redispatch_source_unknown(development_cli
     assert inherited_quarantine["invocations"][0]["request_id"] == "EP12-synthetic-unknown"
 
 
+def test_track_a_recovery_preserves_ledger_only_unknown_after_transport_change(development_cli, monkeypatch):
+    run, _, _ = development_cli
+    monkeypatch.setattr(FixtureAdapter, "streaming", True, raising=False)
+    monkeypatch.setattr(FixtureAdapter, "stream_idle_timeout_seconds", None, raising=False)
+    monkeypatch.setattr(FixtureAdapter, "wait_for_provider_after_send", True, raising=False)
+    source, _ = run([observation([DISCOVERY])], "--stop-after", "discovery")
+    (source / "tasks/discovery-001.json").unlink()
+    (source / "result.json").unlink()
+    (source / "calls.jsonl").unlink()
+    with closing(sqlite3.connect(source / "runs.sqlite3")) as db:
+        db.execute("UPDATE model_invocations SET status='EXTERNAL_OUTCOME_UNKNOWN'")
+        invocation_id, = db.execute("SELECT invocation_id FROM model_invocations").fetchone()
+        db.commit()
+    historic = (source / "runs.sqlite3").read_bytes()
+
+    monkeypatch.setattr(FixtureAdapter, "streaming", False)
+    monkeypatch.setattr(FixtureAdapter, "wait_for_provider_after_send", False)
+    recovered, adapter = run([], "--reuse-from", str(source),
+        "--rerun-from", "discovery", "--stop-after", "discovery", expected_status=2)
+    failure = json.loads((recovered / "failure.json").read_bytes())
+    assert failure["error"] == "SOURCE_TASK_EXTERNAL_OUTCOME_UNKNOWN_NO_REDISPATCH"
+    assert not adapter.calls and failure["usage"]["supplier_requests"] == 0
+    quarantine = json.loads((recovered / "recovery_quarantine.json").read_bytes())
+    assert [row["invocation_id"] for row in quarantine["invocations"]] == [invocation_id]
+    assert (source / "runs.sqlite3").read_bytes() == historic
+
+
 def test_development_reuse_separates_code_provenance_from_task_compatibility():
     previous = {
         "model": "synthetic-model",

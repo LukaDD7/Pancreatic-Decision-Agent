@@ -7,14 +7,17 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import fcntl
+import gzip
 import hashlib
 import json
 import math
 import os
 import re
+import sqlite3
 import time
 import unicodedata
 from collections import Counter
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -341,6 +344,37 @@ def _development_reuse_config_compatible(previous, current, *, legacy_provider_p
     return {k: v for k, v in previous.items() if k not in ignored} == {
         k: v for k, v in current.items() if k not in ignored
     }
+
+
+def _archived_unresolved_calls(directory, known_invocations):
+    """Bind interruptions recorded in SQLite before the call journal was written."""
+    database = directory / "runs.sqlite3"
+    if not database.is_file():
+        return []
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as ledger:
+        pending = [row for row in ledger.execute(
+            "SELECT invocation_id, request_sha256, status FROM model_invocations "
+            "WHERE status IN ('IN_FLIGHT', 'EXTERNAL_OUTCOME_UNKNOWN') ORDER BY created_at",
+        ) if row[0] not in known_invocations]
+    if not pending:
+        return []
+    hashes = {row[1] for row in pending}
+    requests = {}
+    for path in (directory / "requests").glob("*.request.json*"):
+        raw = path.read_bytes()
+        envelope = json.loads(gzip.decompress(raw) if path.suffix == ".gz" else raw)
+        key = envelope.get("request_sha256")
+        if key not in hashes:
+            continue
+        binding = {"stage": envelope["stage"], "unit": envelope["unit"],
+                   "request_id": envelope["request"]["request_id"], "request_sha256": key}
+        if key != digest(envelope["request"]) or (key in requests and requests[key] != binding):
+            raise ValueError("RECOVERY_UNRESOLVED_REQUEST_BINDING_INVALID")
+        requests[key] = binding
+    if hashes != requests.keys():
+        raise ValueError("RECOVERY_UNRESOLVED_REQUEST_BINDING_MISSING")
+    return [{**requests[key], "invocation_id": invocation_id, "status": status}
+            for invocation_id, key, status in pending]
 
 
 def _provider_cost_totals(repository, invocations):
@@ -905,11 +939,8 @@ class LiveCase:
             try:
                 previous = json.loads((self.reuse_from / "run_config.json").read_text())
                 if (previous.get("source_scope_sha256") != self.source_scope_hash
-                        or previous.get("model") != self.model
-                        or previous.get("provider_profile") not in {
-                            gateway.provider_profile, gateway.legacy_development_provider_profile,
-                        }):
-                    raise ValueError("Source, model or route changed")
+                        or previous.get("model") != self.model):
+                    raise ValueError("Source or model changed")
             except (OSError, ValueError, AttributeError, TypeError):
                 print("Reuse skipped (incompatible configuration or missing completed stages).", flush=True)
             else:
@@ -933,7 +964,7 @@ class LiveCase:
                     if previous_call is not None and canonical(previous_call) != canonical(call):
                         raise ValueError("Ambiguous recovery quarantine")
                     by_invocation[call["invocation_id"]] = call
-                unresolved = list(by_invocation.values())
+                unresolved = [*by_invocation.values(), *_archived_unresolved_calls(self.reuse_from, by_invocation)]
                 self.reuse_unresolved = {(call["stage"], call["unit"]) for call in unresolved}
                 if unresolved:
                     save_json(self.out / "recovery_quarantine.json", {

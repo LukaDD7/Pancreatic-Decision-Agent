@@ -24,6 +24,15 @@
       ]
     },
     {
+      "id": "EP12-DISCOVERY-004",
+      "problem": "SCALE-09 interruption was recorded before the call journal append. Explicit reuse could also skip the quarantine on a transport change.",
+      "implementation": "Read unknown outcomes from the existing SQLite ledger and bind them to the original request envelopes. Carry the quarantine for the same source and model independently of completed-output reuse compatibility.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_development_recovery_does_not_redispatch_source_unknown",
+        "tests/episode_construction/test_development_live.py::test_track_a_recovery_preserves_ledger_only_unknown_after_transport_change"
+      ]
+    },
+    {
       "id": "EP12-CONSTRUCTION-014",
       "problem": "SCALE-01 used all ordinary repair rounds for citation errors. Adjacent opportunities received no feedback after their citations became verifiable.",
       "implementation": "Report overlaps with citation errors when the available quotes and intervals permit a comparison. Allow one scoped relationship repair when final citation binding first makes the comparison actionable. Require bound evidence and preserve candidate intervals.",
