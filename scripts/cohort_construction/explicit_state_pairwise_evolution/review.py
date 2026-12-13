@@ -13,7 +13,10 @@ DecisionPreference = Literal["A_BETTER", "B_BETTER", "NO_MATERIAL_DIFFERENCE", "
 DIRECTION = {"A_BETTER", "B_BETTER"}
 REVERSE = {"A_BETTER": "B_BETTER", "B_BETTER": "A_BETTER"}
 CLINICAL_LETTER = re.compile(r"(?:(?:Child[-– ]?Pugh|维生素|血型)\s*(?:分级|分型)?\s*)$", re.I)
-ARM_NAMES = re.compile(r"\b(?:Frozen|Reflection|Contrast|Pairwise|Natural-History|Explicit-State)\b", re.I)
+ARM_NAMES = re.compile(
+    r"(?<![A-Za-z])(?:Natural-History|Explicit-State)(?![A-Za-z])|"
+    r"(?<![A-Za-z])(?:Frozen|Reflection|Contrast|Pairwise)(?=\s*(?:组|条件|(?:group|arm|strategy)\b))", re.I,
+)
 
 
 class Finding(Contract):

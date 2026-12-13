@@ -13,7 +13,7 @@ from ..natural_decision_probe.evidence import NeedsReview
 from .__main__ import verify_solver_requests
 from .evolution import evolve, learning_input
 from .inputs import Case, PLAN, compact, materialize, read_manifest, solver_system
-from .review import Timeline, compare, evaluate, verify
+from .review import Timeline, blind, compare, evaluate, verify
 from .solver import trajectory
 
 PATIENT = "SCALE-01"
@@ -188,6 +188,8 @@ def test_es03_blind_001_final_decision_only_at_licensed_time(case, prompts, tmp_
     wire = gateway.sent[0]["messages"][-1]["content"]
     assert all(text not in wire for text in ("独立患者状态样例", "Reflection", "Frozen", MODEL, "仅后续可用"))
     assert row["preference"] == "INDETERMINATE" and row["preferred_arm"] is None
+    clinical = blind({"decision": "Contrast-enhanced CT or frozen section. Reflection组。"})
+    assert "Contrast-enhanced CT or frozen section" in clinical and "Reflection组" not in clinical
 
 
 def test_es03_evolve_001_nested_inputs_and_null_strategy_reuses_baseline(case, prompts, tmp_path, monkeypatch):
