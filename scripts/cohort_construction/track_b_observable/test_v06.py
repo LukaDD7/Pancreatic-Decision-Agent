@@ -7,6 +7,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from ..natural_decision_probe.evidence import NeedsReview
 from ..natural_decision_probe.runner import digest
 from ..pairwise_evolution_pilot.execution import Gateway, freeze_file, response_json_local
 from . import mechanism
@@ -263,8 +264,11 @@ def test_v06_replay_reviews_all_fold_first_repeats_before_starting_second_repeat
     def fake_evaluate(*args, repeats):
         events.append(("review", repeats[0]))
         index_root = out / "fold-reviews"
+        expected = sum(len(cases[patient].order) for assignment in FOLDS.values()
+                       for patient in assignment["held_out"]) * len(v06.GROUPS)
         for name in ("common", "longitudinal"):
-            freeze_file(index_root / f"{name}-index-r{repeats[0]}.json", [])
+            freeze_file(index_root / f"{name}-index-r{repeats[0]}.json", [
+                {"repeat": repeats[0], "status": "COMPLETE"} for _ in range(expected)])
         return {}
 
     monkeypatch.setattr(v06, "trajectory", run_trajectory)
@@ -282,6 +286,43 @@ def test_v06_replay_reviews_all_fold_first_repeats_before_starting_second_repeat
     assert events[33:41] == [("run", "B", 2)] * 8
     assert events[41:49] == [("run", "C", 2)] * 8
     assert events[49] == ("review", 2)
+
+
+def test_v06_replay_does_not_start_repeat_two_after_blocked_r1_review(out, monkeypatch):
+    from . import v06
+
+    cases = {patient: case(patient) for patient in PATIENTS}
+    strategies = {(fold, group): {"deployed": False} for fold in FOLDS for group in v06.GROUPS}
+    events = []
+
+    def run_trajectory(case_value, job, output_root, gateway, strategy):
+        fold = job.stage.split("/")[1]
+        events.append(("run", fold, job.repeat))
+        return {"identity": job.key, "status": "COMPLETE", "strategy_sha256": "fixed",
+                "checkpoints": [{"output": {"mode": "DEFER"}} for _ in case_value.order]}
+
+    def fake_parallel(jobs, function, workers):
+        return {job: function(job) for job in jobs}
+
+    def blocked_review(*args, repeats):
+        events.append(("review", repeats[0]))
+        index_root = out / "fold-reviews"
+        expected = sum(len(cases[patient].order) for assignment in FOLDS.values()
+                       for patient in assignment["held_out"]) * len(v06.GROUPS)
+        for name in ("common", "longitudinal"):
+            freeze_file(index_root / f"{name}-index-r{repeats[0]}.json", [
+                {"repeat": repeats[0], "status": "EXECUTION_BLOCKED"} for _ in range(expected)])
+        return {}
+
+    monkeypatch.setattr(v06, "trajectory", run_trajectory)
+    monkeypatch.setattr(v06, "parallel", fake_parallel)
+    monkeypatch.setattr(v06, "evaluate_folds", blocked_review)
+
+    with pytest.raises(NeedsReview, match="V06_FOLD_REVIEW_INCOMPLETE:r1"):
+        v06.replay_folds(out, cases, strategies, {}, {}, "seed", 1, object())
+
+    assert events[-1] == ("review", 1)
+    assert all(event[2] == 1 for event in events if event[0] == "run")
 
 
 def test_v06_pilot_audit_compares_saved_lists_and_checks_actual_visible_prefix(out):
@@ -584,13 +625,14 @@ def test_v06_review_task_key_001_uses_string_keys_and_marks_missing_mode_unrevie
     calls = []
 
     def evaluate(_timeline, cp, pair, labels, *_args, **_kwargs):
-        assert all("mode" in value[cp] for value in pair.values())
+        assert all("mode" in value and cp not in value for value in pair.values())
         calls.append(("common", cp))
         if cp == patient.order[-1]:
             raise KeyError("mode")
         return {"status": "COMPLETE", "preference": "A", "usable": True, "labels": labels}
 
-    def review_longitudinal(_timeline, cp, _pair, labels, *_args, **_kwargs):
+    def review_longitudinal(_timeline, cp, pair, labels, *_args, **_kwargs):
+        assert all(cp in run for run in pair.values())
         calls.append(("longitudinal", cp))
         return {"status": "COMPLETE", "labels": labels}
 
@@ -619,4 +661,14 @@ def test_v06_review_task_key_001_uses_string_keys_and_marks_missing_mode_unrevie
     blocked_common = next(row for row in common if row["checkpoint"] == patient.order[-1])
     assert blocked_common["status"] == "EXECUTION_BLOCKED"
     assert blocked_common["availability"] == "UNREVIEWED"
+    assert not v06.fold_review_indexes_ready(out, {patient.patient: patient}, 1)
+
+    for index_path in (out / "fold-reviews/common-index-r1.json",
+                       out / "fold-reviews/longitudinal-index-r1.json"):
+        rows = json.loads(index_path.read_text(encoding="utf-8"))
+        for row in rows:
+            if row["checkpoint"] == patient.order[-1]:
+                row["status"] = "CANDIDATE_INVALID"
+        index_path.write_text(json.dumps(rows), encoding="utf-8")
+    assert v06.fold_review_indexes_ready(out, {patient.patient: patient}, 1)
 

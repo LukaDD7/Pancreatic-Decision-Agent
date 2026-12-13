@@ -595,8 +595,16 @@ def replay_folds(out, cases, strategies, routes, roles, seed, workers, gateway):
 
         common_review_index = out / "fold-reviews" / f"common-index-r{repeat}.json"
         longitudinal_review_index = out / "fold-reviews" / f"longitudinal-index-r{repeat}.json"
-        if not (common_review_index.is_file() and longitudinal_review_index.is_file()):
+        if not fold_review_indexes_ready(out, cases, repeat):
             evaluate_folds(out, cases, outputs, routes, roles, seed, workers, repeats=(repeat,))
+        if not fold_review_indexes_ready(out, cases, repeat):
+            record_status(out, completed=[f"留出回放 r{repeat} 轨迹已保存。"], running=[],
+                          blocked=[f"r{repeat} 配对评审索引不完整或含执行阻断。"],
+                          next_step="先修复并完成本重复评审，再进入下一重复。")
+            require(False, f"V06_FOLD_REVIEW_INCOMPLETE:r{repeat}")
+        record_status(out, completed=[f"r{repeat} 三折留出轨迹及配对评审索引已完整记账。"],
+                      running=["下一重复的留出回放与评审。" if repeat == 1 else "报告汇总、脱敏与归档复核。"],
+                      next_step="继续锁定计划内的下一阶段。")
 
     for name in ("common", "longitudinal"):
         combined = []
@@ -611,6 +619,24 @@ def replay_folds(out, cases, strategies, routes, roles, seed, workers, gateway):
         "planned": len(cases[patient].order), "strategy_sha256": result["strategy_sha256"]}
         for (fold, group, patient, repeat), result in sorted(outputs.items())])
     return outputs
+
+
+def fold_review_indexes_ready(out, cases, repeat):
+    expected = sum(len(cases[patient].order) for assignment in FOLDS.values()
+                   for patient in assignment["held_out"]) * len(GROUPS)
+    for name in ("common", "longitudinal"):
+        path = out / "fold-reviews" / f"{name}-index-r{repeat}.json"
+        if not path.is_file():
+            return False
+        try:
+            rows = load(path)
+        except (OSError, TypeError, ValueError, KeyError):
+            return False
+        if (not isinstance(rows, list) or len(rows) != expected
+                or any(not isinstance(row, dict) or row.get("repeat") != repeat or not row.get("status")
+                       or row["status"] == "EXECUTION_BLOCKED" for row in rows)):
+            return False
+    return True
 
 
 def evaluate_folds(out, cases, outputs, routes, roles, seed, workers, *, repeats=(1, 2)):
@@ -644,7 +670,10 @@ def evaluate_folds(out, cases, outputs, routes, roles, seed, workers, *, repeats
 
         pair = {"frozen": baseline, "strategy": candidate}
         labels = mapping(seed, f"v06-fold-common/{fold}/{key}", "frozen", "strategy")
-        common_review = evaluation(timeline, cp, pair, labels,
+        # Common management review receives the current checkpoint only. The longitudinal
+        # reviewer below receives the checkpoint-indexed runs so it can inspect the predecessor.
+        current_pair = {label: run[cp] for label, run in pair.items()}
+        common_review = evaluation(timeline, cp, current_pair, labels,
                                    out / "fold-reviews/common" / fold / key, out, gateway, roles)
         longitudinal_review = direct_at_point(timeline, cp, pair,
                                               labels, out / "fold-reviews/longitudinal" / fold / key,
@@ -685,9 +714,6 @@ def evaluate_folds(out, cases, outputs, routes, roles, seed, workers, *, repeats
         _replace_receipt(out / "fold-reviews/common-index.json", common_index)
         _replace_receipt(out / "fold-reviews/longitudinal-index.json", longitudinal_index)
     print(f"Fold evaluation pairs accounted for: {len(assessed)}/{len(tasks)}", flush=True)
-    record_status(out, completed=["留出共同管理与纵向评价均已生成逐项回执索引。"],
-                  running=["报告汇总、去标识化及归档复核。"],
-                  next_step="核对逐文件哈希、压缩包和脱敏请求重建。")
     return assessed
 
 
