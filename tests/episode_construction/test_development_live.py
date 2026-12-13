@@ -238,10 +238,10 @@ def test_ev015_construction_skill_question_examples():
         / "scripts/cohort_construction/p2_checkpoint_harness/skills/episode-protocol-v1.2.1"
         / "cp-adjudication/SEMANTIC_RECONSTRUCTION.md"
     ).read_text(encoding="utf-8")
-    assert "是否确定次日全麻下实施胰体癌根治术" in skill
     assert "当前证据是否支持形成根治性切除的正式实施计划" in skill
-    assert "不能据此把当前尚待判断的“是否正式安排手术”写成已经决定" in skill
-    assert "「家属已签字同意后」属于该决定已完成的组成部分时，写入 observed_management" in skill
+    assert "避免把证据结论、既往治疗状态或资格写成预设事实" in skill
+    assert "与实际管理行动一起记入 observed_management" in skill
+    assert "把 final.note 中识别出的独立管理机会落实到 final.items" in skill
 
 
 def test_ep12_construction_013_generic_reply_protocol_preserves_stage_final_fields():
@@ -922,7 +922,7 @@ def test_ep12_profile_006_construction_keeps_measured_prefix_at_context_limit(
     original_measure = live.TokenMeter.measure
 
     def estimated_full_request(meter, messages):
-        if messages[-1]["role"] == "tool" and "本次任务是独立的 CP Construction" in messages[0]["content"]:
+        if messages[-1]["role"] == "tool" and messages[0]["content"].startswith(live.CONSTRUCTION_SYSTEM_PROMPT):
             return 98_000
         return original_measure(meter, messages)
 

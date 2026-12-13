@@ -121,7 +121,7 @@ def visibility_output_path(construction_archive):
 
 def write_pre_run_freeze(output, case, profile, model):
     from pancreatic_agent.episode_construction.live import CONSTRUCTION_SYSTEM_PROMPT
-    from pancreatic_agent.episode_construction.visibility_live import SYSTEM_PROMPT
+    from pancreatic_agent.episode_construction.visibility_live import DECISION_SYSTEM_PROMPT
 
     commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True,
@@ -154,7 +154,7 @@ def write_pre_run_freeze(output, case, profile, model):
             for name, item in case.configured_skills.items()
         },
         "construction_system_prompt_sha256": digest(CONSTRUCTION_SYSTEM_PROMPT),
-        "visibility_system_prompt_sha256": digest(SYSTEM_PROMPT),
+        "visibility_system_prompt_sha256": digest(DECISION_SYSTEM_PROMPT),
         "visibility_execution": profile.run_config(wait_for_provider_after_send=True),
         "decision_model_called": False,
     }, immutable=True)

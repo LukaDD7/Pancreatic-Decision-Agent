@@ -5,6 +5,61 @@
   "clinical_gold": false,
   "issues": [
     {
+      "id": "ESS-LEAK-001",
+      "problem": "A document recorded before the cutoff could release the answer to the same decision by default when the Construction candidate did not cite it. A question or accumulated dialogue could also carry that answer.",
+      "first_observed_stage": "SCALE-05_Snapshot_v2_frozen_users",
+      "root_cause_layer": "visibility_selection_scope_and_solver_export",
+      "real_counterexample": "RR-LEAK-001 for SCALE-05 CP03 includes three source ranges in two earlier rounds notes.",
+      "implementation": "Bind narrative release to question-relative selection over all eligible sources. Keep the existing neutral Solver question and restart the existing dialogue at the current permission scope when source ranges or clocks are withdrawn.",
+      "positive_control": "An independent prior plan can reach a Solver turn. The same turn can retain a timely objective result and a selected patient fact.",
+      "negative_control": "Later Solver requests contain no retracted text, handoff text, unavailable report text or answer embedded in the Construction question. Unchanged permissions allow ordinary append-only continuation.",
+      "required_tests": [
+        "tests/episode_construction/test_development_visibility_profile.py::test_ess_leak_001_decision_pool_binds_question_source_and_history_through_solver"
+      ]
+    },
+    {
+      "id": "ESS-LEAK-002",
+      "problem": "A source-level allow decision released entire mixed perioperative notes. A later excerpt-only selection could still confuse a conditional statement of the current plan with independent history.",
+      "first_observed_stage": "SCALE-05_CP03_decision_evidence_v1_and_v1.1",
+      "root_cause_layer": "selection_granularity_and_target_question_interpretation",
+      "real_counterexample": "SCALE-05 CP03 had the same three RR-LEAK-001 hits under whole-source and excerpt-only selection. SCALE-09 transfer notes also contained repeated administration text with an unresolved clock.",
+      "implementation": "Configure excerpt-only mixed note types and clarify the current-plan case in the active prompt. Verify source scope and exact quotes in the existing selection materializer.",
+      "positive_control": "A source-identical passage with a patient preference remains available.",
+      "negative_control": "Whole-source clearance is disallowed for a same-day round, mixed transfer or preoperative discussion. Prompt wording distinguishes a conditional same-decision plan from an independent previous plan.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_ess_leak_002_mixed_document_cannot_clear_the_whole_source",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan"
+      ]
+    },
+    {
+      "id": "ESS-TIME-001",
+      "problem": "Routine Visibility tried to recover later-issued findings and used body time and source selection to seek earlier availability.",
+      "first_observed_stage": "SCALE-05_Snapshot_v2_temporal_audit",
+      "root_cause_layer": "clock_projection_and_default_review_dispatch",
+      "real_counterexample": "SCALE-05 cancellation and NAT discussion precede the documented formation of their apparent trigger records. SCALE-09 late-created notes state an earlier event date.",
+      "implementation": "Use conservative verified formation cutoffs and withhold unavailable or unresolved sources. Recognize precisely timed, bound objective triggers at the cutoff. Leave historical recovery and repair off the default Decision Evidence Pool path.",
+      "positive_control": "A precisely bound trigger report at its documented issuance has visible findings, and a late-created note becomes eligible for historical use at a later CP.",
+      "negative_control": "An unrelated overlapping report, an unissued result, late narrative, and time-ambiguous source all stay out. Overrides cannot release them.",
+      "required_tests": [
+        "tests/episode_construction/test_evidence_visibility.py::test_ess_time_001_conservative_clocks_and_the_bound_report_trigger",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ep12_v6_archive_rechecks_citations_and_keeps_only_primary_trajectory",
+        "tests/episode_construction/test_development_visibility_profile.py::test_ess_leak_001_decision_pool_binds_question_source_and_history_through_solver"
+      ]
+    },
+    {
+      "id": "ESS-REPAIR-001",
+      "problem": "A targeted update to a single CP placed that item's fields directly in final. The binder expected a list and repeated repair without reaching candidate validation.",
+      "first_observed_stage": "SCALE-10_CP02_Construction_Repair",
+      "root_cause_layer": "singleton_patch_envelope",
+      "real_counterexample": "RR-COV-001 in SCALE-10 SCALE-10-byxlmz5h, repair replies 00 through 02.",
+      "implementation": "Accept a singleton with a matching explicit checkpoint only for a one-target incremental review. Apply the regular field, clock, citation and predecessor verification.",
+      "positive_control": "The exact matching singleton can repair its target.",
+      "negative_control": "A different checkpoint label leaves the original target untouched and under review.",
+      "required_tests": [
+        "tests/episode_construction/test_semantic_construction.py::test_ess_repair_001_single_bound_construction_patch_can_omit_only_the_list"
+      ]
+    },
+    {
       "id": "EP12-INGRESS-001",
       "problem": "Independent consent forms and unrelated administrative consent documents entered the research source pool because no deterministic metadata filter existed before Discovery.",
       "first_observed_stage": "authorized_delivery_ingress",

@@ -710,3 +710,29 @@ def test_ep12_construction_014_local_feedback_repairs_late_refs_and_exact_quote_
     assert len(artifacts["cp-construction-validation"]["verified"]) == 1
     assert artifacts["cp-construction-validation"]["review_required"] == []
     assert artifacts["cp-construction-validation"]["verified"][0]["validation_status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_ess_repair_001_single_bound_construction_patch_can_omit_only_the_list(matches):
+    task, tools, item = inputs()
+    missing = {**item, "time_support": ["S999"]}
+    singleton = {
+        "checkpoint": "CP01" if matches else "CP02",
+        "review_reason": "以已经绑定的来源时钟定位此机会。",
+        "candidate": {"time_support": ["S1"]},
+    }
+    replies = iter([{"items": [missing]}, singleton])
+    artifacts = {}
+
+    def act(payload):
+        return SimpleNamespace(ok=True, stop="FINAL", final=next(replies))
+
+    output = review_construction(SimpleNamespace(act=act), task, tools, artifacts.__setitem__,
+                                 incremental_v6=True, conservative_time=True, max_repairs=0)
+    assert artifacts["cp-construction-review-00-result"]["final"] == singleton
+    if matches:
+        assert output["items"][0]["time_support"] == ["S1"]
+        assert artifacts["cp-construction-validation"]["verified"][0]["item_index"] == 0
+    else:
+        assert output["items"][0]["time_support"] == ["S999"]
+        assert artifacts["cp-construction-validation"]["review_required"][0]["item_index"] == 0

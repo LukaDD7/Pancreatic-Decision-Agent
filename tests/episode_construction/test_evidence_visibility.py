@@ -1047,3 +1047,80 @@ def test_ev008_recovers_report_when_only_reason_is_nested():
     assert memory == scope.materialize([regular])[1]
     report = next(item for item in memory["evidence"] if item["evidence"] == pool.evidence_ids["S1"])
     assert [item["text"] for item in report["excerpts"]] == ["合成部位邻近动脉。", "性质待定。"]
+
+
+def test_ess_time_001_conservative_clocks_and_the_bound_report_trigger():
+    examined = clock("EXAMINED", "2020-01-02T09:00:00")
+    issued = clock("REPORTED", "2020-01-02T10:00:00", "MINUTE")
+    sources = pool_of(
+        record("trigger", "影像 · 合成", "[original_impression]\n关键发现甲", examined, issued),
+        record("other", "影像 · 合成", "[original_impression]\n同分钟另一个结果", examined, issued),
+        record("late", "影像 · 合成", "[original_impression]\n晚报告结果",
+               examined, clock("REPORTED", "2020-01-02T11:00:00")),
+        record("unissued", "影像 · 合成", "[original_impression]\n报告时钟未知的结果", examined),
+        record("backdated", "临床文书 · 病程", "较早正文所述病史。",
+               clock("DOCUMENTED_IN_BODY", "2020-01-01T09:00:00"),
+               clock("CREATED", "2020-01-02T11:15:00")),
+        record("same-day", "临床文书 · 病程", "形成日内的先后未知。",
+               clock("CREATED", "2020-01-02", "DAY")),
+    )
+    trigger = sources.resolve(quote("S1", "关键发现甲")).anchor
+    cp = checkpoint("2020-01-02T10:00", anchor_type="PRECEDING_EVIDENCE",
+                    boundary_status="DISTINCT", time_support=("S1",), trigger_spans={"S1": [trigger]})
+    visibility = CheckpointVisibility(cp, sources, decision_pool=True)
+    state, memory = visibility.materialize([
+        assertion(quote("S3", "晚报告结果"), AVAILABLE),
+        {"operation": "SELECT_SOURCE", "source_handle": "S5", "use_default": True, "reason": "回顾"},
+    ])
+    assert visibility.delayed_report_candidates() == visibility.report_anchor_selection_handles() == []
+    assert [row["reason"] for row in state["assertions"]] == [
+        "DECISION_POOL_SOURCE_SELECTION_ONLY", "SOURCE_OUTSIDE_SELECTION_SCOPE",
+    ]
+    assert visibility.defaults["S1"].reason == "BOUND_REPORT_ISSUANCE_AT_CP"
+    assert visibility.defaults["S2"].status == visibility.defaults["S4"].status == UNRESOLVED
+    assert visibility.defaults["S3"].reason == "REPORT_FORMED_AFTER_CP"
+    assert visibility.defaults["S5"].reason == "NARRATIVE_FORMED_AFTER_CP"
+    assert visibility.defaults["S6"].status == UNRESOLVED
+    assert [entry["excerpts"] for entry in memory["evidence"]] == [
+        [{"field": "original_impression", "text": "关键发现甲"}],
+    ]
+
+    later = CheckpointVisibility(checkpoint("2020-01-03"), sources, decision_pool=True)
+    _, current = later.materialize([
+        {"operation": "SELECT_SOURCE", "source_handle": "S5", "use_default": True, "reason": "已形成的病史"},
+    ])
+    assert "较早正文所述病史。" in json.dumps(current, ensure_ascii=False)
+    assert "报告时钟未知的结果" not in json.dumps(current, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("kind, recorded", [
+    ("主治医师查房记录", "2020-01-02T09:57:00"),
+    ("转出记录", "2020-01-01T15:00:00"),
+    ("术前讨论", "2020-01-01T15:00:00"),
+])
+def test_ess_leak_002_mixed_document_cannot_clear_the_whole_source(kind, recorded):
+    fact = "患者已表达顾虑。"
+    answer = "若家属同意，拟行方案甲。"
+    pool = pool_of(
+        record("mixed", f"临床文书 · {kind}", fact + "\n" + answer, clock("CREATED", recorded)),
+        record("note", "临床文书 · 综合", "既往检查提示合成发现。",
+               clock("CREATED", "2020-01-01T14:00:00")),
+    )
+    scope = CheckpointVisibility(checkpoint("2020-01-02T10:00"), pool, decision_pool=True)
+    whole = {"operation": "SELECT_SOURCE", "source_handle": "S1", "use_default": True,
+             "reason": "时间早于截止。"}
+    implicit = {**whole, "source_handle": "S2"}
+    state, memory = scope.materialize([whole, implicit])
+    assert state["assertions"][0]["reason"] == "MIXED_DOCUMENT_REQUIRES_EXCERPT_SELECTION"
+    assert "既往检查提示合成发现" in json.dumps(memory, ensure_ascii=False)
+    assert answer not in json.dumps(memory, ensure_ascii=False)
+
+    state, memory = scope.materialize([
+        {"operation": "SELECT_SOURCE", "source_handle": "S1", "reason": "独有患者偏好。",
+         "release": [{"quote": fact, "reason": "该患者已表达的顾虑。"}]},
+        implicit,
+    ])
+    assert state["assertions"][0]["application"] == "APPLIED"
+    excerpts = json.dumps(memory, ensure_ascii=False)
+    assert fact in excerpts
+    assert answer not in excerpts

@@ -75,7 +75,7 @@ ROOT = Path(__file__).resolve().parents[2]
 STAGE = "evidence-visibility"
 CONTRACT = "EPISODE12_EVIDENCE_VISIBILITY"
 
-LEGACY_SYSTEM_PROMPT = """# Evidence Visibility Reconstruction
+SYSTEM_PROMPT = """# Evidence Visibility Reconstruction
 
 依据当前中性临床问题、临床活动的先后关系、实际记录及上下文，合理重建决策者在该临床阶段可以使用的信息。文书形成时间是判断依据之一。区分活动发生、检查结果形成、记录创建、报告及审核时间。Construction 引文可定位当前问题。逐段区分既往事实、当前目标决策的管理答案，以及后续执行和结局。
 
@@ -119,7 +119,7 @@ report_anchor_selection_sources 是检查已经实施、报告形成时刻即为
 """
 
 
-SYSTEM_PROMPT = """# PDAC Decision Evidence Pool
+DECISION_SYSTEM_PROMPT = """# PDAC Decision Evidence Pool
 
 为当前 decision_question 提供有临床意义、足以支持独立判断的研究信息状态。同一时点的许可原文可供不同策略及独立评审使用。研究信息截止有独立依据，无需推测历史医生精确掌握了什么。Construction 题干只用于定位管理问题，其中的方案、状态及结果仍须以当前许可原文为依据。
 
@@ -127,7 +127,9 @@ SYSTEM_PROMPT = """# PDAC Decision Evidence Pool
 
 时间较早的文书仍可能记载本次管理答案。按 decision_question 核对结论、具体方案、实施安排、签署状态、团队判断的实施资格及跨文书重复。对已经发生、与当前目标独立且有时间依据的既往行动和管理计划，可以作为合法历史。区分患者已经表达的偏好与本次正式签署。保留有依据的症状、体能、禁忌因素及检查发现。对转入转出等回顾性文书，分别判断检查、计划、用药或实施事实。未说明何时实施、且缺乏同时期独立依据的字段可省去。多阶段表单的创建时间不足以证明所有栏都在当时填写。
 
-sources 是可按当前问题取舍的临床文书。已经通过时间筛选的原报告由程序另行投影。优先用来源级判断。文书内容全都适用时，提交一个 SELECT_SOURCE，填 source_handle、use_default: true 和简短 reason，程序绑定原文。标记 excerpt_only 的文书含可能混杂的管理或多阶段填写内容，只提交必要的患者事实原文。同期查房连续记录同一项实施准备时，拟定术式、资格与签署属于待判断的内容；早几分钟的记录仍可属于同一次决定。当文书以本次决定、安排或签署为主且无独有重要事实时，省略该来源或提交 release: [] 和 reason。确有必要的混合型文书，仅 release 支持独立判断的连续逐字原文，每段填写 quote 和 reason。同一句完整原文重复时加 occurrence，从 1 起计。混合文书的其他原文默认扣留，无需逐句抄写遮蔽范围。若无法可靠分离，可扣留整份文书。协议示例：
+例如，本次问题是能否确定具体术式或日期，以及是否具备实施条件。同一轮术前讨论或查房写的“拟行某术”“家属同意后拟行某术”，即使早几分钟、仍有条件或尚未签署，也透露了本次讨论的术式与安排。保留这次评估所依据的已记录症状、患者已表达的偏好和客观所见，省略其中的拟行术式、团队资格判断、签署要求和实施安排。另一次已独立形成且与当前问题相关的管理计划可作为既往史，例如本次基于新情况复评原计划。若摘录含当前目标答案，缩短至支持独立判断的连续原文，或省略该摘录。
+
+sources 是可按当前问题取舍的临床文书。已经通过时间筛选的原报告由程序另行投影。优先用来源级判断。文书内容全都适用时，提交一个 SELECT_SOURCE，填 source_handle、use_default: true 和简短 reason，程序绑定原文。标记 excerpt_only 的文书含可能混杂的管理或多阶段填写内容，只提交必要的患者事实原文。当文书以本次决定、安排或签署为主且无独有重要事实时，省略该来源或提交 release: [] 和 reason。确有必要的混合型文书，仅 release 支持独立判断的连续逐字原文，每段填写 quote 和 reason。同一句完整原文重复时加 occurrence，从 1 起计。混合文书的其他原文默认扣留，无需逐句抄写遮蔽范围。若无法可靠分离，可扣留整份文书。协议示例：
 
 {"final":{"assertions":[{"operation":"SELECT_SOURCE","source_handle":"S0001","use_default":true,"reason":"记载既往患者状态及独立发生的管理历史。"},{"operation":"SELECT_SOURCE","source_handle":"S0002","release":[{"quote":"支持判断的原文","reason":"及时形成的关键所见。"}],"reason":"保留临床所见，同次管理结论及签署省略。"}]}}
 
@@ -136,7 +138,7 @@ sources 是可按当前问题取舍的临床文书。已经通过时间筛选的
 
 
 class Archive:
-    def __init__(self, path, *, expected_hashes=None):
+    def __init__(self, path, *, expected_hashes=None, decision_pool=None):
         self.path = path
         self.expected_hashes = expected_hashes
         self.hashes = {}
@@ -184,7 +186,8 @@ class Archive:
         self.construction_version = result["construction_version"]
         revision = result.get("skill_revision")
         incremental_v6 = revision in (V6_INCREMENTAL, V6_DECISION_OPPORTUNITIES)
-        self.decision_pool = revision == V6_DECISION_OPPORTUNITIES
+        conservative_construction = revision == V6_DECISION_OPPORTUNITIES
+        self.decision_pool = conservative_construction if decision_pool is None else decision_pool
         if (
             self.construction_version not in {"V6", SEMANTIC_CONSTRUCTION}
             or result["ok"] is not True
@@ -236,7 +239,7 @@ class Archive:
             rechecked = check_candidates(items, references, VisibilitySourceTools(self.pool, None),
                                          incremental_v6=incremental_v6,
                                          bind_recorded_clocks=validation_version == TIME_SUPPORT_VALIDATION,
-                                         conservative_time=self.decision_pool)
+                                         conservative_time=conservative_construction)
         for index, row in enumerate(items):
             label = f"CP{index + 1:02d}"
             status, saved = validation_by_index[index]
@@ -722,7 +725,7 @@ def run_agent(
                 max_steps_per_turn=profile.max_steps_per_turn,
                 max_turns=profile.max_turns_per_agent,
             ),
-            system_prompt=SYSTEM_PROMPT if visibility.decision_pool else LEGACY_SYSTEM_PROMPT,
+            system_prompt=DECISION_SYSTEM_PROMPT if visibility.decision_pool else SYSTEM_PROMPT,
             compaction=None,
         )
         base_messages = session.derive_messages()
@@ -1217,14 +1220,14 @@ def main(argv=None, *, fixed_predecessor=None, review_feedback=None, review_sour
             )
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
-    archive = Archive(args.archive.expanduser().resolve())
     targeted = bool(args.focus or review_feedback or review_sources)
-    decision_pool = (
-        args.visibility_policy == DECISION_POLICY_VERSION if args.visibility_policy
-        else archive.decision_pool and not targeted
-    )
-    if decision_pool and targeted:
+    if args.visibility_policy == DECISION_POLICY_VERSION and targeted:
         parser.error("targeted recovery uses the historical visibility policy")
+    requested_pool = (
+        args.visibility_policy == DECISION_POLICY_VERSION if args.visibility_policy or targeted else None
+    )
+    archive = Archive(args.archive.expanduser().resolve(), decision_pool=requested_pool)
+    decision_pool = archive.decision_pool
     policy_version = DECISION_POLICY_VERSION if decision_pool else POLICY_VERSION
     selected = list(dict.fromkeys(args.checkpoint or archive.checkpoints))
     if unknown := set(selected) - archive.checkpoints.keys():
@@ -1355,7 +1358,7 @@ def main(argv=None, *, fixed_predecessor=None, review_feedback=None, review_sour
                     wait_for_provider_after_send=getattr(adapter, "wait_for_provider_after_send", False)),
                 "model": model,
                 "provider_profile": gateway.provider_profile,
-                "prompt_sha256": digest(SYSTEM_PROMPT if decision_pool else LEGACY_SYSTEM_PROMPT),
+                "prompt_sha256": digest(DECISION_SYSTEM_PROMPT if decision_pool else SYSTEM_PROMPT),
                 "visibility_input_sha256": digest(manifest),
                 "run_id": run_id,
             }

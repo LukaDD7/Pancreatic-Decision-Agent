@@ -97,6 +97,10 @@ def test_ep12_v6_archive_rechecks_citations_and_keeps_only_primary_trajectory(tm
     quote, = archive.anchor_context["CP01"]
     assert quote["quote"] == source.text
     assert archive.checkpoints["CP01"].decision_question == item["decision_question"]
+    decision_archive = visibility_live.Archive(path, decision_pool=True)
+    assert decision_archive.candidate_statuses == archive.candidate_statuses
+    assert decision_archive.checkpoints["CP01"].decision_question == GENERAL_QUESTION
+    assert decision_archive.checkpoints["CP01"].research_question == item["decision_question"]
 
 
 def test_ep12_profile_008_archive_uses_hash_bound_discovery_evidence_sidecar(tmp_path):
@@ -340,11 +344,11 @@ def test_ep12_profile_005_skipped_pages_cannot_be_reported_as_complete(tmp_path,
 
 def test_ev015_visibility_prompt_distinguishes_current_answer_from_prior_plan():
     assert "术前讨论中“需手术治疗”" in visibility_live.SYSTEM_PROMPT
-    assert "属于当前管理答案，应 withhold" in visibility_live.SYSTEM_PROMPT
     assert "此前已形成的条件性计划" in visibility_live.SYSTEM_PROMPT
-    assert "不要把“手术计划”一概扣留" in visibility_live.SYSTEM_PROMPT
-    assert "「术前检查未见明确手术禁忌症」是团队综合检查后对本次实施条件的结论，应单独 withhold" in visibility_live.SYSTEM_PROMPT
-    assert "提交前逐条对照 release 原文和扣留理由" in visibility_live.SYSTEM_PROMPT
+    assert "时间较早的文书仍可能记载本次管理答案" in visibility_live.DECISION_SYSTEM_PROMPT
+    assert "与当前目标独立且有时间依据的既往行动和管理计划" in visibility_live.DECISION_SYSTEM_PROMPT
+    assert "区分患者已经表达的偏好与本次正式签署" in visibility_live.DECISION_SYSTEM_PROMPT
+    assert "家属同意后拟行某术" in visibility_live.DECISION_SYSTEM_PROMPT
 
 
 def test_ev017_later_heading_repair_keeps_earlier_evidence_and_masks_current_consent(
@@ -753,3 +757,130 @@ def test_nsd_semantic_entry_checks_both_predecessor_receipts(semantic_episode, r
         save_json(path, state)
     with pytest.raises(NeedsReview, match="PREDECESSOR_MISMATCH"):
         continuous_inputs(episode, archive)
+
+
+def test_ess_leak_001_decision_pool_binds_question_source_and_history_through_solver(tmp_path, monkeypatch):
+    from pancreatic_agent.episode_construction.construction_review import (
+        TIME_SUPPORT_VALIDATION, V6_DECISION_OPPORTUNITIES,
+    )
+
+    signed = "方案甲已正式签署。"
+    useful = "患者有低热，担心耐受全麻。"
+    handoff = "手术交接安排代号乙。"
+    late = "晚发报告所见丙。"
+    stamps = clock("CREATED", "2020-01-01T10:10:00")
+    lab = record("lab", "检验 · 合成", "[检验结果值]\n18",
+                 clock("SAMPLED", "2020-01-01T10:00:00"), clock("REPORTED", "2020-01-01T10:01:00"))
+    note = record("note", "临床文书 · 查房记录", useful + "\n" + signed, stamps)
+    form = record("form", "临床文书 · 手术患者交接核查表NEW", handoff, stamps)
+    report = record("report", "影像 · 合成", "[original_impression]\n" + late,
+                    clock("EXAMINED", "2020-01-01T10:01:00"), clock("REPORTED", None))
+    sources = [lab, note, form, report]
+    archive_path = visibility_archive(tmp_path, lab)
+    binding = SourceBinding(PATIENT, sources)
+    save_json(archive_path / "sources.json", [item.model_dump(mode="json") for item in sources])
+    save_json(archive_path / "handle_bindings.json", {
+        handle: f"S{index:04d}" for index, handle in enumerate(binding.sources, 1)
+    })
+    ingress = json.loads((archive_path / "ingress_receipt.json").read_bytes())
+    ingress["new_body_manifest"] = source_manifest(sources)
+    ingress["deidentification"]["resources_imported"] = len(sources)
+    save_json(archive_path / "ingress_receipt.json", ingress)
+    events = [{"evidence": [{"source_handle": "S0001", "evidence_ref": "E01", "quote": "18"}]}]
+    task = {"input": {"clinical_events": events}}
+    base = {
+        "phase": "PREOPERATIVE", "decision_question": signed + "是否继续？",
+        "time_basis": "研究截止参考检验报告。", "time_support": ["S0001"],
+        "trigger_refs": [], "reconstruction_refs": ["E01"], "anchor_type": "DOCUMENTED_EVENT",
+        "boundary_status": "DISTINCT", "distinctness_reason": "独立的合成临床问题。", "uncertainties": [],
+    }
+    items = [
+        {**base, "decision_window_end": "2020-01-02T11:00:00"},
+        {**base, "decision_window_end": "2020-01-03T11:00:00"},
+        {**base, "decision_window_end": "2020-01-04T11:00:00", "anchor_type": "RELATIVE_INTERVAL",
+         "decision_window_start": "2020-01-04T10:00:00"},
+    ]
+    revisions = {"skill_revision": V6_DECISION_OPPORTUNITIES, "skill_sha256": digest("synthetic")}
+    save_json(archive_path / "cp-construction-input.json", {**revisions, "input": task, "skill": "synthetic"})
+    save_json(archive_path / "cp-construction-experiment.json", {
+        **revisions, "construction_version": SEMANTIC_CONSTRUCTION, "normalization_used": False,
+        "construction_validation_version": TIME_SUPPORT_VALIDATION,
+        "ok": True, "input_sha256": digest(task), "final": {"items": items},
+    })
+    pool = visibility_live.VisibilityPool(binding, {
+        f"S{index:04d}": handle for index, handle in enumerate(binding.sources, 1)
+    }, {})
+    checked = check_candidates(items, evidence_index(events),
+                               visibility_live.VisibilitySourceTools(pool, None),
+                               incremental_v6=True, conservative_time=True)
+    save_json(archive_path / "cp-construction-validation.json", validation_artifact(checked))
+    assert all(row["validation_status"] == "VERIFIED" for row in checked)
+    observation = tmp_path / "scope.json"
+    save_json(observation, {"observation_id": "synthetic", "start": "2020-01-01", "end": "2020-01-05"})
+
+    release_all = {"operation": "SELECT_SOURCE", "source_handle": "S0002", "use_default": True,
+                   "reason": "第一次独立问题允许已记载的既往方案。"}
+    release_partial = {"operation": "SELECT_SOURCE", "source_handle": "S0002", "reason": "独立患者条件。",
+                       "release": [{"quote": useful, "reason": "及时记录的患者条件"}]}
+
+    def reply(*assertions):
+        return ProviderObservation(status="SUCCESS", raw_content=json.dumps(
+            {"final": {"assertions": assertions}}, ensure_ascii=False,
+        ))
+
+    adapter = FixtureAdapter([
+        reply(release_all),
+        reply(release_partial, {**release_all, "source_handle": "S0003"}),
+        reply(release_partial),
+    ])
+    monkeypatch.setattr(visibility_live, "OpenAISDKAdapter", lambda **kwargs: adapter)
+    monkeypatch.setattr(visibility_live, "load_boyu_settings", lambda *args, **kwargs: SimpleNamespace(
+        api_key="SYNTHETIC", thinking=None, model="synthetic",
+        chat_completions_url="https://example.invalid/v1/chat/completions",
+    ))
+    out = tmp_path / "visibility"
+    assert visibility_live.main([
+        "--archive", str(archive_path), "--output", str(out), "--execute", "--observation-scope", str(observation),
+    ]) == 0
+    assert len(adapter.calls) == 3
+    assert all(visibility_live.DECISION_SYSTEM_PROMPT in call.messages[0].content for call in adapter.calls)
+    for call in adapter.calls:
+        user = json.loads(next(message.content for message in call.messages if message.role == "user"))
+        assert [row["source_handle"] for row in user["sources"]] == ["S0002"]
+    run, = out.iterdir()
+    assert not list(run.glob("research/*/automatic-repair.json"))
+    episode_path = run / "research/episode.json"
+    frozen_path = tmp_path / "frozen.json"
+    freeze_general_user_inputs(episode_path, archive_path, frozen_path,
+                               runner.sha256(episode_path.read_bytes()).hexdigest())
+    frozen = json.loads(frozen_path.read_bytes())
+    assert [[turn["cp"] for turn in segment["turns"]] for segment in frozen["segments"]] == [
+        ["CP01"], ["CP02", "CP03"],
+    ]
+    assert signed in frozen["segments"][0]["turns"][0]["user"]
+    assert json.loads(frozen["turns"][-1]["user"])["decision_time"]["original"] == "2020-01-04T10:00:00"
+
+    prompt = "合成的冻结决策提示"
+    monkeypatch.setattr(runner, "PRIVATE", tmp_path)
+    monkeypatch.setattr(runner, "R1A_PROMPT_SHA256", runner.sha256(prompt.encode()).hexdigest())
+    route = {"provider": "fixture", "endpoint": "https://fixture.invalid/completions",
+             "parameters": {"model": "fixture"}, "reported_model": "fixture"}
+    requests = []
+
+    def send(payload):
+        requests.append(payload)
+        return httpx.Response(200, json={"model": "fixture", "choices": [{
+            "finish_reason": "stop", "message": {"content": "{}"},
+        }]})
+
+    for index, segment in enumerate(frozen["segments"]):
+        result = runner.run_trajectory(segment["turns"], segment["scope"], route, prompt,
+                                       tmp_path / f"decision-{index}", send)
+        assert result["status"] == "COMPLETE"
+    for request in requests[1:]:
+        wire = json.dumps(request, ensure_ascii=False)
+        assert useful in wire
+        assert signed not in wire
+        assert handoff not in wire
+        assert late not in wire
+        assert json.loads(request["messages"][-1]["content"])["decision_question"] == GENERAL_QUESTION

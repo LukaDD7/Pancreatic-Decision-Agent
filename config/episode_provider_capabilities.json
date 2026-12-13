@@ -29,6 +29,15 @@
   {
     "endpoint": "https://apicz.boyuerichdata.com/v1",
     "thinking": "disabled",
+    "model": "qwen3.8-max",
+    "context_tokens": 600000,
+    "output_tokens": 16384,
+    "temperature": 0.7,
+    "evidence": "Boyu /models and synthetic JSON streaming probes on 2026-12-13. The Episode tool exchange completed and the route accepted 600056 reported input tokens with max_tokens 16384. Conservative operating envelope bounded by the observed request."
+  },
+  {
+    "endpoint": "https://apicz.boyuerichdata.com/v1",
+    "thinking": "disabled",
     "model": "z-ai/glm-5.3",
     "context_tokens": 1048576,
     "output_tokens": 131072,

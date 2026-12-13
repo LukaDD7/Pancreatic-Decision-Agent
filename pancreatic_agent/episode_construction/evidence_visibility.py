@@ -18,7 +18,9 @@ POLICY_VERSION = "evidence-visibility-v0.5"
 DECISION_POLICY_PATH = Path(__file__).resolve().parents[2] / "config/episode_decision_evidence_v1.json"
 DECISION_POLICY = json.loads(DECISION_POLICY_PATH.read_bytes())
 DECISION_POLICY_VERSION = DECISION_POLICY["version"]
-DECISION_POLICY_VERSIONS = frozenset({"decision-evidence-v1", DECISION_POLICY_VERSION})
+DECISION_POLICY_VERSIONS = frozenset({
+    "decision-evidence-v1", "decision-evidence-v1.1", DECISION_POLICY_VERSION,
+})
 DECISION_EXCLUDED_TYPES = frozenset(
     kind.casefold() for kind in DECISION_POLICY["excluded_clinical_document_types"]
 )

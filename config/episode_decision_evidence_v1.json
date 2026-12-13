@@ -1,5 +1,5 @@
 {
-  "version": "decision-evidence-v1.1",
+  "version": "decision-evidence-v1.2",
   "excluded_clinical_document_types": [
     "手术交接表",
     "手术交接核查表",
