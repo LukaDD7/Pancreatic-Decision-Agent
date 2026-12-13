@@ -47,6 +47,20 @@
       ]
     },
     {
+      "id": "ESS-COVERAGE-001",
+      "problem": "Construction described early evaluation, diagnostic evidence acquisition and transfer in final.note, while final.items contained only late implementation and intraoperative opportunities.",
+      "first_observed_stage": "SCALE-09_fixed_discovery_first_simplified_construction",
+      "root_cause_layer": "construction_instructions_for_whole_course_candidate_submission",
+      "real_counterexample": "The initial submission had four candidates, including three primary preoperative candidates in the last morning. A targeted prompt revision on the identical Discovery output returned early evaluation, tissue acquisition and transfer in final.items.",
+      "implementation": "Require a whole-course pass and either submit each recognized independent opportunity or explain its merger or unavailable boundary. Clarify that different conditions of one implementation decision need no separate candidate unless there is a meaningful change.",
+      "positive_control": "The active skill asks the Agent to connect early evidence acquisition and changes in management to the candidate submission.",
+      "negative_control": "Candidate count alone cannot validate coverage or require duplicate implementation checkpoints.",
+      "required_tests": [
+        "tests/episode_construction/test_development_live.py::test_ev015_construction_skill_question_examples"
+      ],
+      "status": "observed_in_a_single_fixed_discovery_pair_clinical_review_pending"
+    },
+    {
       "id": "ESS-REPAIR-001",
       "problem": "A targeted update to a single CP placed that item's fields directly in final. The binder expected a list and repeated repair without reaching candidate validation.",
       "first_observed_stage": "SCALE-10_CP02_Construction_Repair",
