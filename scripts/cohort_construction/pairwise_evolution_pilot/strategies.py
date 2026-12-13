@@ -8,7 +8,7 @@ from .execution import freeze_file, write_text
 from .inputs import PLAN, byte_sha
 
 IDENTIFIERS = re.compile(
-    r"(?i)\b(?:SCALE[-_ ]?\d+|CP\d{2,}|(?:CF|RF)-[A-Z0-9-]+|S\d{4}|资料\s*\d+)\b"
+    r"(?i)\b(?:SCALE[-_ ]?\d+|CP\d{2,}|(?:CF|RF|IF)-[A-Z0-9-]+|S\d{4}|资料\s*\d+)\b"
     r"|(?:19|20)\d{2}\s*(?:[-/.年])\s*\d{1,2}\s*(?:[-/.月])\s*\d{1,2}"
     r"|\[[^\]\n]{0,10}已去标识化\]"
 )
@@ -75,12 +75,12 @@ def supplement_for(strategies):
     return "\n".join(lines) + "\n"
 
 
-def create_strategy(group, base_skill, feedback, support, gateway, folder):
+def create_strategy(group, base_skill, feedback, support, gateway, folder, *, proposal_schema=Proposal):
     if group == "Frozen":
         outcome = {"status": "BASELINE"}
     else:
         outcome = gateway.task("evolver", {"decision_skill": base_skill, "feedback": feedback},
-                               folder / "call", schema=Proposal)
+                               folder / "call", schema=proposal_schema)
     approved, rejections = [], []
     if outcome["status"] == "COMPLETE":
         proposals = outcome["value"]["strategies"]
@@ -113,5 +113,7 @@ def create_strategy(group, base_skill, feedback, support, gateway, folder):
         "skill_sha256": byte_sha(full_skill.encode()), "supplement_sha256": byte_sha(supplement.encode()),
         "diff_sha256": byte_sha(diff.encode()), "supplement": supplement,
     }
+    if outcome["status"] == "COMPLETE" and "feedback_review" in outcome["value"]:
+        result["feedback_review"] = outcome["value"]["feedback_review"]
     freeze_file(folder / "strategy.json", result)
     return result

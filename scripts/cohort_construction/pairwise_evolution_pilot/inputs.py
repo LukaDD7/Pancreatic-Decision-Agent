@@ -85,7 +85,7 @@ class Cell:
     def order(self):
         return [turn["cp"] for turn in self.turns]
 
-    def evidence(self, index):
+    def evidence(self, index, *, coordinates=False):
         endpoint = self.turns[index]
         current = project_snapshot(self.snapshots[index], endpoint, superseded=endpoint["superseded_sources"])
         sources = []
@@ -102,6 +102,7 @@ class Cell:
                             covered.append((left, right))
                             passages.append({
                                 "field": field, "text": value[left - start:right - start], "since": entry["supplied_at"],
+                                **({"start": left, "end": right} if coordinates else {}),
                             })
                 if subtract_ranges(start, end, covered):
                     raise NeedsReview(f"ENDPOINT_EXCERPT_NOT_RELEASED:{endpoint['cp']}")
@@ -109,6 +110,8 @@ class Cell:
                 "source": handle, "type": doc.kind,
                 **({"observed_at": doc.observed_at} if doc.observed_at else {}),
                 "excerpts": passages,
+                **({"sources": [{"handle": h, "source_id": sid, "source_version": version}
+                               for h, sid, version in doc.sources]} if coordinates else {}),
             })
         user = json.loads(endpoint["user"])
         base = {
@@ -145,29 +148,53 @@ class Cell:
         order = self.order[:index + 1]
         if cp not in order or not isinstance(quote, str) or len(quote.strip()) < 2:
             return []
-        at = order.index(cp)
-        end_turn = self.turns[index]
-        prior = project_snapshot(self.snapshots[at], self.turns[at]).get(handle)
-        current = project_snapshot(self.snapshots[index], end_turn, superseded=end_turn["superseded_sources"]).get(handle)
-        if prior is None or current is None or prior.sources != current.sources:
+        prior = next((row for row in self.evidence(order.index(cp), coordinates=True)["evidence"]
+                      if row["source"] == handle), None)
+        current = next((row for row in self.evidence(index, coordinates=True)["evidence"]
+                        if row["source"] == handle), None)
+        if prior is None or current is None or prior["sources"] != current["sources"]:
             return []
-        matches = []
-        for start, end, _, value in visible_pieces(prior, allowed=current.ranges()):
-            offset = value.find(quote)
-            while offset != -1:
-                left = start + offset
-                if any(
-                    turn["supplied_at"] in order[:at + 1]
-                    and any(a <= left and left + len(quote) <= b for a, b in turn["ranges"])
-                    for turn in end_turn["source_index"][handle]
-                ):
-                    matches.append({
-                        "cp": cp, "handle": handle, "start": left, "end": left + len(quote),
-                        "sources": [{"handle": h, "id": sid, "version": version}
-                                    for h, sid, version in current.sources],
-                    })
-                offset = value.find(quote, offset + 1)
-        return matches if len(matches) == 1 else []
+        matches = authorized_quote(prior["excerpts"], current["excerpts"], quote)
+        return [
+            {"cp": cp, "handle": handle, "start": start, "end": end,
+             "sources": [{"handle": row["handle"], "id": row["source_id"], "version": row["source_version"]}
+                         for row in current["sources"]]}
+            for start, end in matches
+        ]
+
+
+def joined_excerpts(excerpts):
+    """Join only adjacent or overlapping intervals from this one source version."""
+    joined = []
+    for part in sorted(excerpts, key=lambda row: (row["start"], row["end"])):
+        start, end, text = (part[key] for key in ("start", "end", "text"))
+        if not 0 <= start < end or len(text) != end - start:
+            raise NeedsReview("PILOT_EXCERPT_COORDINATES_MISMATCH")
+        if not joined or start > joined[-1][1]:
+            joined.append((start, end, text))
+            continue
+        first, last, prefix = joined[-1]
+        overlap = min(last, end) - start
+        if prefix[start - first:start - first + overlap] != text[:overlap]:
+            raise NeedsReview("PILOT_OVERLAPPING_EXCERPTS_DIFFER")
+        if end > last:
+            joined[-1] = first, end, prefix + text[overlap:]
+    return joined
+
+
+def authorized_quote(prior, current, quote):
+    """Require a unique occurrence in the intersection of the two permission sets."""
+    active = joined_excerpts(current)
+    matches = []
+    for start, _, text in joined_excerpts(prior):
+        offset = text.find(quote)
+        while offset != -1:
+            left = start + offset
+            right = left + len(quote)
+            if any(lo <= left < right <= hi and value[left-lo:right-lo] == quote for lo, hi, value in active):
+                matches.append((left, right))
+            offset = text.find(quote, offset + 1)
+    return matches if len(matches) == 1 else []
 
 
 def audit_location(source_handle, start, end, turn, sources, *, position=None):
@@ -190,13 +217,15 @@ def audit_location(source_handle, start, end, turn, sources, *, position=None):
     }
 
 
-def load_cells(snapshot_zip, original_root, audit_path):
+def load_cells(snapshot_zip, original_root, audit_path, *, patients=None):
     """Read original files first, confirm release artifacts against the named snapshot and formal consumer."""
     review = json.loads(audit_path.read_bytes())
     cells = {}
     selected = {**PLAN["evolution"], **PLAN["heldout"]}
-    if set(review) != set(selected):
+    if set(review) != set(selected) or (patients is not None and not set(patients) <= selected.keys()):
         raise NeedsReview("PILOT_AUDIT_COHORT_MISMATCH")
+    if patients is not None:
+        selected = {key: selected[key] for key in patients}
     with ZipFile(snapshot_zip) as bundle:
         matrix = json.loads(bundle.read("MATRIX_SNAPSHOT.json"))
         if matrix["execution_commit"] != PLAN["baseline_commit"] or matrix["totals"]["frozen_turns"] != 64:

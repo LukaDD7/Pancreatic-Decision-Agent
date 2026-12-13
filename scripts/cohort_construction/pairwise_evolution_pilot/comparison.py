@@ -190,6 +190,26 @@ def direction_at(verifier):
     return scope if value["verdict"] == "ACCEPT" and scope in Direction else None
 
 
+def verification_packet(cell, index, trajectories, labels, condition, finding, *, swapped=False):
+    """Rebuild the exact independently oriented verification input."""
+    blind = {"A": labels["B"], "B": labels["A"]} if swapped else labels
+    context = packet(cell, index, trajectories, blind, condition)
+
+    def orient(text):
+        if swapped:
+            return LABELS.sub(lambda match: {"A": "B", "B": "A"}[match[0]], text)
+        return text
+
+    context["scope_to_verify"] = {
+        "clinical_issue": LABELS.sub("候选", finding["clinical_issue"]),
+        "checkpoints": finding["checkpoints"],
+        "proposed_contrast": orient(finding["contrast"]), "evidence": finding["evidence"],
+        "claimed_basis": orient(finding["preference_basis"]),
+        "claimed_implication": orient(finding["decision_implication"]),
+    }
+    return context
+
+
 def verify_at(cell, index, trajectories, labels, condition, row, gateway, folder):
     if row["status"] != "BOUND":
         result = {"id": row["id"], "status": row["status"], "passed": False}
@@ -197,23 +217,9 @@ def verify_at(cell, index, trajectories, labels, condition, row, gateway, folder
         return result
     finding = row["finding"]
     observed = {}
-    for orientation, blind in (
-        ("original", labels), ("swapped", {"A": labels["B"], "B": labels["A"]}),
-    ):
-        context = packet(cell, index, trajectories, blind, condition)
-        def orient(text):
-            if orientation == "swapped":
-                return LABELS.sub(lambda match: {"A": "B", "B": "A"}[match[0]], text)
-            return text
-
-        # Both orientations receive the same claim with remapped labels and no declared winner.
-        context["scope_to_verify"] = {
-            "clinical_issue": LABELS.sub("候选", finding["clinical_issue"]),
-            "checkpoints": finding["checkpoints"],
-            "proposed_contrast": orient(finding["contrast"]), "evidence": finding["evidence"],
-            "claimed_basis": orient(finding["preference_basis"]),
-            "claimed_implication": orient(finding["decision_implication"]),
-        }
+    for orientation in ("original", "swapped"):
+        context = verification_packet(cell, index, trajectories, labels, condition, finding,
+                                      swapped=orientation == "swapped")
         observed[orientation] = gateway.task(
             "verifier", context, folder / orientation, schema=VerifierOutput,
         )
