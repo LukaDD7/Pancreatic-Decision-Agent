@@ -1,0 +1,47 @@
+# Track B v0.4 可观察的序贯决策与自主反馈
+
+基线为 `d46afb785bbda528501c6891b6f0253d3ed8dcaf`。本入口从 PI 指定的 Track A 最终交付只读复制开发快照。入口重算许可摘要、文件摘要与每个冻结 User 前缀。传输桩回复、可见性说明和回执保存在审计侧。Solver 依照实际顺序收到冻结 User 及本轨迹经结构核对的既往回复。
+
+D0 沿用冻结 v2 输出。D1 和 D2 共享任务、输出契约、基础策略和指南。D1 向既往 Assistant 传入管理字段。D2 的最近一条既往 Assistant 额外包含 E/U。每次重复独立向路由发送。D1 与 D2 在首次请求的消息和参数逐字相同。
+
+## 复现
+
+在独立工作树中使用原项目的 Python 3.11 环境。现有项目配置从受许可的 Boyu 凭证读取实际端点。通过 `--v03` 指定既有 v0.3 实验目录可复用归档的路由标识和采样设置。Solver 最大输出由 4096 提升到 8192，各模型的三臂一致。Qwen 核验及 GLM 低推理设置沿用已验证配置。可用本地 PI-Review 或指定 SHA-256 的原交付 ZIP 作为 `--source`。使用 `--output` 时选择本工作树 `private/` 下的目录。
+
+```bash
+python -m scripts.cohort_construction.track_b_observable --stage prepare
+python -m scripts.cohort_construction.track_b_observable.legacy
+python -m scripts.cohort_construction.track_b_observable --stage all --workers 12
+python -m scripts.cohort_construction.track_b_observable.reporting --package
+```
+
+`prepare` 建立只读快照、Schema 和实际 System。`pilot` 按 PI 顺序执行两例指定轨迹。`solve` 执行主矩阵，`review` 从主试验回执开展独立评价、双向核验和一次策略重放。`all` 依次执行。重复运行时根据轨迹身份、实际请求和回复摘要恢复相同生成，新的重复使用独立路径。未完成前驱单列。定向修订只处理结构和定位，原输出与一致性矛盾各自保留。
+
+共同评审接收相同字段的匿名候选和截至评价 CP 的许可原文。机制评审先生成机会记录，再接收本 CP 的候选。Comparator 的每项发现锚定一个 CP。两次独立核验以该 CP 的合法前缀验证同一范围，偏好还原后方可进入 Pairwise 学习。策略提案按 Reflection、Contrast、Pairwise 逐层增加信息。部署核对接收通用拟部署正文和固定契约。主试验独立评价与机会记录隔离在学习输入之外。策略以哈希去重，在同一开发病例重放，并与额外 Frozen 重复比较。
+
+## 必需回归
+
+| 编号 | 真实链路与回归 |
+| --- | --- |
+| TB04-HISTORY-001 | 非数字顺序、缺号、隔离样本、首点请求一致及仅上一条 D2 状态。`test_tb04_history_001_normal_entrypoint_keeps_case_order_and_independent_repeats` |
+| TB04-HISTORY-002 | 出错前驱停止后续承接并列账。`test_tb04_history_002_no_missing_predecessor_injection` |
+| TB04-CONTRACT-001 | 缺字段局部修复。合法未知、选择与落实、Mode 冲突保留。`test_tb04_contract_001_repairs_only_bad_path_and_preserves_semantic_conflict` |
+| TB04-CONTRACT-002 | 模型将来源提示写进 E，旧程序误阻断可用回复。保留原件并只把规范 E 字段带入后继。`test_tb04_contract_002_raw_extra_e_citations_do_not_block_predecessor` |
+| TB04-REVIEW-001 | 重复引用和错引影响局部，早期核验前缀、原偏好、正反顺序保留。`test_tb04_review_001_scope_and_repair_keep_siblings_and_raw_preference` |
+| TB04-REVIEW-002 | 机制机会先于当前候选，首点没有虚构前驱。`test_tb04_review_002_opportunities_do_not_consume_current_candidates` |
+| TB04-LEARNING-001 | 学习条件嵌套，研究病例举例隔离，回放读取封存策略。`test_tb04_learning_001_nested_inputs_check_only_deployed_text_and_replay` |
+| TB04-REVIEW-003 | 换序只交换候选标签，保留 B 超及其他 A/B 医学术语。`test_tb04_review_003_swap_preserves_clinical_letter_terms` |
+| TB04-PRIVACY-001 | 讨论导出替换姓名、籍贯、机构、流水号和绝对日期，保留相对时间与临床测量。`test_tb04_privacy_001_discussion_projection_keeps_clinical_values` |
+| TB04-LEGACY-001 | 旧版整项定位拒绝可同时含合法、重复和晚期错引。`test_tb04_legacy_001_old_binding_drops_valid_sibling` |
+
+```bash
+python -m pytest -q \
+  scripts/cohort_construction/track_b_observable/test_pilot.py \
+  scripts/cohort_construction/explicit_state_pairwise_evolution/test_pilot.py \
+  scripts/cohort_construction/issue_level_evolution_pilot/test_study.py \
+  scripts/cohort_construction/pairwise_evolution_pilot/test_pilot.py \
+  scripts/cohort_construction/natural_decision_probe/test_probe.py \
+  tests/sequential/test_model_gateway.py
+```
+
+完整 PI 指令、真实病例、逐项模型原件、局部修订、阶段索引、哈希回执与中文报告保存在私有目录。讨论包使用病例研究短号和相对时间，附内部 SHA-256 清单。旧版回执只用于离线工程反事实。两个开发病例内的重放评价可观察行为与波动。
