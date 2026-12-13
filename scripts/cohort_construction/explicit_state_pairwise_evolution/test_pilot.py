@@ -210,3 +210,15 @@ def test_es03_evolve_001_nested_inputs_and_null_strategy_reuses_baseline(case, p
     assert (tmp_path / "strategies/Reflection/Decision-Strategy.diff").read_bytes() == b""
     assert evolve("Reflection", *args) == reflection and len(gateway.sent) == 1
     assert solver_system(prompts, prompts["base-strategy"], "A1") == (tmp_path / "strategies/Reflection/solver.system.txt").read_text()
+
+
+def test_es03_priv_001_discussion_redaction_preserves_clinical_measurements():
+    from datetime import date
+    from .reporting import redact
+
+    source = "2000-01-04某某市中心医院，影像号：X123456789。肿块3.1cm，血小板112×10^9/L。张某甲主治医师查房。"
+    exported = redact(source, date(2000, 1, 3))
+    assert "相对日+1" in exported and "流水号已去标识化" in exported and "机构已去标识化" in exported
+    assert "3.1cm" in exported and "112×10^9/L" in exported
+    assert "X123456789" not in exported and "2000-01-04" not in exported
+    assert "张某甲" not in exported and "主治医师查房" in exported
