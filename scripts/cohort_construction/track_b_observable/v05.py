@@ -74,12 +74,18 @@ def disk_case(path):
 
 
 def qualify(out, anchors, routes, args, point):
+    hold_file = out / "inventory" / "material-cutoff-holds.json"
+    holds = load(hold_file) if hold_file.is_file() else {}
     retained = {path.parent.parent.name: disk_case(path)
-                for path in (out / "expansion").glob("*/ingress/accepted-case.json")}
+                for path in (out / "expansion").glob("*/ingress/accepted-case.json")
+                if path.parent.parent.name not in holds}
     accepted, status = inventory(
         out, args.track_a, args.track_a_verifier, next(iter(anchors.values())).system, routes,
-        fallback=FALLBACK, exclude=EXCLUDED, retained=retained)
+        fallback=FALLBACK, exclude=EXCLUDED | holds.keys(), retained=retained)
     accepted = {**accepted, **{name: case for name, case in retained.items() if name not in accepted}}
+    for patient, hold in holds.items():
+        if patient in status["patients"] and patient not in EXCLUDED:
+            status["patients"][patient].update(status="NEEDS_REVIEW_MATERIAL_CUTOFF", reason=hold["reason"])
     qualified = {}
     for patient, case in accepted.items():
         folder = out / "expansion" / patient / "ingress"
@@ -259,7 +265,9 @@ def main():
             if not launch.is_file():
                 commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
                 freeze_file(launch, {"commit": commit, "started_at": now(), "initial_eligible": list(available),
-                                     "workers": args.workers, "log": "batch.log"})
+                                     "workers": args.workers, "log": "batch.log",
+                                     "initial_inventory_sha256": bytes_hash(
+                                         (out / "inventory/batch-start.json").read_bytes())})
             print(f"Frozen batch launch: {load(launch)['commit']}", flush=True)
 
             def cohort_run(folder, cohort, workers):
