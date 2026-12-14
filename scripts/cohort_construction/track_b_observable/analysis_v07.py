@@ -1651,7 +1651,7 @@ def package_archive(analysis, cases, indices):
     digest = sha256(package.read_bytes()).hexdigest()
     return {"path": str(package.resolve()), "size_bytes": package.stat().st_size,
             "sha256": digest, "file_count": len(files), "crc_ok": True,
-            "per_file_manifest": package.with_suffix(".manifest.json").name}
+            "per_file_manifest": "SHA256SUMS.txt"}
 
 
 def finalize_status(analysis, indices, package_receipt):

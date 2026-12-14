@@ -1,5 +1,7 @@
 from types import SimpleNamespace
+from zipfile import ZipFile
 
+from . import analysis_v07
 from .analysis_v07 import (
     audit_observation,
     make_case_analysis,
@@ -127,3 +129,20 @@ def test_pairwise_group_verification_keeps_no_claims_separate_from_completed_tas
     assert main["source_claims_in_completed_tasks"] > 0
     assert sum(row["planned_group_verification_tasks"] for row in summary
                if row["cohort"] == "local-review-expansion") == 34
+
+
+def test_package_receipt_points_to_embedded_checksum_manifest(tmp_path, monkeypatch):
+    output = tmp_path / "deliverables"
+    monkeypatch.setattr(analysis_v07, "DELIVERABLES", output)
+    monkeypatch.setattr(
+        analysis_v07,
+        "build_archive_files",
+        lambda *_args: ({"example.txt": b"example"}, []),
+    )
+
+    receipt = analysis_v07.package_archive({}, {}, {})
+
+    assert receipt["per_file_manifest"] == "SHA256SUMS.txt"
+    with ZipFile(receipt["path"]) as archive:
+        assert "SHA256SUMS.txt" in archive.namelist()
+        assert "example.txt" in archive.namelist()
