@@ -436,6 +436,11 @@ def _repeat_consistency(paired):
     return ({group: dict(values) for group, values in tally.items()}, stable_rows)
 
 
+def _review_is_usable(row):
+    usable = row.get("usable")
+    return row.get("status") == "COMPLETE" if usable is None else bool(usable)
+
+
 def _review_counts(out):
     result = {}
     for name, path in (("baseline_common", out / "baseline-reviews/common/index.json"),
@@ -443,10 +448,8 @@ def _review_counts(out):
                        ("fold_common", out / "fold-reviews/common-index.json"),
                        ("fold_longitudinal", out / "fold-reviews/longitudinal-index.json")):
         rows = load(path) if path.is_file() else []
-        result[name] = {"planned": len(rows), "usable": sum(
-                            bool(row.get("usable", row.get("status") == "COMPLETE")) for row in rows),
-                        "unreviewed_or_unusable": sum(not row.get("usable", row.get("status") == "COMPLETE")
-                                                       for row in rows),
+        result[name] = {"planned": len(rows), "usable": sum(_review_is_usable(row) for row in rows),
+                        "unreviewed_or_unusable": sum(not _review_is_usable(row) for row in rows),
                         "status_counts": dict(Counter(str(row.get("status") or "UNKNOWN") for row in rows))}
     return result
 

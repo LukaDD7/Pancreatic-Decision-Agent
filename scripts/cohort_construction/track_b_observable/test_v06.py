@@ -681,11 +681,14 @@ def test_v06_reporting_counts_complete_longitudinal_reviews_and_preserves_usage_
     index_rows = (
         ("baseline-reviews/common/index.json", [{"usable": True}, {"usable": False}]),
         ("baseline-reviews/longitudinal/index.json", [
-            {"status": "COMPLETE"}, {"status": "COMPLETE"}, {"status": "PARTIAL"},
-            {"status": "TRANSPORT_OUTCOME_UNKNOWN"},
+            {"usable": None, "status": "COMPLETE"}, {"usable": None, "status": "COMPLETE"},
+            {"usable": None, "status": "PARTIAL"},
+            {"usable": None, "status": "TRANSPORT_OUTCOME_UNKNOWN"},
         ]),
         ("fold-reviews/common-index.json", [{"usable": True}]),
-        ("fold-reviews/longitudinal-index.json", [{"status": "COMPLETE"}, {"status": "PARTIAL"}]),
+        ("fold-reviews/longitudinal-index.json", [
+            {"usable": None, "status": "COMPLETE"}, {"usable": None, "status": "PARTIAL"},
+        ]),
     )
     for relative, rows in index_rows:
         path = out / relative
