@@ -16,7 +16,7 @@ from .__main__ import DEEPSEEK, KIMI
 from .inputs import V03, load, require, text_hash
 from .mechanism import GOOD
 from . import privacy as privacy_module
-from .privacy import clean, identifiers, verify_export
+from .privacy import ABSOLUTE, clean, identifiers, verify_export
 from .solver import Job
 from .v041_reporting import case_origin
 from .v06 import DIRECT_EVENTS, FOLDS, GROUPS, PATIENTS
@@ -262,10 +262,13 @@ def _privacy_scan_input(text):
     token_count = re.compile(r"(?i)((?:prompt|completion|total)[ _-]?tokens(?:_reported)?[^\d\n]{0,12})\d{7,}")
     text = token_count.sub(r"\1[TOKEN_COUNT]", text)
     text = _map_usage_table_token_totals(text, lambda _count: "[TOKEN_COUNT]")
-    return re.sub(r"\b[a-fA-F0-9]{64}\b", "[SHA256]", text)
+    text = re.sub(r"\b[a-fA-F0-9]{64}\b", "[SHA256]", text)
+    return ABSOLUTE.sub("[DATE]", text)
 
 
 def _map_usage_table_token_totals(text, replace):
+    if "总 Token" not in text:
+        return text
     lines = text.splitlines()
     token_column = None
     found_token_column = False

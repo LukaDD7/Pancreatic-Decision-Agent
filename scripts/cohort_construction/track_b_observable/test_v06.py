@@ -721,6 +721,7 @@ def test_v06_reporting_counts_complete_longitudinal_reviews_and_preserves_usage_
     verify_export(safe_for_scan, {"name": set(), "address": set(), "identifier": set(), "phone": set()}, set())
     assert _map_usage_table_token_totals("plain prompt\n", lambda value: value) == "plain prompt\n"
     assert "[SHA256]" in _privacy_scan_input("checksum " + "1" * 64)
+    assert "[DATE]" in _privacy_scan_input("dated export name 20261214.md")
 
 
 def test_v06_report_resume_reuses_the_frozen_final_track_a_inventory(out, monkeypatch):
