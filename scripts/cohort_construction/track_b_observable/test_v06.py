@@ -19,7 +19,8 @@ from . import v06
 from .v06 import (DEFAULT_PREVIOUS, DIRECT_EVENTS, FOLDS, PATIENTS, V06DirectBehavior,
                   V06Summary, audit_pilot_scope, load_cases, validate_actual_models)
 from .v06_reporting import (direct_grid_totals, deliver, record_offline_recount,
-                            _privacy_scan_input, _protect_usage_table_token_totals, _review_counts)
+                            _map_usage_table_token_totals, _privacy_scan_input,
+                            _protect_usage_table_token_totals, _review_counts)
 
 
 @pytest.fixture
@@ -718,4 +719,6 @@ def test_v06_reporting_counts_complete_longitudinal_reviews_and_preserves_usage_
     safe_for_scan = _privacy_scan_input(cleaned)
     assert "12345678" not in safe_for_scan
     verify_export(safe_for_scan, {"name": set(), "address": set(), "identifier": set(), "phone": set()}, set())
+    assert _map_usage_table_token_totals("plain prompt\n", lambda value: value) == "plain prompt\n"
+    assert "[SHA256]" in _privacy_scan_input("checksum " + "1" * 64)
 

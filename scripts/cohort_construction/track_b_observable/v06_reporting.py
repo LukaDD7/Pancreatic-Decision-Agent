@@ -261,17 +261,20 @@ def _privacy_scan_input(text):
     # Provider token totals are long numeric values but are execution telemetry, not identifiers.
     token_count = re.compile(r"(?i)((?:prompt|completion|total)[ _-]?tokens(?:_reported)?[^\d\n]{0,12})\d{7,}")
     text = token_count.sub(r"\1[TOKEN_COUNT]", text)
-    return _map_usage_table_token_totals(text, lambda _count: "[TOKEN_COUNT]")
+    text = _map_usage_table_token_totals(text, lambda _count: "[TOKEN_COUNT]")
+    return re.sub(r"\b[a-fA-F0-9]{64}\b", "[SHA256]", text)
 
 
 def _map_usage_table_token_totals(text, replace):
     lines = text.splitlines()
     token_column = None
+    found_token_column = False
     for index, line in enumerate(lines):
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")] if line.startswith("|") else []
         if token_column is None:
             if "总 Token" in cells:
                 token_column = cells.index("总 Token")
+                found_token_column = True
             continue
         if not line.strip():
             token_column = None
@@ -281,7 +284,10 @@ def _map_usage_table_token_totals(text, replace):
             continue
         cells[token_column] = replace(cells[token_column])
         lines[index] = "| " + " | ".join(cells) + " |"
-    return "\n".join(lines)
+    if not found_token_column:
+        return text
+    separator = "\r\n" if "\r\n" in text else "\n"
+    return separator.join(lines) + (separator if text.endswith(("\n", "\r")) else "")
 
 
 def _protect_usage_table_token_totals(text):
