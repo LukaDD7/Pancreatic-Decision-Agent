@@ -722,3 +722,14 @@ def test_v06_reporting_counts_complete_longitudinal_reviews_and_preserves_usage_
     assert _map_usage_table_token_totals("plain prompt\n", lambda value: value) == "plain prompt\n"
     assert "[SHA256]" in _privacy_scan_input("checksum " + "1" * 64)
 
+
+def test_v06_report_resume_reuses_the_frozen_final_track_a_inventory(out, monkeypatch):
+    receipt = {"point": "final", "candidate_patient_identifiers": ["SCALE-01"]}
+    freeze_file(out / "inventory/track-a-final.json", receipt)
+
+    def unexpected_readback(*_args, **_kwargs):
+        raise AssertionError("final source readback should be reused during report recovery")
+
+    monkeypatch.setattr(v06, "current_track_a_readback", unexpected_readback)
+    assert v06.read_final_track_a_inventory(out) == receipt
+

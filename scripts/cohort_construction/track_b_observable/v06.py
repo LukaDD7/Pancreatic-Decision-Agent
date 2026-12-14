@@ -758,7 +758,7 @@ def audit_replay_inputs(out, cases, routes):
 
 def report(out, previous, cases, inventory):
     from .v06_reporting import deliver
-    final_inventory = current_track_a_readback(out, "final")
+    final_inventory = read_final_track_a_inventory(out)
     frozen_start = load(out / "inventory/track-a-start.json")
     after_review = load(out / "inventory/track-a-after-six-case-review.json")
     freeze_file(out / "inventory/track-a-final-diff.json", {
@@ -782,6 +782,11 @@ def report(out, previous, cases, inventory):
                   running=[] if complete else ["计划任务仍有阶段未完成，按 STATUS.md 所列恢复命令继续。"],
                   next_step="实验完成。" if complete else "继续尚未完成阶段，再重出最终报告包。")
     return files
+
+
+def read_final_track_a_inventory(out):
+    receipt = out / "inventory/track-a-final.json"
+    return load(receipt) if receipt.is_file() else current_track_a_readback(out, "final")
 
 
 def main():
