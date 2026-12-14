@@ -173,6 +173,7 @@ def _cleaner(cases, previous):
         if isinstance(value, list):
             return [scrub(item, patient) for item in value]
         if isinstance(value, str):
+            value, token_markers = _protect_usage_table_token_totals(value)
             value = clean(value, origins.get(patient), values, facilities)
             for identifier in sorted(
                 set().union(values["name"], values["address"], values["identifier"],
@@ -180,6 +181,8 @@ def _cleaner(cases, previous):
             ):
                 if len(identifier) >= 2:
                     value = value.replace(identifier, "[已去标识化]")
+            for marker, count in token_markers.items():
+                value = value.replace(marker, count)
 
         def replace_root(item):
             if isinstance(item, str):
@@ -257,7 +260,41 @@ def _patient_for_path(path):
 def _privacy_scan_input(text):
     # Provider token totals are long numeric values but are execution telemetry, not identifiers.
     token_count = re.compile(r"(?i)((?:prompt|completion|total)[ _-]?tokens(?:_reported)?[^\d\n]{0,12})\d{7,}")
-    return token_count.sub(r"\1[TOKEN_COUNT]", text)
+    text = token_count.sub(r"\1[TOKEN_COUNT]", text)
+    return _map_usage_table_token_totals(text, lambda _count: "[TOKEN_COUNT]")
+
+
+def _map_usage_table_token_totals(text, replace):
+    lines = text.splitlines()
+    token_column = None
+    for index, line in enumerate(lines):
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")] if line.startswith("|") else []
+        if token_column is None:
+            if "总 Token" in cells:
+                token_column = cells.index("总 Token")
+            continue
+        if not line.strip():
+            token_column = None
+            continue
+        if not cells or token_column >= len(cells):
+            token_column = None
+            continue
+        cells[token_column] = replace(cells[token_column])
+        lines[index] = "| " + " | ".join(cells) + " |"
+    return "\n".join(lines)
+
+
+def _protect_usage_table_token_totals(text):
+    markers = {}
+
+    def protect(count):
+        if not count.isdecimal():
+            return count
+        marker = f"AGGREGATEDTOKENCOUNT{chr(ord('A') + len(markers))}"
+        markers[marker] = count
+        return marker
+
+    return _map_usage_table_token_totals(text, protect), markers
 
 
 def _package_sources(out, previous, cases, scrub, values, facilities):
@@ -406,9 +443,11 @@ def _review_counts(out):
                        ("fold_common", out / "fold-reviews/common-index.json"),
                        ("fold_longitudinal", out / "fold-reviews/longitudinal-index.json")):
         rows = load(path) if path.is_file() else []
-        result[name] = {"planned": len(rows), "usable": sum(bool(row.get("usable")) for row in rows),
+        result[name] = {"planned": len(rows), "usable": sum(
+                            bool(row.get("usable", row.get("status") == "COMPLETE")) for row in rows),
                         "unreviewed_or_unusable": sum(not row.get("usable", row.get("status") == "COMPLETE")
-                                                       for row in rows)}
+                                                       for row in rows),
+                        "status_counts": dict(Counter(str(row.get("status") or "UNKNOWN") for row in rows))}
     return result
 
 
@@ -500,6 +539,12 @@ def _render_one_page(metrics):
     plan = metrics["plan"]
     stability = metrics["offline_v05_recount"]["repeat_direction_stability"]
     replay = metrics["replay"]
+    baseline_longitudinal = metrics["review_counts"]["baseline_longitudinal"]
+    incomplete_statuses = baseline_longitudinal["status_counts"]
+    incomplete_summary = "、".join(
+        f"{status} {count}" for status, count in sorted(incomplete_statuses.items())
+        if status != "COMPLETE"
+    ) or "无"
     proposals = metrics["strategies"]
     deployed = [row for row in proposals if row.get("deployed")]
     lines = [
@@ -516,9 +561,9 @@ def _render_one_page(metrics):
         f"D1 两次 Mode 不同 {stability['by_arm']['D1']['different']}/{stability['by_arm']['D1']['paired']}，"
         f"D2 为 {stability['by_arm']['D2']['different']}/{stability['by_arm']['D2']['paired']}。"
         f"本轮 Kimi 基线共同评价可用 {metrics['review_counts']['baseline_common']['usable']}/"
-        f"{metrics['review_counts']['baseline_common']['planned']}，纵向四类评价可用 "
-        f"{metrics['review_counts']['baseline_longitudinal']['usable']}/"
-        f"{metrics['review_counts']['baseline_longitudinal']['planned']}。", "",
+        f"{metrics['review_counts']['baseline_common']['planned']}，纵向四类评价完整 "
+        f"{baseline_longitudinal['usable']}/{baseline_longitudinal['planned']}；"
+        f"未完整状态为 {incomplete_summary}。", "",
         "## 策略生成与应用", "",
         f"三折共生成 {metrics['strategy_count']}/9 项提案，其中 {metrics['deployed_strategy_count']} 项通过部署检查。"
         f"回放包含 {replay['trajectories']}/48 条轨迹，采用 {replay['adopted_decisions']}/"
@@ -661,6 +706,11 @@ def _write_reports(out, metrics, scrub, values, facilities):
         "repeat_consistency": metrics["repeat_consistency"],
         "repeat_consistent_direction_examples": metrics["repeat_consistent_direction_examples"],
         "interpretation": "Kimi 为模型代理，不是医生 Reference。"}))
+    usage = scrub({"source": "按物理请求与响应回执汇总。",
+                   "by_requested_model": metrics["calls"]})
+    usage_text = json.dumps(usage, ensure_ascii=False, indent=2) + "\n"
+    verify_export(_privacy_scan_input(usage_text), values, facilities)
+    (out / "model-usage-summary.json").write_text(usage_text, encoding="utf-8")
     _ = output_root
 
 
@@ -716,7 +766,8 @@ def deliver(out, previous, cases, inventory):
         "external_sha256_manifest": "Track-B-v0.6-SHA256SUMS.txt"})
     external_files = [out / ONE_PAGE, out / REPORT, out / "fold-pair-results.json", target,
                       out / "plan.json", out / "pilot.json", out / "package-audit.json",
-                      out / "engineering/v05-offline-recount.json"]
+                      out / "engineering/v05-offline-recount.json", out / "model-usage-summary.json",
+                      out / "engineering/report-generation-v0.6.1-correction.json"]
     external_files = [path for path in external_files if path.is_file()]
     (out / "Track-B-v0.6-SHA256SUMS.txt").write_text("".join(
         f"{_bytes_hash(path.read_bytes())}  {path.relative_to(out).as_posix()}\n"

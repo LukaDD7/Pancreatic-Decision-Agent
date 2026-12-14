@@ -18,7 +18,8 @@ from .test_pilot import ROUTE, TEST_MODEL, case, output, reply
 from . import v06
 from .v06 import (DEFAULT_PREVIOUS, DIRECT_EVENTS, FOLDS, PATIENTS, V06DirectBehavior,
                   V06Summary, audit_pilot_scope, load_cases, validate_actual_models)
-from .v06_reporting import direct_grid_totals, deliver, record_offline_recount
+from .v06_reporting import (direct_grid_totals, deliver, record_offline_recount,
+                            _privacy_scan_input, _protect_usage_table_token_totals, _review_counts)
 
 
 @pytest.fixture
@@ -671,4 +672,47 @@ def test_v06_review_task_key_001_uses_string_keys_and_marks_missing_mode_unrevie
                 row["status"] = "CANDIDATE_INVALID"
         index_path.write_text(json.dumps(rows), encoding="utf-8")
     assert v06.fold_review_indexes_ready(out, {patient.patient: patient}, 1)
+
+
+def test_v06_reporting_counts_complete_longitudinal_reviews_and_preserves_usage_totals(tmp_path):
+    from .privacy import verify_export
+
+    out = tmp_path / "study"
+    index_rows = (
+        ("baseline-reviews/common/index.json", [{"usable": True}, {"usable": False}]),
+        ("baseline-reviews/longitudinal/index.json", [
+            {"status": "COMPLETE"}, {"status": "COMPLETE"}, {"status": "PARTIAL"},
+            {"status": "TRANSPORT_OUTCOME_UNKNOWN"},
+        ]),
+        ("fold-reviews/common-index.json", [{"usable": True}]),
+        ("fold-reviews/longitudinal-index.json", [{"status": "COMPLETE"}, {"status": "PARTIAL"}]),
+    )
+    for relative, rows in index_rows:
+        path = out / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(rows), encoding="utf-8")
+
+    counts = _review_counts(out)
+    assert counts["baseline_longitudinal"] == {
+        "planned": 4, "usable": 2, "unreviewed_or_unusable": 2,
+        "status_counts": {"COMPLETE": 2, "PARTIAL": 1, "TRANSPORT_OUTCOME_UNKNOWN": 1},
+    }
+    assert counts["fold_longitudinal"] == {
+        "planned": 2, "usable": 1, "unreviewed_or_unusable": 1,
+        "status_counts": {"COMPLETE": 1, "PARTIAL": 1},
+    }
+
+    table = ("| 请求模型 | 物理请求 | 有响应 | 返回模型 | 总 Token | 耗时秒 | 成本 |\n"
+             "| --- | --- | --- | --- | --- | --- | --- |\n"
+             "| model-x | 76543210 | 439 | {'model-x': 439} | 12345678 | 12.5 | 未提供 |")
+    protected, markers = _protect_usage_table_token_totals(table)
+    cleaned = protected.replace("76543210", "[流水号已去标识化]")
+    for marker, count in markers.items():
+        cleaned = cleaned.replace(marker, count)
+
+    assert "12345678" in cleaned
+    assert "76543210" not in cleaned
+    safe_for_scan = _privacy_scan_input(cleaned)
+    assert "12345678" not in safe_for_scan
+    verify_export(safe_for_scan, {"name": set(), "address": set(), "identifier": set(), "phone": set()}, set())
 
