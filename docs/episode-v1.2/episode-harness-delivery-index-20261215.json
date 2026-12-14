@@ -1,8 +1,13 @@
 {
   "schema_version": "episode-harness-deidentified-delivery-index/v1",
-  "snapshot_as_of_utc": "2026-12-14T15:58:10.604594+00:00",
+  "snapshot_as_of_utc": "2026-12-14T16:48:30.381132+00:00",
   "reporting_date_local": "2026-12-15",
   "purpose": "Episode Harness 当前结果的脱敏状态与消费者读取索引",
+  "source_code_revisions": {
+    "track_a_baseline": "b30d0f39c5e5",
+    "track_a_execution": "601a74ee98c0",
+    "prior_scale_execution": "545f974f0019"
+  },
   "scope": {
     "new_track_a_patients": 30,
     "existing_scale_patients": 10,
@@ -39,14 +44,14 @@
       "all_three_models_readable": 0
     },
     "row_status_counts": {
-      "completed": 13,
       "completed_with_local_review": 13,
-      "incomplete_no_readback": 3,
-      "failed": 6,
-      "incomplete_prefix_readable": 5,
-      "quarantined_prior_unknown": 9,
+      "completed": 13,
+      "quarantined_prior_unknown": 8,
       "not_started": 69,
-      "running": 2
+      "failed": 7,
+      "failed_outcome_unknown": 2,
+      "incomplete_no_readback": 3,
+      "incomplete_prefix_readable": 5
     },
     "per_cohort_model": {
       "track_a": {
@@ -69,7 +74,7 @@
             "completed": 4,
             "quarantined_prior_unknown": 2,
             "completed_with_local_review": 1,
-            "running": 1,
+            "failed": 1,
             "not_started": 22
           }
         },
@@ -80,7 +85,7 @@
           "status_counts": {
             "quarantined_prior_unknown": 4,
             "not_started": 25,
-            "running": 1
+            "failed_outcome_unknown": 1
           }
         }
       },
@@ -111,26 +116,27 @@
           "status_counts": {
             "incomplete_no_readback": 3,
             "incomplete_prefix_readable": 5,
-            "quarantined_prior_unknown": 1,
+            "failed_outcome_unknown": 1,
             "completed_with_local_review": 1
           }
         }
       }
     },
     "definitions": {
-      "readable_decision_points": "仅计消费者返回且冻结 turn 摘要与来源绑定校验通过的时点。局部待审标记另列。",
-      "continuous_segments": "按消费者回放中 reset 或上下文前驱不等于上一时点的边界计段。",
-      "valid_episode_predecessor_points": "Episode 的 predecessor_cp 指向同一可读序列中较早时点的数量。",
-      "valid_replay_context_predecessor_points": "episode_adjacent_from 指向同一可读序列中较早时点的数量。该字段仅表示回放上下文前驱。",
-      "single_point_patient": "至少一个可读决策时点的独立脱敏患者。",
-      "longitudinal_patient": "至少两个可读决策时点，且至少一个 Episode 显式前驱指向更早可读时点的独立脱敏患者。",
-      "local_review_checkpoint_aliases": "程序局部待审 CP 标记，不表示临床错误，也不是医生 Reference。null 表示该臂未形成足够审计信息。"
+      "readable_decision_points": "消费者读取成功且冻结 turn 摘要与来源绑定校验通过的时点。局部待审标记另列。",
+      "continuous_segments": "按 reset 或回放上下文前驱不等于上一时点的边界划分。",
+      "valid_episode_predecessor_points": "Episode predecessor_cp 指向同一可读臂内较早可读时点的数量。",
+      "valid_replay_context_predecessor_points": "episode_adjacent_from 指向同一可读臂内较早时点的数量，只表示回放上下文。",
+      "single_point_patient": "至少一个模型臂有可读决策时点的独立脱敏患者。",
+      "longitudinal_patient": "至少一个模型臂含两个或更多可读时点，且至少一个 Episode 显式前驱指向更早可读时点的独立患者。",
+      "local_review_checkpoint_aliases": "程序局部待审 CP。该标记不表示临床错误，也不构成医生 Reference。",
+      "unfinished_reason": "从运行索引或审计记录保留的阶段、任务及错误码，不含请求标识或路径。"
     },
     "consumer_versions": {
-      "track_a": "按本次运行索引记录的执行版本离线回读。",
-      "prior_scale": "按既有交叉运行版本离线回读。"
+      "track_a": "601a74ee98c0",
+      "prior_scale": "545f974f0019"
     },
-    "review_marker_handling": "回读验证结构、冻结 turn 摘要与来源绑定。局部待审点继续单列，不作为临床错误标签或自动排除依据。"
+    "review_marker_handling": "局部待审点继续单列。回读确认运行产物结构、冻结 turn 摘要和来源绑定，不将局部待审标记用于患者排除。"
   },
   "identity_overlap": {
     "track_a_case_count_compared_with_scale_01_to_10": 30,
@@ -203,7 +209,7 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "EXTERNAL_OUTCOME_UNKNOWN"
+      "unfinished_reason": "discovery/001: PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN [OUTCOME_UNKNOWN, OUTCOME_UNKNOWN]"
     },
     {
       "cohort": "track_a_expansion",
@@ -217,7 +223,7 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "EXTERNAL_OUTCOME_UNKNOWN"
+      "unfinished_reason": "discovery/001: PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN [OUTCOME_UNKNOWN]"
     },
     {
       "cohort": "track_a_expansion",
@@ -231,7 +237,7 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "EXTERNAL_OUTCOME_UNKNOWN"
+      "unfinished_reason": "discovery/003: PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN [OUTCOME_UNKNOWN, OUTCOME_UNKNOWN]"
     },
     {
       "cohort": "track_a_expansion",
@@ -259,7 +265,7 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "EXTERNAL_OUTCOME_UNKNOWN"
+      "unfinished_reason": "discovery/001: PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN [OUTCOME_UNKNOWN]"
     },
     {
       "cohort": "track_a_expansion",
@@ -273,7 +279,7 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "EXTERNAL_OUTCOME_UNKNOWN"
+      "unfinished_reason": "discovery/003: SUCCESS [OUTCOME_UNKNOWN, SUCCESS]; earlier attempt unknown and later retry success is recorded, isolation remains"
     },
     {
       "cohort": "track_a_expansion",
@@ -331,7 +337,7 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": [],
-      "unfinished_reason": "NO_CONSUMABLE_CHECKPOINTS"
+      "unfinished_reason": "NO_CONSUMABLE_CHECKPOINTS; evidence-visibility/CP02: PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN"
     },
     {
       "cohort": "track_a_expansion",
@@ -345,7 +351,7 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "GATEWAY_TERMINAL_PROVIDER_ERROR:PROVIDER_HTTP_ERROR"
+      "unfinished_reason": "GATEWAY_TERMINAL_PROVIDER_ERROR:PROVIDER_HTTP_ERROR; discovery/001: PROVIDER_HTTP_ERROR [FAILED]; HTTP 400"
     },
     {
       "cohort": "track_a_expansion",
@@ -375,7 +381,7 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": [],
-      "unfinished_reason": "EXTERNAL_OUTCOME_UNKNOWN"
+      "unfinished_reason": "evidence-visibility/CP03: PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN [OUTCOME_UNKNOWN]"
     },
     {
       "cohort": "track_a_expansion",
@@ -413,7 +419,7 @@
       "cohort": "track_a_expansion",
       "patient_alias": "TRACKA-006",
       "reconstruction_model": "glm-5.3",
-      "status": "quarantined_prior_unknown",
+      "status": "failed_outcome_unknown",
       "source_status": "FAILED",
       "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
       "readable_decision_points": 0,
@@ -421,7 +427,7 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "EXTERNAL_OUTCOME_UNKNOWN_NO_REDISPATCH"
+      "unfinished_reason": "EXTERNAL_OUTCOME_UNKNOWN_NO_REDISPATCH; discovery/004: PROVIDER_ATTEMPT_DEADLINE_OUTCOME_UNKNOWN [OUTCOME_UNKNOWN]"
     },
     {
       "cohort": "track_a_expansion",
@@ -458,15 +464,15 @@
       "cohort": "track_a_expansion",
       "patient_alias": "TRACKA-007",
       "reconstruction_model": "glm-5.3",
-      "status": "running",
-      "source_status": "RUNNING",
-      "request_completion": "IN_PROGRESS",
+      "status": "quarantined_prior_unknown",
+      "source_status": "COMPLETED",
+      "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
       "readable_decision_points": 0,
       "continuous_segments": 0,
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
-      "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "IN_PROGRESS_AT_SNAPSHOT"
+      "local_review_checkpoint_aliases": [],
+      "unfinished_reason": "EXTERNAL_OUTCOME_UNKNOWN; consumer readback receipt absent; latest ledger step evidence-visibility/CP02: SUCCESS [SUCCESS]"
     },
     {
       "cohort": "track_a_expansion",
@@ -480,21 +486,21 @@
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "GATEWAY_TERMINAL_PROVIDER_ERROR:PROVIDER_HTTP_ERROR"
+      "unfinished_reason": "GATEWAY_TERMINAL_PROVIDER_ERROR:PROVIDER_HTTP_ERROR; discovery/001: PROVIDER_HTTP_ERROR [FAILED]; HTTP 400"
     },
     {
       "cohort": "track_a_expansion",
       "patient_alias": "TRACKA-008",
       "reconstruction_model": "deepseek-v4-pro-0813",
-      "status": "running",
-      "source_status": "RUNNING",
-      "request_completion": "RUNNING",
+      "status": "failed",
+      "source_status": "FAILED",
+      "request_completion": "TERMINAL",
       "readable_decision_points": 0,
       "continuous_segments": 0,
       "valid_episode_predecessor_points": 0,
       "valid_replay_context_predecessor_points": 0,
       "local_review_checkpoint_aliases": null,
-      "unfinished_reason": "IN_PROGRESS_AT_SNAPSHOT"
+      "unfinished_reason": "'NoneType' object is not iterable; cp-adjudication/construction-experiment: SUCCESS [SUCCESS]"
     },
     {
       "cohort": "track_a_expansion",
@@ -1739,9 +1745,9 @@
       "cohort": "prior_scale",
       "patient_alias": "SCALE-07",
       "reconstruction_model": "glm-5.3",
-      "status": "quarantined_prior_unknown",
+      "status": "failed_outcome_unknown",
       "source_status": "FAILED",
-      "request_completion": null,
+      "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
       "readable_decision_points": 0,
       "continuous_segments": 0,
       "valid_episode_predecessor_points": 0,
