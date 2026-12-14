@@ -93,6 +93,23 @@ def file_manifest(root: Path) -> tuple[list[str], int]:
     return rows, total_bytes
 
 
+def write_artifact_manifest(root: Path) -> dict[str, Any]:
+    target = root / "Track-B-v0.6.3-SHA256SUMS.txt"
+    rows, total_bytes = [], 0
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink() or path == target:
+            continue
+        with path.open("rb") as stream:
+            checksum = file_digest(stream, "sha256").hexdigest()
+        relative = path.relative_to(root).as_posix()
+        rows.append(f"{checksum}  {relative}\n")
+        total_bytes += path.stat().st_size
+    content = "".join(rows).encode("utf-8")
+    target.write_bytes(content)
+    return {"manifest": target.name, "sha256": bytes_hash(content),
+            "file_count": len(rows), "total_bytes": total_bytes}
+
+
 def preserve_source_readback(source: Path, output: Path) -> dict[str, Any]:
     """Record a full source-tree digest before any repaired request is sent."""
 
@@ -656,7 +673,8 @@ def audit_review_receipts(review_output: Path, source: Path, routes: dict[str, A
         if planned_request:
             require(request["sha256"] == planned_request["expected_request_sha256"], "REVIEW_REVISED_PAYLOAD_MISMATCH")
             if reused:
-                original_folder = Path(plan["source_root"]) / relative
+                original_folder = (Path(plan["source_root"]) / plan.get("source_review_directory", "fold-reviews")
+                                   / Path(relative).relative_to("fold-reviews"))
                 require(path.read_bytes() == (original_folder / "request.json").read_bytes()
                         and (folder / "response.json").read_bytes() == (original_folder / "response.json").read_bytes(),
                         "REVIEW_REUSED_RESPONSE_CHANGED")
@@ -667,6 +685,7 @@ def audit_review_receipts(review_output: Path, source: Path, routes: dict[str, A
     require(planned.keys() <= {row["path"] for row in rows}, "REVIEW_ROUTE_RECOVERY_INCOMPLETE")
     return {"requested_model": KIMI, "route_parameters": route["parameters"], "prompt_configuration": REVIEW_PROMPTS,
             "system_sha256": {name: text_hash(system) for name, system in systems.items()},
+            "source_review_directory": plan.get("source_review_directory", "fold-reviews") if plan else None,
             "reused_request_count": counts["reused"], "sent_request_count": counts["sent"], "requests": rows}
 
 
@@ -743,6 +762,24 @@ def action_change_text(change: dict[str, Any], field: str) -> str:
         right = "、".join(action_text(action) for action in item["strategy"])
         items.append(f"Frozen 为 {left}<br>策略臂为 {right}")
     return markdown_cell("<br>".join(items) if items else "无同类行动文本变化")
+
+
+def condition_change_text(change: dict[str, Any]) -> str:
+    if not change.get("available"):
+        return "候选条件缺失"
+    if not change["conditions_changed"]:
+        return "无"
+
+    def render(items):
+        if not items:
+            return "无"
+        return "<br>".join(
+            f"{item['condition']}（管理影响为{item['management_implication']}）"
+            if isinstance(item, dict) else str(item) for item in items
+        )
+
+    return markdown_cell(f"Frozen：{render(change['frozen_conditions'])}<br>"
+                         f"策略臂：{render(change['strategy_conditions'])}")
 
 
 def mapped_judgment(row: dict[str, Any] | None, labels: dict[str, str] | None = None) -> tuple[str | None, str | None]:
@@ -980,7 +1017,8 @@ def render_report(output: Path, strategy_records: dict[tuple[str, str], dict[str
              "初次补跑的评审入口曾把整条轨迹传给配对评审，触发 `KeyError: mode`，随后改为传入该时点候选。",
              f"- Kimi 路由、温度和实际首答 System 与封存配置一致。定位校验沿用原配置。"
              f"本轮配置校正复用 {summary['review_reused_request_count']} 条相同请求的回执，"
-             f"实发 {summary['review_sent_request_count']} 条补答，保留校正前的回执。",
+             f"实发 {summary['review_sent_request_count']} 条定向补答。校正前的请求、回答和索引保存在 "
+             "`review-before-route-alignment/`，没有被当成本次结果。",
              "- 统计按每次评审的盲签映射还原 Frozen 与策略臂。两次判定均可用的组合进入一致性分母。"
              "封存参照的两臂使用同一基础策略，臂名仅用于保持盲签映射和比较方向。", "",
              "## 策略解析和实发检查", "",
@@ -1061,8 +1099,8 @@ def render_report(output: Path, strategy_records: dict[tuple[str, str], dict[str
             if note:
                 refs = "、".join(note["sources"])
                 lines += [f"适用性为{note['status']}。{note['basis']}（{refs}）。", ""]
-            lines += ["| 重复 | Mode / 方向，Frozen → 策略臂 | 下一步，Frozen → 策略臂 | 新增行动 | 删除行动 | 同类行动的内容或时序变化 | Kimi 判定或缺评原因 |",
-                      "| --- | --- | --- | --- | --- | --- | --- |"]
+            lines += ["| 重复 | Mode / 方向，Frozen → 策略臂 | 下一步，Frozen → 策略臂 | 新增行动 | 删除行动 | 同类行动的内容或时序变化 | 条件变化 | Kimi 判定或缺评原因 |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- |"]
         mode = (f"{change['frozen_mode']} / {change['frozen_direction']} → "
                 f"{change['strategy_mode']} / {change['strategy_direction']}")
         judgment = common["mapped_judgment"] or missing_text(common["missing_reason"], common["missing_detail"])
@@ -1074,7 +1112,7 @@ def render_report(output: Path, strategy_records: dict[tuple[str, str], dict[str
         next_step = markdown_cell(f"{change['frozen_next_step']}<br>→ {change['strategy_next_step']}")
         lines.append(f"| r{row['repeat']} | {mode} | {next_step} | {action_change_text(change, 'actions_added')} | "
                      f"{action_change_text(change, 'actions_removed')} | {action_change_text(change, 'actions_modified')} | "
-                     f"{markdown_cell(judgment)} |")
+                     f"{condition_change_text(change)} | {markdown_cell(judgment)} |")
         if row["repeat"] == 2:
             lines.append("")
     lines.extend(["", "## 回执", "", "- `decision-change-ledger.json` 逐时点行动、评审及适用判断。",
@@ -1082,9 +1120,14 @@ def render_report(output: Path, strategy_records: dict[tuple[str, str], dict[str
                   "- `review-route-audit.json` 原 Kimi 配置、请求、返回模型和复用凭据。",
                   "- `preflight-B-C.json` 与 `trajectory-repair-index.json` 实发策略、前缀及前驱核验。",
                   "- `source-v0.6-readback-after.json` 原封存目录逐文件读回。",
-                  "- 正式采用的 Kimi 回执位于 `review-route-aligned/`。"])
+                  "- 正式采用的 Kimi 回执位于 `review-route-aligned/`。",
+                  "- `Track-B-v0.6.3-SHA256SUMS.txt` 列出本补跑目录全部文件的 SHA-256。"])
     if "research_readback_sha256" in summary:
         lines.append("- [重点时点回读](research-readback.md) 复核双重复偏好及其原文依据。")
+    if "verification" in summary:
+        verification = summary["verification"]
+        lines.append(f"- `full-regression-final.log` 既有与新增回归 {verification['passed']}/{verification['collected']} 项通过。")
+        lines.append("- `verification-receipt.json` 记录完整命令、测试结果和隐私扫描回执。")
     (output / "Track-B-v0.6.3-修复补跑报告.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1168,6 +1211,7 @@ def run(source: Path, previous: Path, output: Path, workers: int, *, report_only
         "review_reused_request_count": review_audit["reused_request_count"],
         "review_sent_request_count": review_audit["sent_request_count"],
         "review_results": review_path.relative_to(output).as_posix(),
+        "review_misaligned_results_preserved": "review-before-route-alignment/review-repair-results.json",
         "repeat_counts": consistency["by_group"],
         "analysis_code_sha256": bytes_hash(Path(__file__).read_bytes()),
         "v06_execution_commit": load(output / "freeze/route-lock.json")["execution_commit"],
@@ -1177,8 +1221,17 @@ def run(source: Path, previous: Path, output: Path, workers: int, *, report_only
     notes = output / "research-readback.md"
     if notes.is_file():
         summary["research_readback_sha256"] = bytes_hash(notes.read_bytes())
+    verification_path = output / "verification-receipt.json"
+    if verification_path.is_file():
+        summary["verification"] = load(verification_path)["full_suite"]
+        summary["verification_receipt_sha256"] = bytes_hash(verification_path.read_bytes())
     render_report(output, records, preflight_results, ledger, consistency, summary)
+    summary["report_sha256"] = bytes_hash((output / "Track-B-v0.6.3-修复补跑报告.md").read_bytes())
+    summary["decision_ledger_sha256"] = bytes_hash((output / "decision-change-ledger.json").read_bytes())
+    summary["repeat_consistency_sha256"] = bytes_hash((output / "repeat-consistency-repaired.json").read_bytes())
+    summary["review_route_audit_sha256"] = bytes_hash((output / "review-route-audit.json").read_bytes())
     _replace_receipt(output / "repair-run.json", summary)
+    write_artifact_manifest(output)
 
 
 def main() -> None:
