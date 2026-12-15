@@ -100,3 +100,5 @@ python -m pytest -q scripts/cohort_construction/track_b_observable/test_v08.py
 运行目录的 `analysis/private/actual_request_response_index.csv` 定位实发模型请求和回复，`reused_rq2_audit_receipts.csv` 定位复用的旧核验。原始资料、答卷及分配映射和医生盲底位于授权私有目录。适配器重放与回归输出见运行目录下的 `verification/`。脱敏包的 `python recompute.py --out ./recomputed` 从类型化数据复算 13 张研究表并检验校验和。
 
 仓库测试 756 项通过、4 项跳过。跨版本接口和传输的 41 项聚焦回归通过。其中一项旧测试读取 v0.7 冻结核验任务，裸工作树缺少默认私有路径时会复现基线失败。本次以原冻结目录只读提供该测试的输入。V08-06 的必需回归为 `test_entry_to_table_for_longitudinal_escalation_and_omission`，实际回执重放记录为 `verification/local-repair-replay.json`。
+
+另有 21 项 v0.6 邻接回归通过。旧版全量脱敏导出用例在通用隐私处理的正则扫描中持续运行超过五分钟后中断。v0.8 脱敏包以自身的校验和及逐表复算回执验收。
