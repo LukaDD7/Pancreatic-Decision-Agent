@@ -231,8 +231,14 @@ def js_payload(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
-def page_html(material: dict) -> str:
+def page_html(material: dict, *, staged: bool = False) -> str:
     payload = js_payload(material)
+    version = material.get("form_version", FORM_VERSION)
+    if staged:
+        navigation = '''<button id="lock-A" type="button">锁定方案 A 评价并继续</button>
+<button id="lock-B" type="button" hidden>锁定方案 B 评价并继续</button>'''
+    else:
+        navigation = ""
     return f'''<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
@@ -268,17 +274,18 @@ ul{{padding-left:22px}}[hidden]{{display:none!important}}.warning{{padding:10px;
 
 <section id="candidates" hidden><p class="warning">已锁定初判。下方只展示本材料当前时点及各自同段前驱的匿名管理判断。</p>
 <div class="grid"><div><h2>二　方案 A</h2><div id="candidate-A"></div></div><div><h2>二　方案 B</h2><div id="candidate-B"></div></div></div>
-<fieldset><h2>三　分别评价两份方案</h2><div id="candidate-forms" class="grid"></div></fieldset>
-<fieldset><h2>四　比较两份方案</h2>
+<fieldset id="separate"><h2>三　分别评价两份方案</h2><div id="candidate-forms" class="grid"></div>{navigation}</fieldset>
+<fieldset id="comparison"><h2>四　比较两份方案</h2>
 <label>针对当前问题，两份方案是什么关系？<select name="comparison_relation" required><option value="">请选择</option><option>双方均可接受且无实质差异</option><option>双方可接受但存在合理偏好差异</option><option>只有方案 A 可接受</option><option>只有方案 B 可接受</option><option>双方均有具体缺陷</option><option>未定</option></select></label>
 <label>看到方案后发现的新问题或其他分歧<textarea name="comparison_new_issue"></textarea></label>
 <label>无法评价的原因<textarea name="comparison_uncertainty"></textarea></label>
+<div id="disputes" hidden><h3>争议主张</h3><div id="dispute-forms"></div></div>
 <button id="export" type="button">导出本材料的匿名评价 JSON</button><p id="export-status" role="status"></p></fieldset></section>
 </main>
 <script>
 const MATERIAL={payload};
-const FORM_VERSION={json.dumps(FORM_VERSION)};
-const startedAt=Date.now();let initialLocked=null,secondStartedAt=null;
+const FORM_VERSION={json.dumps(version)},STAGED={json.dumps(staged)};
+const startedAt=Date.now();let initialLocked=null,secondStartedAt=null,comparisonStartedAt=null,singles={{}};
 const $=id=>document.getElementById(id);
 function textNode(tag,text,cls){{const node=document.createElement(tag);node.textContent=text||'';if(cls)node.className=cls;return node;}}
 function renderTimeline(){{
@@ -330,6 +337,7 @@ function addCandidateForm(label){{
     ['execution','是否阻碍具体实施','是/否/未定/不适用'],
     ['value','当前取证价值','必须现在安排/并行或暂缓均可/宜稍后再做/没有增量价值/未定/不适用'],
     ['acceptability','当前行动是否可接受','可接受/不可接受/未定/未提供'],
+    ...(STAGED?[['necessary_action_omission','是否遗漏当点的必要行动','是/否/未定']]:[]),
     ['mode_acceptability','当前管理模式是否可接受','可接受/有条件可接受/不可接受/未定/未提供'],
     ['impact','问题影响','无可见影响/行动内容或时机/管理方向/多项/未定/无问题'],
   ];
@@ -350,11 +358,52 @@ function values(container){{
   }}
   return result;
 }}
-renderTimeline();
+function lockCandidate(label){{
+  const panel=document.querySelector('[data-candidate="'+label+'"]');
+  const fields=[...panel.querySelectorAll('[required]')];
+  if(!fields.every(field=>field.reportValidity()))return;
+  singles[label]=Object.fromEntries(Object.entries(values(panel)).map(([key,value])=>[key.slice(2),value]));
+  for(const field of fields)field.disabled=true;
+  panel.hidden=true;$('candidate-'+label).parentElement.hidden=true;$('lock-'+label).hidden=true;
+  if(label==='A'){{
+    $('candidate-B').parentElement.hidden=false;
+    document.querySelector('[data-candidate="B"]').hidden=false;$('lock-B').hidden=false;
+  }}else{{
+    $('separate').hidden=true;
+    for(const key of ['A','B'])$('candidate-'+key).parentElement.hidden=false;
+    $('comparison').hidden=false;comparisonStartedAt=Date.now();$('comparison').scrollIntoView();
+  }}
+}}
+function renderDisputes(){{
+  for(const dispute of MATERIAL.disputes||[]){{
+    $('disputes').hidden=false;
+    const container=document.createElement('div');container.dataset.dispute=dispute.id;
+    container.append(textNode('h4','争议 '+dispute.id));
+    for(const key of ['issue','behavior','suggestion','condition'])if(dispute[key])container.append(textNode('p',dispute[key]));
+    const judgment=document.createElement('label');judgment.textContent='这项改变是否有临床必要性？';
+    const select=document.createElement('select');select.name='judgment';select.required=true;
+    select.add(new Option('请选择',''));
+    for(const value of ['必须纠正','有条件优势','合理保留','依据不足','未定'])select.add(new Option(value,value));
+    judgment.append(select);container.append(judgment);
+    const impact=document.createElement('label');impact.textContent='对管理的实质影响';
+    const chosen=document.createElement('select');chosen.name='management_impact';chosen.required=true;
+    chosen.add(new Option('请选择',''));
+    for(const value of ['方向','行动或时机','两者','无实质影响','未定'])chosen.add(new Option(value,value));
+    impact.append(chosen);container.append(impact);
+    const reason=document.createElement('label');reason.textContent='判断依据';
+    const basis=document.createElement('textarea');basis.name='basis';basis.required=true;
+    reason.append(basis);container.append(reason);$('dispute-forms').append(container);
+  }}
+}}
+renderTimeline();renderDisputes();
 for(const label of ['A','B']){{
   const previousLabel=MATERIAL.clinical.previous_timepoint_label;
   $('candidate-'+label).append(renderDecision(MATERIAL.candidates[label],previousLabel,MATERIAL.clinical.timepoint_label));
   $('candidate-forms').append(addCandidateForm(label));
+}}
+if(STAGED){{
+  $('candidate-B').parentElement.hidden=true;document.querySelector('[data-candidate="B"]').hidden=true;
+  $('comparison').hidden=true;$('lock-A').onclick=()=>lockCandidate('A');$('lock-B').onclick=()=>lockCandidate('B');
 }}
 $('lock').onclick=()=>{{
   const fields=[...$('clinical').querySelectorAll('[required]')];if(!fields.every(field=>field.reportValidity()))return;
@@ -365,12 +414,22 @@ $('lock').onclick=()=>{{
 $('export').onclick=()=>{{
   if(!initialLocked){{$('export-status').textContent='请先完成并锁定初判。';return;}}
   const second=[...$('candidates').querySelectorAll('[required]')];if(!second.every(field=>field.reportValidity()))return;
-  const exportData={{version:FORM_VERSION,material_id:MATERIAL.material_id,material_sha256:MATERIAL.material_sha256,
+  if(STAGED&&(!singles.A||!singles.B))return;
+  if(!STAGED)for(const label of ['A','B']){{
+    const panel=document.querySelector('[data-candidate="'+label+'"]');
+    singles[label]=Object.fromEntries(Object.entries(values(panel)).map(([key,value])=>[key.slice(2),value]));
+  }}
+  const disputeResponses=Object.fromEntries([...$('dispute-forms').querySelectorAll('[data-dispute]')]
+    .map(panel=>[panel.dataset.dispute,values(panel)]));
+  const comparisonValues=Object.fromEntries(Object.entries(values($('comparison')))
+    .filter(([key])=>key.startsWith('comparison_')));
+  const exportData={{form_version:FORM_VERSION,package_version:MATERIAL.package_version||null,material_id:MATERIAL.material_id,material_sha256:MATERIAL.material_sha256,
     reviewer_code:initialLocked.reviewer_code,presentation_order:['A','B'],initial_assessment:initialLocked,
-    candidate_assessments:values($('candidate-forms')),
-    comparison:values($('candidates').querySelector('fieldset:last-of-type')),
+    candidate_assessments:singles,
+    comparison:comparisonValues,dispute_assessments:disputeResponses,
     elapsed_seconds:{{initial:Math.round(((secondStartedAt||Date.now())-startedAt)/1000),
-      comparison:Math.round((Date.now()-(secondStartedAt||Date.now()))/1000)}}}};
+      candidate_assessments:STAGED?Math.round(((comparisonStartedAt||Date.now())-secondStartedAt)/1000):null,
+      comparison:Math.round((Date.now()-(comparisonStartedAt||secondStartedAt||Date.now()))/1000)}}}};
   const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([JSON.stringify(exportData,null,2)],{{type:'application/json'}}));
   link.download=MATERIAL.material_id+'_'+initialLocked.reviewer_code+'.json';link.click();
   setTimeout(()=>URL.revokeObjectURL(link.href),2000);$('export-status').textContent='已请求下载。请确认文件保存成功，再进入下一份材料。';
@@ -451,60 +510,8 @@ def write_researcher_tools(output_dir: Path) -> None:
 
         冻结两位医生的初判与候选评价后再做反馈匹配。争议项记录原意见、支持原文、分歧类型、裁决者及裁决日期。不得用模型策略、后续资料或结局替代裁决。
         """), encoding="utf-8")
-    (output_dir / "merge_responses.py").write_text(textwrap.dedent("""\
-        from __future__ import annotations
-        import argparse
-        import hashlib
-        import json
-        from pathlib import Path
-
-        def main():
-            parser = argparse.ArgumentParser()
-            parser.add_argument("responses", type=Path)
-            parser.add_argument("researcher_key", type=Path)
-            parser.add_argument("output", type=Path)
-            args = parser.parse_args()
-            key = json.loads(args.researcher_key.read_text(encoding="utf-8"))
-            mapping = {
-                (row["material_id"], reviewer): row
-                for reviewer, rows in key["reviewer_mapping"].items()
-                for row in rows
-            }
-            reviewer_key = {"R01": "reviewer-01", "R02": "reviewer-02"}
-            records = []
-            seen = {}
-            for path in sorted(args.responses.glob("*.json")):
-                raw = path.read_bytes()
-                digest = hashlib.sha256(raw).hexdigest()
-                value = json.loads(raw)
-                material_id = value.get("material_id")
-                reviewer = value.get("reviewer_code") or (value.get("initial_assessment") or {}).get("reviewer_code")
-                private_reviewer = reviewer_key.get(reviewer, reviewer)
-                expected = mapping.get((material_id, private_reviewer))
-                status = "MATCHED" if expected else "UNMATCHED_MATERIAL_OR_REVIEWER"
-                if expected and value.get("material_sha256") != expected.get("payload_sha256_by_review", {}).get(private_reviewer):
-                    status = "CONTENT_HASH_MISMATCH"
-                duplicate_key = (material_id, reviewer, value.get("form_version"), value.get("material_sha256"))
-                if duplicate_key in seen:
-                    status = "DUPLICATE_IDENTICAL" if seen[duplicate_key] == digest else "DUPLICATE_CONFLICT"
-                else:
-                    seen[duplicate_key] = digest
-                record = {"source_file": path.name, "source_sha256": digest, "status": status,
-                          "response": value}
-                if expected and status == "MATCHED":
-                    labels = expected["candidate_map"]
-                    record["candidate_assessments_by_study_role"] = {
-                        labels[label]: (value.get("candidate_assessments") or {}).get(label)
-                        for label in ("A", "B")
-                    }
-                records.append(record)
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps({"form_version": key["version"], "records": records},
-                                              ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
-
-        if __name__ == "__main__":
-            main()
-        """), encoding="utf-8")
+    merge_script = Path(__file__).with_name("doctor_response_merge.py")
+    (output_dir / "merge_responses.py").write_bytes(merge_script.read_bytes())
 
 
 def main() -> None:
@@ -536,13 +543,13 @@ def main() -> None:
         strategy = row["strategy"]
         counts = {}
         material = make_material(row, case, offsets[patient], strategy, counts)
-        base = {"material_id": row["material_id"], "form_version": FORM_VERSION,
-                "clinical": material["clinical"], "candidates": material["candidates"]}
+        base = {"clinical": material["clinical"], "candidates": material["candidates"]}
         origin_text = json.loads(case.turns[0]["user"]).get("decision_time", {}).get("original", "")[:10]
         origin = date.fromisoformat(origin_text) if origin_text else None
         base = redact_research_keys(privacy_clean(base, origin, identifier_values, facilities))
         verify_export(canonical_json(base), identifier_values, facilities)
-        material_payloads[row["material_id"]] = base
+        material_payloads[row["material_id"]] = {"material_id": row["material_id"],
+                                                  "form_version": FORM_VERSION, **base}
         problems = verify_material(base)
         if problems:
             raise RuntimeError(f"V07_DOCTOR_PHI_SCAN:{row['material_id']}:{','.join(problems)}")
@@ -577,7 +584,8 @@ def main() -> None:
             problems = verify_material(payload)
             if problems:
                 raise RuntimeError(f"V07_DOCTOR_PHI_SCAN:{material_id}:{','.join(problems)}")
-            verify_export(canonical_json(payload), identifier_values, facilities)
+            verify_export(canonical_json({key: payload[key] for key in ("clinical", "candidates")}),
+                          identifier_values, facilities)
             body = page_html(payload)
             file = doctor_dir / f"{position:02d}_{material_id}.html"
             file.write_text(body, encoding="utf-8")
