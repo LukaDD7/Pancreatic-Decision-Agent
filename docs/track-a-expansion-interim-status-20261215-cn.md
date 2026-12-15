@@ -22,6 +22,8 @@ E2E 会依次完成来源装配、Discovery、Construction 候选审查和冻结
 
 冻结的 30 例 bundle 共含 34,831 条来源正文，合计 6,848,975 个字符。单例范围从 111 条到 3,453 条来源。一个 1,703 条来源的病例被拆成 18 个 Discovery 批次，输入规模远大于一次普通的简短模型请求。
 
+实际链路从 `resume.py` 派发器进入 `run_episode_live.py`，由 `LiveCase.run` 驱动 `Agent`。`Agent` 组装 `ModelRequest`，`UnifiedModelGateway` 负责账本和重试，`OpenAISDKAdapter` 调用供应商。Construction 完成后，E2E 再调用 `visibility_live.main`，按 CP 做可见性核验，最后冻结输入并读回。一次 API 请求不执行这些阶段和状态交接。
+
 当前运行版本 `calls.jsonl` 中成功 HTTP 调用的观察值如下。
 
 | 模型 | 成功调用数 | 单次时延中位数 | P90 | 最长成功调用 |
@@ -39,6 +41,8 @@ GLM 请求配置发送了 `thinking=disabled`。现有适配器没有保存 live
 24 个终止失败臂中，15 个失败在 `PROVIDER_CONNECTION_FAILED_BEFORE_SEND`。其中 4 个病例的三个模型都在 Discovery task 001 的三次 attempt 中发生相同连接失败，另有 3 个 GLM 臂发生相同问题。请求没有送到模型，不能归为模型推理错误。跨模型同时出现的模式指向共享连接或服务路由问题。
 
 其余失败包括 3 个发送后结果未知、3 个 HTTP 400、2 个 Kimi 请求历史含空 assistant 消息而触发 `ModelRequest` 校验错误，以及 1 个 GLM Discovery 格式校验失败。另有 2 个 GLM 臂以 `NO_CONSUMABLE_CHECKPOINTS` 结束，E2E 未冻结可用 CP。不同阶段的错误原因各异，不能用一次简短 API 请求成功来推断整个 E2E 稳定。
+
+两个 Kimi 空内容错误发生在 `Agent._repair_context` 把空 assistant 回复写回会话后，下一条 `ModelRequest` 因 `content=""` 被 Pydantic 拒绝。本地另有窄修复 `7567a66`，会写入程序反馈并跳过没有正文和工具调用的回复；本次活动运行 `f7c1597` 尚未包含该改动。早期 TRACKA-008 DeepSeek 还暴露了 `visibility_retry_unresolved=None` 的 NoneType 迭代错误，`f7c1597` 已修复该可选列表默认值。该病例随后有独立 Construction 修复运行并通过 E2E 读回。
 
 重试记录也显示一个待对齐点。执行代码会保留发送后结果未知的 attempt，但某些情况下会在同一逻辑调用中自动再发送一次。后续成功时，索引仍将有未知 attempt 的调用视为未决，避免把旧 attempt 误记成已核实。旧运行中的未知请求仍隔离。当前 `through30` 派发器会继续提交 `PENDING` 或明确标记 `RETRY_REQUESTED` 的臂，已终止失败的模型臂不会自动重发。
 
