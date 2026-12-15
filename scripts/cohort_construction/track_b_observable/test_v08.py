@@ -160,10 +160,21 @@ def test_entry_to_table_for_longitudinal_escalation_and_omission(laboratory):
 
     def sender(model, payload):
         request = json.loads(payload["messages"][-1]["content"])
+        if "tasks" in request:
+            assert request["candidate"] == "B"
+            assert request["tasks"]["1"]["返回"] == {"reference_blocks_implementation": list(c.JUDGMENT)}
+            assert request["tasks"]["2"]["补答对象"] == ["03"]
+            prior = deepcopy(v08.form_example()["A"]["issues"][-2])
+            del prior["variable"]
+            outside_slot = {**prior, "object": {"ids": ["01", "03"]}}
+            return fake_response(payload, {"patches": {
+                "1": "YES", "2": {"issues": [outside_slot, prior]}}})
         assert all([entry["id"] for entry in side["object_directory"]] == ["01", "02", "03"]
                    for side in request["candidates"].values())
         a = deepcopy(v08.form_example()["A"])
         b = deepcopy(a)
+        del b["issues"][2]["reference_blocks_implementation"]
+        del b["issues"][-2]
         a["issues"][-1].update(revision_required="YES", other_sufficient_waiting_reason="NO",
                               prior_blockage_resolved_or_lowered="YES", should_advance_now="YES",
                               still_delayed_due_to_old_condition="YES", reasonable_alternative="NO",
@@ -183,6 +194,10 @@ def test_entry_to_table_for_longitudinal_escalation_and_omission(laboratory):
         result = v08.evaluate_pair(pair, {"A": "D1", "B": "D2"}, gateway, case, laboratory)
     assert result["status"] == "COMPLETE"
     assert result["duplicate_rows_merged"] == 1
+    assert len(result["repairs"]) == 1
+    assert {p["code"] for p in result["primary_errors"]} == {"REQUIRED_FIELD_MISSING", "PRIOR_ISSUE_V6_MISSING"}
+    assert result["final_answer"]["B"]["issues"][2] == v08.form_example()["A"]["issues"][2]
+    assert result["final_answer"]["B"]["issues"][-1] == v08.form_example()["A"]["issues"][-2]
     calculated = tables.rq1_tables([encode_rq1(pair, result)])
     point = {(row["condition"], row["phenomenon"]): row for row in calculated["table1_memory_phenomena"]
              if row["dimension"] == "all" and row["level"] == "timepoint"}

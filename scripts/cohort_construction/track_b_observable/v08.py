@@ -566,13 +566,21 @@ def apply_patches(answer, patches, plans):
             allowed = set(problem.object_ids)
             only_v6 = problem.code.startswith("PRIOR")
             for category in contract.CATEGORIES:
+                if only_v6 and category != "issues":
+                    continue
                 added = patch.get(category)
                 target = answer[side].get(category)
                 if not isinstance(added, list) or not isinstance(target, list):
                     continue
                 for row in added:
-                    if (isinstance(row, dict) and (not only_v6 or row.get("variable") == "V6")
-                            and set(contract.ids_of(row)) & allowed and row not in target):
+                    if not isinstance(row, dict):
+                        continue
+                    if only_v6:
+                        # The patch slot already specifies a V6 row.
+                        row = {"variable": "V6", **row}
+                        if row["variable"] != "V6" or not set(contract.ids_of(row)) <= allowed:
+                            continue
+                    if set(contract.ids_of(row)) & allowed and row not in target:
                         target.append(row)
                         applied.append([side, category, len(target) - 1])
             dispositions = _at(answer, (side, "coverage", "unassessed_objects"))
@@ -591,9 +599,15 @@ def apply_patches(answer, patches, plans):
         whole = len(problems) == 1 and problem.path == unit
         for p in problems:
             field = "/".join(map(str, p.path[len(unit):]))
-            if not whole and (not isinstance(patch, dict) or field not in patch):
+            if whole:
+                value = patch
+            elif isinstance(patch, dict) and field in patch:
+                value = patch[field]
+            elif len(problems) == 1:
+                # A single-field slot gives a scalar or bare field value an unambiguous destination.
+                value = patch
+            else:
                 continue
-            value = patch if whole else patch[field]
             value = contract.normalized_object(value, p.schema)
             if not contract.valid(value, p.schema):
                 continue
