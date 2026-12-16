@@ -1,0 +1,2190 @@
+{
+  "schema_version": "track-a-deidentified-run-index-v1",
+  "generated_at_utc": "2026-12-16T00:59:20.854824+00:00",
+  "run_state_as_of_utc": "2026-12-15T17:31:02.627442+00:00",
+  "baseline_commit": "b30d0f39c5e51956ef0731cd9d463ef86541bc65",
+  "latest_dispatch_execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+  "case_order_sha256": "963a42887af1bf3064e4f2a7413837d03f4e3922a06c8e4f874908006b9a04a5",
+  "frozen_case_count": 30,
+  "models": [
+    "kimi-k3.1-pro",
+    "deepseek-v4-pro-0813",
+    "z-ai/glm-5.3"
+  ],
+  "summary": {
+    "total_frozen_model_arms": 90,
+    "attempted_model_arms": 85,
+    "running_or_pending": 0,
+    "status_counts": {
+      "COMPLETED_WITH_SELECTION_ISSUES": 24,
+      "COMPLETED": 10,
+      "QUARANTINED_PRIOR_UNKNOWN": 5,
+      "FAILED": 48,
+      "INCOMPLETE": 3
+    },
+    "e2e_completed": 34,
+    "e2e_completed_clean_status": 10,
+    "e2e_completed_with_selection_issues": 24,
+    "analysis_ready_model_arms": 27,
+    "analysis_ready_cases": 16,
+    "verified_three_model_cases": [
+      "TRACKA-009",
+      "TRACKA-021"
+    ],
+    "provider_http_status_attempts": {
+      "400": 4,
+      "403": 22
+    },
+    "quota_interpretation": "22 HTTP 403 responses were recorded across all three models, including repeated denials near the end of the queue. The persisted receipts contain no provider response body or explicit quota code, so quota or account-policy exhaustion remains suspected rather than confirmed."
+  },
+  "model_summary": {
+    "kimi-k3.1-pro": {
+      "status_counts": {
+        "COMPLETED_WITH_SELECTION_ISSUES": 11,
+        "QUARANTINED_PRIOR_UNKNOWN": 2,
+        "FAILED": 16,
+        "COMPLETED": 1
+      },
+      "e2e_completed_model_arms": 12,
+      "analysis_ready_model_arms": 11,
+      "local_issue_checkpoint_count": 21,
+      "provider_http_403_attempts": 5,
+      "provider_http_400_attempts": 4
+    },
+    "deepseek-v4-pro-0813": {
+      "status_counts": {
+        "COMPLETED": 8,
+        "QUARANTINED_PRIOR_UNKNOWN": 2,
+        "COMPLETED_WITH_SELECTION_ISSUES": 7,
+        "FAILED": 13
+      },
+      "e2e_completed_model_arms": 15,
+      "analysis_ready_model_arms": 13,
+      "local_issue_checkpoint_count": 10,
+      "provider_http_403_attempts": 7,
+      "provider_http_400_attempts": 0
+    },
+    "z-ai/glm-5.3": {
+      "status_counts": {
+        "QUARANTINED_PRIOR_UNKNOWN": 1,
+        "FAILED": 19,
+        "COMPLETED_WITH_SELECTION_ISSUES": 6,
+        "INCOMPLETE": 3,
+        "COMPLETED": 1
+      },
+      "e2e_completed_model_arms": 7,
+      "analysis_ready_model_arms": 3,
+      "local_issue_checkpoint_count": 11,
+      "provider_http_403_attempts": 10,
+      "provider_http_400_attempts": 0
+    }
+  },
+  "provider_http_403_case_attempts": [
+    {
+      "case_alias": "TRACKA-021",
+      "model": "z-ai/glm-5.3",
+      "stage": "evidence-visibility",
+      "task": "CP04"
+    },
+    {
+      "case_alias": "TRACKA-022",
+      "model": "z-ai/glm-5.3",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-023",
+      "model": "z-ai/glm-5.3",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-024",
+      "model": "deepseek-v4-pro-0813",
+      "stage": "discovery",
+      "task": "002"
+    },
+    {
+      "case_alias": "TRACKA-024",
+      "model": "z-ai/glm-5.3",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-025",
+      "model": "deepseek-v4-pro-0813",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-025",
+      "model": "z-ai/glm-5.3",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-026",
+      "model": "kimi-k3.1-pro",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-026",
+      "model": "deepseek-v4-pro-0813",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-026",
+      "model": "z-ai/glm-5.3",
+      "stage": "discovery",
+      "task": "002"
+    },
+    {
+      "case_alias": "TRACKA-027",
+      "model": "kimi-k3.1-pro",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-027",
+      "model": "deepseek-v4-pro-0813",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-027",
+      "model": "z-ai/glm-5.3",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-028",
+      "model": "kimi-k3.1-pro",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-028",
+      "model": "deepseek-v4-pro-0813",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-028",
+      "model": "z-ai/glm-5.3",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-029",
+      "model": "kimi-k3.1-pro",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-029",
+      "model": "deepseek-v4-pro-0813",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-029",
+      "model": "z-ai/glm-5.3",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-030",
+      "model": "kimi-k3.1-pro",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-030",
+      "model": "deepseek-v4-pro-0813",
+      "stage": "discovery",
+      "task": "001"
+    },
+    {
+      "case_alias": "TRACKA-030",
+      "model": "z-ai/glm-5.3",
+      "stage": "discovery",
+      "task": "001"
+    }
+  ],
+  "local_result_package_index": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/package-index.json",
+  "packages": [
+    {
+      "file": "TRACKA-001-010-usable-results.zip",
+      "case_order_range": [
+        "TRACKA-001",
+        "TRACKA-010"
+      ],
+      "eligible_arm_count": 16,
+      "eligible_cases": [
+        "TRACKA-001",
+        "TRACKA-004",
+        "TRACKA-005",
+        "TRACKA-006",
+        "TRACKA-007",
+        "TRACKA-008",
+        "TRACKA-009",
+        "TRACKA-010"
+      ],
+      "size_bytes": 171897726,
+      "sha256": "17848070c5b7a810bb5ff62266db445025c12b7e9de8d269e55f9e30b9050edb",
+      "storage": "local only"
+    },
+    {
+      "file": "TRACKA-011-020-usable-results.zip",
+      "case_order_range": [
+        "TRACKA-011",
+        "TRACKA-020"
+      ],
+      "eligible_arm_count": 5,
+      "eligible_cases": [
+        "TRACKA-011",
+        "TRACKA-012",
+        "TRACKA-013",
+        "TRACKA-020"
+      ],
+      "size_bytes": 52277454,
+      "sha256": "4ffcfe00cb662f0da919d80d99c45bb4c3623b7f77105b7abaa89d7fb6c6f482",
+      "storage": "local only"
+    },
+    {
+      "file": "TRACKA-021-030-usable-results.zip",
+      "case_order_range": [
+        "TRACKA-021",
+        "TRACKA-030"
+      ],
+      "eligible_arm_count": 6,
+      "eligible_cases": [
+        "TRACKA-021",
+        "TRACKA-022",
+        "TRACKA-023",
+        "TRACKA-024"
+      ],
+      "size_bytes": 46751276,
+      "sha256": "21e69c7e1069513bf0b397614134c614cbfbb15f68769a73e4a5347c21042562",
+      "storage": "local only"
+    }
+  ],
+  "cases": [
+    {
+      "case_alias": "TRACKA-001",
+      "runner_alias": "SCALE-11",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": null,
+          "provider_requests": 21,
+          "request_statuses": {
+            "SUCCESS": 21
+          },
+          "candidate_checkpoints": 3,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 260.298,
+          "provider_requests": 15,
+          "request_statuses": {
+            "SUCCESS": 15
+          },
+          "candidate_checkpoints": 3,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "QUARANTINED_PRIOR_UNKNOWN",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": null,
+          "elapsed_seconds": null,
+          "provider_requests": null,
+          "request_statuses": null,
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-002",
+      "runner_alias": "SCALE-12",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "QUARANTINED_PRIOR_UNKNOWN",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": null,
+          "elapsed_seconds": null,
+          "provider_requests": null,
+          "request_statuses": null,
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "QUARANTINED_PRIOR_UNKNOWN",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": null,
+          "elapsed_seconds": null,
+          "provider_requests": null,
+          "request_statuses": null,
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "EXTERNAL_OUTCOME_UNKNOWN",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 7754.692,
+          "provider_requests": 26,
+          "request_statuses": {
+            "SUCCESS": 24,
+            "EXTERNAL_OUTCOME_UNKNOWN": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-003",
+      "runner_alias": "SCALE-13",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "QUARANTINED_PRIOR_UNKNOWN",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": null,
+          "elapsed_seconds": null,
+          "provider_requests": null,
+          "request_statuses": null,
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "QUARANTINED_PRIOR_UNKNOWN",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": null,
+          "elapsed_seconds": null,
+          "provider_requests": null,
+          "request_statuses": null,
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": true,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9114.272,
+          "provider_requests": 35,
+          "request_statuses": {
+            "SUCCESS": 33
+          },
+          "candidate_checkpoints": 8,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP02"
+          ],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-004",
+      "runner_alias": "SCALE-14",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 946.733,
+          "provider_requests": 20,
+          "request_statuses": {
+            "SUCCESS": 20
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 988.237,
+          "provider_requests": 40,
+          "request_statuses": {
+            "SUCCESS": 39,
+            "PARSE_ERROR": 1
+          },
+          "candidate_checkpoints": 4,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "INCOMPLETE",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "NO_CONSUMABLE_CHECKPOINTS",
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 4786.459,
+          "provider_requests": 21,
+          "request_statuses": {
+            "SUCCESS": 19,
+            "EXTERNAL_OUTCOME_UNKNOWN": 2
+          },
+          "candidate_checkpoints": 6,
+          "frozen_checkpoints": 0,
+          "frozen_segments": 0,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-005",
+      "runner_alias": "SCALE-15",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 10.445,
+          "provider_requests": 2,
+          "request_statuses": {
+            "SUCCESS": 1,
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 663.811,
+          "provider_requests": 43,
+          "request_statuses": {
+            "SUCCESS": 42,
+            "PARSE_ERROR": 1
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": true,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 6015.5,
+          "provider_requests": 29,
+          "request_statuses": {
+            "SUCCESS": 27,
+            "EXTERNAL_OUTCOME_UNKNOWN": 2
+          },
+          "candidate_checkpoints": 4,
+          "frozen_checkpoints": 1,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-006",
+      "runner_alias": "SCALE-16",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 957.255,
+          "provider_requests": 26,
+          "request_statuses": {
+            "SUCCESS": 26
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP02",
+            "CP03"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 1317.279,
+          "provider_requests": 59,
+          "request_statuses": {
+            "SUCCESS": 57,
+            "PARSE_ERROR": 2
+          },
+          "candidate_checkpoints": 4,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "EXTERNAL_OUTCOME_UNKNOWN",
+          "execution_commit": "601a74ee98c0be01babc81e1f759e87a35d22caf",
+          "elapsed_seconds": 2161.339,
+          "provider_requests": 4,
+          "request_statuses": {
+            "SUCCESS": 3,
+            "EXTERNAL_OUTCOME_UNKNOWN": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-007",
+      "runner_alias": "SCALE-17",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "3f3432ad7db286708cedf70882b254f977c44686",
+          "elapsed_seconds": null,
+          "provider_requests": 24,
+          "request_statuses": {
+            "SUCCESS": 24
+          },
+          "candidate_checkpoints": 4,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP02"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "3f3432ad7db286708cedf70882b254f977c44686",
+          "elapsed_seconds": null,
+          "provider_requests": 32,
+          "request_statuses": {
+            "SUCCESS": 31,
+            "PARSE_ERROR": 1
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "COMPLETED",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": true,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": "3f3432ad7db286708cedf70882b254f977c44686",
+          "elapsed_seconds": null,
+          "provider_requests": 41,
+          "request_statuses": {
+            "SUCCESS": 40
+          },
+          "candidate_checkpoints": 7,
+          "frozen_checkpoints": 2,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-008",
+      "runner_alias": "SCALE-18",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 7.622,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 2435.144,
+          "provider_requests": 6,
+          "request_statuses": {
+            "SUCCESS": 6
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 17302.305,
+          "provider_requests": 88,
+          "request_statuses": {
+            "SUCCESS": 88
+          },
+          "candidate_checkpoints": 9,
+          "frozen_checkpoints": 7,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP03",
+            "CP04"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-009",
+      "runner_alias": "SCALE-19",
+      "three_model_verified_pair": true,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1736.891,
+          "provider_requests": 42,
+          "request_statuses": {
+            "SUCCESS": 42
+          },
+          "candidate_checkpoints": 9,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP03"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1370.163,
+          "provider_requests": 74,
+          "request_statuses": {
+            "SUCCESS": 73,
+            "PARSE_ERROR": 1
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP02"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 11306.995,
+          "provider_requests": 55,
+          "request_statuses": {
+            "SUCCESS": 55
+          },
+          "candidate_checkpoints": 10,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP02",
+            "CP03"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-010",
+      "runner_alias": "SCALE-20",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 2677.514,
+          "provider_requests": 37,
+          "request_statuses": {
+            "SUCCESS": 37
+          },
+          "candidate_checkpoints": 4,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP02",
+            "CP03"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 2433.486,
+          "provider_requests": 98,
+          "request_statuses": {
+            "SUCCESS": 96,
+            "PARSE_ERROR": 2
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP02"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-001-010-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "DISCOVERY_FORMAT_FAILED",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 6439.004,
+          "provider_requests": 25,
+          "request_statuses": {
+            "SUCCESS": 24
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-011",
+      "runner_alias": "SCALE-21",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1511.505,
+          "provider_requests": 34,
+          "request_statuses": {
+            "SUCCESS": 34
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 2,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP02",
+            "CP03"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-011-020-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1668.265,
+          "provider_requests": 64,
+          "request_statuses": {
+            "SUCCESS": 61,
+            "PARSE_ERROR": 3
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-011-020-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": true,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 8329.494,
+          "provider_requests": 40,
+          "request_statuses": {
+            "SUCCESS": 34,
+            "EXTERNAL_OUTCOME_UNKNOWN": 1,
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": 11,
+          "frozen_checkpoints": 1,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01"
+          ],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-012",
+      "runner_alias": "SCALE-22",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 905.986,
+          "provider_requests": 25,
+          "request_statuses": {
+            "SUCCESS": 25
+          },
+          "candidate_checkpoints": 3,
+          "frozen_checkpoints": 2,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-011-020-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": true,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 2371.542,
+          "provider_requests": 49,
+          "request_statuses": {
+            "SUCCESS": 47,
+            "PARSE_ERROR": 1
+          },
+          "candidate_checkpoints": 4,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 2,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "INCOMPLETE",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "NO_CONSUMABLE_CHECKPOINTS",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 8142.103,
+          "provider_requests": 37,
+          "request_statuses": {
+            "SUCCESS": 27,
+            "PROVIDER_ERROR": 3
+          },
+          "candidate_checkpoints": 7,
+          "frozen_checkpoints": 0,
+          "frozen_segments": 0,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-013",
+      "runner_alias": "SCALE-23",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": true,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1085.461,
+          "provider_requests": 27,
+          "request_statuses": {
+            "SUCCESS": 26
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 2,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP02"
+          ],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 2317.706,
+          "provider_requests": 50,
+          "request_statuses": {
+            "SUCCESS": 50
+          },
+          "candidate_checkpoints": 6,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-011-020-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 10.538,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-014",
+      "runner_alias": "SCALE-24",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 348.514,
+          "provider_requests": 7,
+          "request_statuses": {
+            "SUCCESS": 6,
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "EXTERNAL_OUTCOME_UNKNOWN",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1784.243,
+          "provider_requests": 27,
+          "request_statuses": {
+            "SUCCESS": 25,
+            "EXTERNAL_OUTCOME_UNKNOWN": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 41.105,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-015",
+      "runner_alias": "SCALE-25",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "LOCAL_EMPTY_ASSISTANT_MESSAGE_VALIDATION",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1804.087,
+          "provider_requests": 18,
+          "request_statuses": {
+            "SUCCESS": 17,
+            "PARSE_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "EXTERNAL_OUTCOME_UNKNOWN",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 184.28,
+          "provider_requests": 6,
+          "request_statuses": {
+            "SUCCESS": 3,
+            "EXTERNAL_OUTCOME_UNKNOWN": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 13.468,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-016",
+      "runner_alias": "SCALE-26",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9.714,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9.363,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9.476,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-017",
+      "runner_alias": "SCALE-27",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9.372,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9.512,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9.016,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-018",
+      "runner_alias": "SCALE-28",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 11.258,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 11.577,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 11.103,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-019",
+      "runner_alias": "SCALE-29",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9.345,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9.742,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_CONNECTION_FAILED_BEFORE_SEND",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 9.794,
+          "provider_requests": 3,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-020",
+      "runner_alias": "SCALE-30",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "LOCAL_EMPTY_ASSISTANT_MESSAGE_VALIDATION",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 983.155,
+          "provider_requests": 18,
+          "request_statuses": {
+            "SUCCESS": 16,
+            "PARSE_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1163.823,
+          "provider_requests": 47,
+          "request_statuses": {
+            "SUCCESS": 47
+          },
+          "candidate_checkpoints": 7,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP02"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-011-020-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "INCOMPLETE",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "NO_CONSUMABLE_CHECKPOINTS",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 2915.999,
+          "provider_requests": 23,
+          "request_statuses": {
+            "SUCCESS": 22
+          },
+          "candidate_checkpoints": 0,
+          "frozen_checkpoints": 0,
+          "frozen_segments": 0,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-021",
+      "runner_alias": "SCALE-31",
+      "three_model_verified_pair": true,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 787.229,
+          "provider_requests": 22,
+          "request_statuses": {
+            "SUCCESS": 22
+          },
+          "candidate_checkpoints": 5,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP02",
+            "CP03"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-021-030-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 628.912,
+          "provider_requests": 50,
+          "request_statuses": {
+            "SUCCESS": 48,
+            "PARSE_ERROR": 2
+          },
+          "candidate_checkpoints": 6,
+          "frozen_checkpoints": 5,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-021-030-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 7884.753,
+          "provider_requests": 35,
+          "request_statuses": {
+            "SUCCESS": 34,
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": 9,
+          "frozen_checkpoints": 4,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP01",
+            "CP03",
+            "CP04"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-021-030-usable-results.zip"
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-022",
+      "runner_alias": "SCALE-32",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 134.955,
+          "provider_requests": 2,
+          "request_statuses": {
+            "SUCCESS": 1,
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1155.956,
+          "provider_requests": 64,
+          "request_statuses": {
+            "SUCCESS": 61,
+            "PARSE_ERROR": 3
+          },
+          "candidate_checkpoints": 8,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-021-030-usable-results.zip"
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 7.322,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-023",
+      "runner_alias": "SCALE-33",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 2149.205,
+          "provider_requests": 40,
+          "request_statuses": {
+            "SUCCESS": 40
+          },
+          "candidate_checkpoints": 7,
+          "frozen_checkpoints": 6,
+          "frozen_segments": 2,
+          "local_issue_checkpoints": [
+            "CP02",
+            "CP03"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-021-030-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": true,
+          "analysis_ready": false,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 4838.422,
+          "provider_requests": 57,
+          "request_statuses": {
+            "SUCCESS": 53,
+            "PARSE_ERROR": 2
+          },
+          "candidate_checkpoints": 6,
+          "frozen_checkpoints": 5,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP02",
+            "CP03"
+          ],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 4.216,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-024",
+      "runner_alias": "SCALE-34",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "COMPLETED_WITH_SELECTION_ISSUES",
+          "request_completion": "TERMINAL",
+          "e2e_completed": true,
+          "analysis_ready": true,
+          "failure_category": null,
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 2480.286,
+          "provider_requests": 44,
+          "request_statuses": {
+            "SUCCESS": 44
+          },
+          "candidate_checkpoints": 4,
+          "frozen_checkpoints": 3,
+          "frozen_segments": 1,
+          "local_issue_checkpoints": [
+            "CP02"
+          ],
+          "local_package": "private/track-a-expansion-20261214/recovery-720s-20261214/packages/usable-results-case-batches-20261216/TRACKA-021-030-usable-results.zip"
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "EXTERNAL_OUTCOME_UNKNOWN",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "EXTERNAL_OUTCOME_UNKNOWN",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 2109.755,
+          "provider_requests": 13,
+          "request_statuses": {
+            "SUCCESS": 11,
+            "EXTERNAL_OUTCOME_UNKNOWN": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 10.599,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-025",
+      "runner_alias": "SCALE-35",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "LOCAL_CONTEXT_BUDGET_STOP",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 1451.411,
+          "provider_requests": 22,
+          "request_statuses": {
+            "SUCCESS": 22
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 16.903,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 18.71,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-026",
+      "runner_alias": "SCALE-36",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 7.347,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 5.267,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 832.817,
+          "provider_requests": 3,
+          "request_statuses": {
+            "SUCCESS": 2,
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-027",
+      "runner_alias": "SCALE-37",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 13.255,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 7.249,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 7.428,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-028",
+      "runner_alias": "SCALE-38",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 10.845,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 11.469,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 16.215,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-029",
+      "runner_alias": "SCALE-39",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 38.378,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 31.998,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 29.943,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    },
+    {
+      "case_alias": "TRACKA-030",
+      "runner_alias": "SCALE-40",
+      "three_model_verified_pair": false,
+      "models": {
+        "kimi-k3.1-pro": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 5.548,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "deepseek-v4-pro-0813": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 3.317,
+          "provider_requests": 1,
+          "request_statuses": {
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        },
+        "z-ai/glm-5.3": {
+          "status": "FAILED",
+          "request_completion": "TERMINAL",
+          "e2e_completed": false,
+          "analysis_ready": false,
+          "failure_category": "PROVIDER_HTTP_ERROR",
+          "execution_commit": "f7c159737a7ef72f97628853e24cc45578abcc04",
+          "elapsed_seconds": 774.306,
+          "provider_requests": 2,
+          "request_statuses": {
+            "SUCCESS": 1,
+            "PROVIDER_ERROR": 1
+          },
+          "candidate_checkpoints": null,
+          "frozen_checkpoints": null,
+          "frozen_segments": null,
+          "local_issue_checkpoints": [],
+          "local_package": null
+        }
+      }
+    }
+  ]
+}
