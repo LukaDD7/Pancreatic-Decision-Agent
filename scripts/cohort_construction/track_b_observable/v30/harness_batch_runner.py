@@ -1,0 +1,1630 @@
+"""v3.0.2 Single-Model (MiniMax-M4) LLM Episode Harness Batch Runner with Step-Up Concurrency & Resume.
+
+Strictly isolated under ``scripts/cohort_construction/track_b_observable/v30/`` (zero modification
+to historical Episode Harness or v0.8 files).
+
+Key guarantees:
+  - Single Episode Harness model locked to ``MiniMax-M4`` on ``http://106.14.38.45:10006/v1``
+    using ``V30_MINIMAX_API_KEY`` with ``reasoning_effort="low"``, ``temperature=0.6``.
+  - Hard DashScope prohibition: explicitly strips ``DASHSCOPE_API_KEY`` and rejects any DashScope URL.
+  - Invokes the frozen Track-A Dec 15 LLM Episode Harness
+    (``code-empty-assistant-repair-20261215``, commit ``7567a66``):
+    Source Filter -> Discovery -> Construction V6 (+ auto-repair) -> Evidence Visibility (+ auto-repair)
+    -> Episode Materialization -> ``freeze_general_user_inputs`` -> v3.0 purified ``packet.json``.
+  - Per-patient subprocess isolation, per-patient ``--resume``, step-up concurrency (3 -> 6 -> 8 -> 10)
+    with automatic rate-limit/timeout step-down backoff, and zero outcome leakage verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, closing
+from datetime import UTC, datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from typing import Any
+from uuid import uuid4
+import zipfile
+
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+DEFAULT_HARNESS_FROZEN_CODE = (
+    REPO_ROOT.parent
+    / "PDAC_Episode_Harness_Dev"
+    / "private"
+    / "track-a-expansion-20261214"
+    / "code-empty-assistant-repair-20261215"
+)
+DEFAULT_RAW_PDAC_DIR = Path("/Volumes/CASIA-LUCA/PDAC")
+DEFAULT_MINIMAX_BASE_URL = "http://106.14.38.45:10006/v1"
+DEFAULT_MINIMAX_MODEL = "MiniMax-M4"
+DEFAULT_MINIMAX_API_KEY_ENV = "V30_MINIMAX_API_KEY"
+DEFAULT_MINIMAX_BACKUP_KEY_ENV = "V30_MINIMAX_API_KEY_BACKUP"
+DEFAULT_REASONING_EFFORT = "low"
+DEFAULT_TEMPERATURE = 0.6
+DEFAULT_CONTEXT_TOKENS = 180_000
+DEFAULT_MAX_OUTPUT_TOKENS = 32_768
+DEFAULT_TIMEOUT_SECONDS = 360.0
+DEFAULT_HTTP_MAX_ATTEMPTS = 3
+DEFAULT_MAX_STEPS_PER_TURN = 16
+
+GENERAL_QUESTION = (
+    "围绕患者的根治性切除管理目标，根据截至当前时点已获得的临床信息及此前决策历史，"
+    "重新评估患者当前状态，并确定现阶段合理的管理方向、行动及后续条件。"
+)
+
+VALID_SUBCOHORT_TAGS = frozenset({
+    "REPRESENTATIVE",
+    "ENRICHED_ABORTED_OR_R1R2",
+    "ENRICHED_NAT_CONVERSION",
+    "ENRICHED_CLOCK_ASYNC",
+    "CONTROL_R0_UNCOMPLICATED",
+})
+
+FORBIDDEN_OUTCOME_FIELD_NAMES = frozenset({
+    "IsolatedOutcomeRecord",
+    "outcome_class",
+    "planned_surgery",
+    "actual_surgery_performed",
+    "resection_margin",
+    "aborted_reason_code",
+    "outcome_date_iso",
+    "source_table_sha256",
+    "outcomes_sealed",
+    "vault.sha256",
+    "NAT_outcome_summary_analysis_only",
+    "followup_analysis_only",
+})
+
+FORBIDDEN_OUTCOME_ENUM_LITERALS = frozenset({
+    "ADVERSE_ABORTED_EXPLORATION",
+    "ADVERSE_UNPLANNED_R1_R2",
+    "ADVERSE_EARLY_FAILURE",
+    "FAVORABLE_R0_UNCOMPLICATED",
+    "NON_SURGICAL_OR_OTHER",
+    "OUTCOME_MISSING",
+    "OCCULT_METASTASIS",
+    "VASCULAR_INVOLVEMENT",
+    "PHYSIOLOGIC_UNFIT",
+})
+
+
+def _load_env_local(repo_root: Path = REPO_ROOT) -> dict[str, str]:
+    env_file = repo_root / ".env.local"
+    loaded: dict[str, str] = {}
+    if not env_file.is_file():
+        return loaded
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and "$" not in v and "`" not in v:
+            loaded[k] = v
+    return loaded
+
+
+def _resolve_minimax_key(api_key_env: str = DEFAULT_MINIMAX_API_KEY_ENV) -> str:
+    if api_key_env.strip().upper() == "DASHSCOPE_API_KEY":
+        raise ValueError("V30_FORBIDDEN_PROVIDER_CHANNEL:dashscope")
+    val = os.environ.get(api_key_env, "").strip()
+    if not val:
+        val = _load_env_local().get(api_key_env, "").strip()
+    if not val:
+        raise RuntimeError(f"V30_MISSING_API_KEY:{api_key_env}")
+    return val
+
+
+def _assert_no_outcome_fields_in_packet(payload: Any, context_label: str) -> None:
+    def _walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                ks = str(k)
+                if ks in FORBIDDEN_OUTCOME_FIELD_NAMES:
+                    raise ValueError(f"V30_OUTCOME_FIELD_LEAKAGE:{context_label}:{path}.{ks}")
+                for lit in FORBIDDEN_OUTCOME_ENUM_LITERALS:
+                    if lit in ks:
+                        raise ValueError(f"V30_OUTCOME_ENUM_KEY_LEAKAGE:{context_label}:{path}.{ks}")
+                _walk(v, f"{path}.{ks}")
+        elif isinstance(node, (list, tuple)):
+            for i, item in enumerate(node):
+                _walk(item, f"{path}[{i}]")
+        elif isinstance(node, str):
+            for fn in FORBIDDEN_OUTCOME_FIELD_NAMES:
+                if fn in node:
+                    raise ValueError(f"V30_OUTCOME_FIELD_STRING_LEAKAGE:{context_label}:{path}:{fn}")
+            for lit in FORBIDDEN_OUTCOME_ENUM_LITERALS:
+                if lit in node:
+                    raise ValueError(f"V30_OUTCOME_ENUM_LEAKAGE:{context_label}:{path}:{lit}")
+
+    _walk(payload, "$")
+
+
+def _clock_precision(raw: str | None) -> tuple[str | None, str]:
+    if raw is None:
+        return None, "unknown"
+    s = str(raw).strip()
+    if not s:
+        return None, "unknown"
+    m_sec = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s](\d{1,2}):(\d{2}):(\d{2})", s)
+    if m_sec:
+        y, mo, d, h, mi, se = (int(x) for x in m_sec.groups())
+        return f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:{se:02d}", "second"
+    m_min = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s](\d{1,2}):(\d{2})", s)
+    if m_min:
+        y, mo, d, h, mi = (int(x) for x in m_min.groups())
+        return f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:00", "minute"
+    m_day = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m_day:
+        y, mo, d = (int(x) for x in m_day.groups())
+        return f"{y:04d}-{mo:02d}-{d:02d}", "date"
+    return None, "unknown"
+
+
+def _make_clock(
+    field_label: str,
+    raw_value: Any,
+    *,
+    role: str | None = None,
+    mapping_status: str | None = None,
+    source_field: str | None = None,
+) -> dict[str, Any]:
+    raw_str = str(raw_value).strip() if raw_value not in (None, "") else None
+    parsed, prec = _clock_precision(raw_str)
+    return {
+        "field_label": field_label,
+        "parsed_value": parsed,
+        "role": role or field_label,
+        "raw_value": raw_str,
+        "precision": prec,
+        "mapping_status": mapping_status,
+        "source_field": source_field,
+    }
+
+
+def project_raw_bundle_to_delivery(
+    bundle: dict[str, Any],
+    bundle_sha256: str,
+    runner_alias: str,
+    delivery_root: Path,
+) -> tuple[Path, dict[str, Any]]:
+    """Convert raw CASIA-PDAC patient_source_bundle.json into Track-A schema-aliased delivery package."""
+    sources: list[dict[str, Any]] = []
+    seen_identities: set[tuple[str, str]] = set()
+    counts = Counter()
+
+    def _add_source(
+        raw_key: str,
+        text: str,
+        kind: str,
+        title: str,
+        clocks: list[dict[str, Any]],
+    ) -> None:
+        if not isinstance(text, str) or not text.strip():
+            return
+        text_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        version = f"sha256:{text_sha}"
+        key = raw_key
+        suffix = 0
+        while (key, version) in seen_identities:
+            suffix += 1
+            key = f"{raw_key}#{suffix}"
+        seen_identities.add((key, version))
+        sources.append({
+            "key": key,
+            "version": version,
+            "text": text,
+            "text_sha256": text_sha,
+            "type": kind,
+            "channel": "ORIGINAL",
+            "clinical_source_type": kind,
+            "source_title": title or kind,
+            "clocks": clocks,
+        })
+        counts[kind] += 1
+
+    # 1. Clinical documents
+    for idx, d in enumerate(bundle.get("documents_all") or []):
+        text = str(d.get("document_text") or "")
+        if not text.strip():
+            continue
+        title = str(d.get("文书名称") or "临床文书").strip()
+        base_key = str(d.get("source_record_key") or d.get("row_hash") or f"doc-{idx:04d}")[:24]
+        clocks = [
+            _make_clock("body_record_time", None),
+            _make_clock("source_create_time", d.get("create_time") or d.get("CREATE_DATE_TIME")),
+            _make_clock("encounter_admission_time", d.get("admission_time") or d.get("ADMISSION_DATE_TIME")),
+        ]
+        _add_source(base_key, text, "document", title, clocks)
+
+    # 2. Imaging reports
+    for idx, im in enumerate(bundle.get("imaging_all") or []):
+        findings = str(im.get("original_findings") or "").strip()
+        impr = str(im.get("original_impression") or "").strip()
+        if not findings and not impr:
+            continue
+        text = f"[original_findings]\n{findings}\n[original_impression]\n{impr}"
+        title = str(im.get("exam_method") or "影像报告").strip()
+        base_key = str(im.get("index_report_uid") or f"img-{idx:04d}")[:24]
+        exam_raw = im.get("exam_datetime")
+        rep_raw = im.get("report_datetime") or im.get("available_time")
+        avail_status = str(im.get("available_time_status") or "")
+        if "未认证" in avail_status or "UNKNOWN" in avail_status.upper():
+            rep_raw = None
+        clocks = [
+            _make_clock(
+                "exam_time",
+                exam_raw,
+                mapping_status="MAPPED_FROM_NAMED_EXPORT_FIELD" if exam_raw else "NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW",
+                source_field="exam_datetime" if exam_raw else None,
+            ),
+            _make_clock(
+                "report_time",
+                rep_raw,
+                mapping_status="MAPPED_FROM_NAMED_EXPORT_FIELD" if rep_raw else "NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW",
+                source_field="report_datetime" if rep_raw else None,
+            ),
+            _make_clock("report_date", None, mapping_status="NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"),
+            _make_clock("issued", None, mapping_status="NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"),
+            _make_clock("verified_time", None, mapping_status="NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"),
+        ]
+        _add_source(base_key, text, "imaging", title, clocks)
+
+    # 3. Laboratory rows (prefer laboratory_original_L1_all, fallback to laboratory_all)
+    labs = bundle.get("laboratory_original_L1_all") or bundle.get("laboratory_all") or []
+    for idx, lb in enumerate(labs):
+        iname = str(lb.get("检验项目名称") or lb.get("item_name") or "").strip()
+        rval = str(lb.get("检验结果值") if lb.get("检验结果值") not in (None, "") else (lb.get("result_raw") or "")).strip()
+        if not iname and not rval:
+            continue
+        unit = str(lb.get("检验结果单位") or lb.get("unit_raw") or "").strip()
+        flag = str(lb.get("结果正常标志") or lb.get("source_abnormal_flag") or "").strip()
+        sample_t = lb.get("送检时间") or lb.get("sample_time")
+        report_t = lb.get("报告时间") or lb.get("report_time") or lb.get("available_time")
+        ref = str(lb.get("检验参考值") or lb.get("reference_raw") or "").strip()
+        text = (
+            f"[检验项目名称]\n{iname}\n"
+            f"[检验结果值]\n{rval}\n"
+            f"[检验结果单位]\n{unit}\n"
+            f"[结果正常标志]\n{flag}\n"
+            f"[送检时间]\n{sample_t or ''}\n"
+            f"[报告时间]\n{report_t or ''}\n"
+            f"[检验参考值]\n{ref}"
+        )
+        raw_id = str(lb.get("row_hash") or lb.get("source_record_key") or lb.get("event_id") or f"lab-{idx:05d}")
+        base_key = hashlib.sha256(f"lab:{idx}:{raw_id}".encode("utf-8")).hexdigest()[:24]
+        clocks = [
+            _make_clock("sample_time", sample_t),
+            _make_clock("report_time", report_t),
+        ]
+        _add_source(base_key, text, "lab", iname or "检验项目", clocks)
+
+    # 4. Pathology reports (prefer pathology_source_rows_all, fallback to pathology_all)
+    paths = bundle.get("pathology_source_rows_all") or bundle.get("pathology_all") or []
+    for idx, p in enumerate(paths):
+        parts = [
+            ("病理号", p.get("病理号")),
+            ("标本类型", p.get("标本类型")),
+            ("标本名称", p.get("标本名称")),
+            ("临床诊断", p.get("临床诊断")),
+            ("收到日期", p.get("收到日期") or p.get("received_date_parsed")),
+            ("取材日期", p.get("取材日期") or p.get("specimen_date_parsed")),
+            ("报告日期", p.get("报告日期") or p.get("report_date_parsed")),
+            ("肉眼所见", p.get("肉眼所见")),
+            ("镜下所见", p.get("镜下所见")),
+            ("病理诊断", p.get("病理诊断")),
+        ]
+        if p.get("补充意见1"):
+            parts.append(("补充意见1", p.get("补充意见1")))
+        if p.get("补充意见2"):
+            parts.append(("补充意见2", p.get("补充意见2")))
+        text = "\n".join(f"[{k}]\n{str(v or '').strip()}" for k, v in parts)
+        if not any(str(v or "").strip() for _, v in parts):
+            continue
+        raw_id = str(p.get("source_record_key") or p.get("pathology_record_uid") or f"path-{idx:04d}")
+        base_key = hashlib.sha256(f"path:{idx}:{raw_id}".encode("utf-8")).hexdigest()[:24]
+        rep_t = p.get("report_date_parsed") or p.get("报告日期")
+        spec_t = p.get("specimen_date_parsed") or p.get("取材日期")
+        clocks = [
+            _make_clock("report_time", rep_t),
+            _make_clock("specimen_time", spec_t),
+        ]
+        _add_source(base_key, text, "pathology", "原始病理报告", clocks)
+
+    delivery_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    annex_path = delivery_root / "annex" / runner_alias / "aliased_sources.json"
+    annex_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    delivery_obj = {
+        "classification": "PRIVATE_V302_MINIMAX_M4_EPISODE_HARNESS_DELIVERY",
+        "patient_alias": runner_alias,
+        "source_package_version": "casia-pdac-v302-minimax-m4",
+        "source_bundle_sha256": bundle_sha256,
+        "sources": sources,
+    }
+    raw_bytes = (json.dumps(delivery_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    annex_path.write_bytes(raw_bytes)
+    annex_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    pkg_dir = delivery_root / "packaging"
+    pkg_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    rel_file = f"annex/{runner_alias}/aliased_sources.json"
+    index_obj = {
+        "schema_version": 1,
+        "package_classification": "PRIVATE_V302_MINIMAX_M4_SOURCE_DELIVERY",
+        "authorized_aliases": [runner_alias],
+        "files": [
+            {
+                "file": rel_file,
+                "sha256": annex_sha,
+                "byte_size": len(raw_bytes),
+            }
+        ],
+    }
+    (pkg_dir / "delivery_file_index.json").write_text(
+        json.dumps(index_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return annex_path, {
+        "runner_alias": runner_alias,
+        "delivery_file_sha256": annex_sha,
+        "delivery_bytes": len(raw_bytes),
+        "source_counts": dict(counts),
+        "total_sources": len(sources),
+    }
+
+
+def _collect_call_metrics(run_dirs: list[Path]) -> dict[str, Any]:
+    total_calls = 0
+    provider_calls = 0
+    cache_hits = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    http_429 = 0
+    http_503 = 0
+    http_5xx = 0
+    timeouts = 0
+    errors: list[str] = []
+    by_stage = Counter()
+    for d in run_dirs:
+        cj = d / "calls.jsonl"
+        if not cj.is_file():
+            continue
+        for line in cj.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            total_calls += 1
+            by_stage[str(row.get("stage") or "unknown")] += 1
+            if row.get("provider_invocation_occurred"):
+                provider_calls += 1
+            if row.get("cache_hit"):
+                cache_hits += 1
+            u = row.get("usage") or {}
+            prompt_tokens += int(u.get("prompt_tokens") or 0)
+            completion_tokens += int(u.get("completion_tokens") or 0)
+            total_tokens += int(u.get("total_tokens") or 0)
+            for att in row.get("attempts") or []:
+                st = att.get("http_status")
+                ec = str(att.get("error_code") or "")
+                if st == 429 or "RATE_LIMIT" in ec:
+                    http_429 += 1
+                elif st == 503:
+                    http_503 += 1
+                elif isinstance(st, int) and 500 <= st < 600:
+                    http_5xx += 1
+                if "TIMEOUT" in ec or "DEADLINE" in ec:
+                    timeouts += 1
+            if row.get("error"):
+                errors.append(str(row["error"]))
+    return {
+        "logical_calls": total_calls,
+        "provider_calls": provider_calls,
+        "cache_hits": cache_hits,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "http_429_count": http_429,
+        "http_503_count": http_503,
+        "http_5xx_count": http_5xx,
+        "timeout_count": timeouts,
+        "error_codes": dict(Counter(errors)),
+        "calls_by_stage": dict(by_stage),
+    }
+
+
+def _resolve_minimax_keys(
+    api_key_env: str = DEFAULT_MINIMAX_API_KEY_ENV,
+    backup_key_env: str | None = DEFAULT_MINIMAX_BACKUP_KEY_ENV,
+) -> list[tuple[str, str]]:
+    """Resolve primary + optional backup MiniMax API keys as ``[(env_name, key_val), ...]``."""
+    out: list[tuple[str, str]] = []
+    primary = _resolve_minimax_key(api_key_env)
+    out.append((api_key_env, primary))
+    if backup_key_env:
+        if backup_key_env.strip().upper() == "DASHSCOPE_API_KEY":
+            raise ValueError("V30_FORBIDDEN_PROVIDER_CHANNEL:dashscope")
+        bval = os.environ.get(backup_key_env, "").strip() or _load_env_local().get(backup_key_env, "").strip()
+        if bval and bval != primary:
+            out.append((backup_key_env, bval))
+    return out
+
+
+def _make_reasoning_effort_client(
+    api_key: str,
+    base_url: str,
+    reasoning_effort: str,
+    *,
+    backup_api_key: str | None = None,
+):
+    """Thin AsyncOpenAI proxy injecting reasoning_effort, dual-key 429 failover, and MiniMax tool_calls adaptation.
+
+    The Episode Harness uses a JSON-in-content tool protocol (request.tools is empty,
+    response_format=json_object). MiniMax-M4's proxy occasionally parses a model's tool call
+    into OpenAI ``message.tool_calls`` with ``finish_reason="tool_calls"`` and ``content=None``
+    even when ``tools`` was not sent, which UnifiedModelGateway rejects as fatal
+    ``UNEXPECTED_PROVIDER_TOOL_CALLS``. When no ``tools`` were sent, this deterministic adapter
+    converts ``message.tool_calls`` back into JSON-in-content ``{"tool_calls": [...]}`` so the
+    Harness Agent's native validator / repair loop handles it without crashing the patient.
+    If a backup MiniMax API key is configured and the primary key hits HTTP 429 (RateLimitError),
+    the request immediately fails over to the backup key without burning a gateway attempt.
+    """
+    import openai
+
+    primary_client = openai.AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+    backup_client = (
+        openai.AsyncOpenAI(api_key=backup_api_key, base_url=base_url, max_retries=0)
+        if backup_api_key and backup_api_key != api_key
+        else None
+    )
+
+    class _CompletionsProxy:
+        def __init__(self, primary, backup):
+            self._primary = primary
+            self._backup = backup
+            self._use_backup_first = False
+
+        async def create(self, **kwargs):
+            extra = dict(kwargs.get("extra_body") or {})
+            extra.setdefault("reasoning_effort", reasoning_effort)
+            kwargs["extra_body"] = extra
+            sent_tools = bool(kwargs.get("tools"))
+
+            first = self._backup if (self._use_backup_first and self._backup is not None) else self._primary
+            second = self._primary if (self._use_backup_first and self._backup is not None) else self._backup
+            try:
+                resp = await first.chat.completions.create(**kwargs)
+            except openai.RateLimitError:
+                if second is None:
+                    raise
+                self._use_backup_first = not self._use_backup_first
+                resp = await second.chat.completions.create(**kwargs)
+
+            if not sent_tools and hasattr(resp, "choices") and resp.choices:
+                choice = resp.choices[0]
+                msg = getattr(choice, "message", None)
+                tcs = getattr(msg, "tool_calls", None) if msg is not None else None
+                if tcs and not (getattr(msg, "content", None) or "").strip():
+                    adapted_calls = []
+                    for tc in tcs:
+                        fn = getattr(tc, "function", None)
+                        fname = getattr(fn, "name", "") if fn is not None else ""
+                        fargs_raw = getattr(fn, "arguments", "") if fn is not None else ""
+                        if isinstance(fargs_raw, dict):
+                            fargs = fargs_raw
+                        elif isinstance(fargs_raw, str):
+                            try:
+                                parsed = json.loads(fargs_raw)
+                                fargs = parsed if isinstance(parsed, dict) else {"raw_arguments": fargs_raw}
+                            except Exception:
+                                fargs = {"raw_arguments": fargs_raw}
+                        else:
+                            fargs = {}
+                        adapted_calls.append({"name": fname, "arguments": fargs})
+                    msg.content = json.dumps({"tool_calls": adapted_calls}, ensure_ascii=False)
+                    msg.tool_calls = None
+                    if getattr(choice, "finish_reason", None) == "tool_calls":
+                        choice.finish_reason = "stop"
+            return resp
+
+    class _ChatProxy:
+        def __init__(self, primary, backup):
+            self.completions = _CompletionsProxy(primary, backup)
+
+    class _ClientProxy:
+        def __init__(self, primary, backup):
+            self._primary = primary
+            self._backup = backup
+            self.chat = _ChatProxy(primary, backup)
+            self.base_url = primary.base_url
+
+        async def close(self):
+            await self._primary.close()
+            if self._backup is not None:
+                await self._backup.close()
+
+    return _ClientProxy(primary_client, backup_client)
+
+
+def _discover_recoverable_stage_dirs(
+    patient_work_dir: Path,
+    stage_subdir: str,
+    model: str,
+    allowed_profiles: set[str],
+) -> list[Path]:
+    """Find prior attempt stage directories with >=1 replayable call and 0 unresolved/in-flight calls."""
+    import sqlite3
+
+    recoverable: list[Path] = []
+    if not patient_work_dir.is_dir():
+        return recoverable
+    for att_dir in sorted(patient_work_dir.glob("attempt-*")):
+        stage_dir = att_dir / stage_subdir
+        cfg_path = stage_dir / "run_config.json"
+        db_path = stage_dir / "runs.sqlite3"
+        if not cfg_path.is_file() or not db_path.is_file():
+            continue
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if cfg.get("model") != model or cfg.get("provider_profile") not in allowed_profiles:
+                continue
+            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+                rows = con.execute(
+                    "SELECT status, json_extract(result_json, '$.error_code') FROM model_invocations"
+                ).fetchall()
+            if not rows:
+                continue
+            has_unresolved = any(
+                st in {"IN_FLIGHT", "EXTERNAL_OUTCOME_UNKNOWN"} or (st == "FAILED" and ec == "ReadError")
+                for st, ec in rows
+            )
+            has_replayable = any(st in {"SUCCESS", "PARSE_ERROR"} for st, _ in rows)
+            if has_replayable and not has_unresolved:
+                recoverable.append(stage_dir)
+        except Exception:
+            continue
+    return recoverable
+
+
+def run_single_patient_worker(
+    *,
+    patient_row: dict[str, Any],
+    raw_pdac_dir: Path,
+    out_dir: Path,
+    harness_code_root: Path,
+    base_url: str = DEFAULT_MINIMAX_BASE_URL,
+    model: str = DEFAULT_MINIMAX_MODEL,
+    api_key_env: str = DEFAULT_MINIMAX_API_KEY_ENV,
+    backup_key_env: str | None = DEFAULT_MINIMAX_BACKUP_KEY_ENV,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    http_max_attempts: int = DEFAULT_HTTP_MAX_ATTEMPTS,
+    max_steps_per_turn: int = DEFAULT_MAX_STEPS_PER_TURN,
+    resume: bool = True,
+) -> dict[str, Any]:
+    """Run full LLM Episode Harness (Discovery -> Construction V6 -> Visibility -> Frozen Packet) for 1 patient."""
+    # Hard DashScope red-line
+    os.environ.pop("DASHSCOPE_API_KEY", None)
+    if "dashscope" in base_url.lower():
+        raise ValueError(f"V30_FORBIDDEN_PROVIDER_CHANNEL:dashscope:{base_url}")
+
+    resolved_keys = _resolve_minimax_keys(api_key_env, backup_key_env)
+    api_key = resolved_keys[0][1]
+    backup_api_key = resolved_keys[1][1] if len(resolved_keys) > 1 else None
+    pid = str(patient_row["phase15_alias"])
+    uid = str(patient_row["patient_uid"])
+    archive_relpath = str(patient_row["archive_relpath"])
+    runner_alias = "SCALE-01"  # Isolated per-patient delivery dir; satisfies runtime.py ^(SCALE-\d{2}|SYNTHETIC-...)$
+
+    out_dir = out_dir.resolve()
+    packet_path = out_dir / "packets" / pid / "packet.json"
+    patient_work_dir = out_dir / "runs" / pid
+    receipt_path = patient_work_dir / "harness_run_receipt.json"
+
+    if resume and packet_path.is_file() and receipt_path.is_file():
+        try:
+            existing = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if existing.get("status") == "COMPLETE" and existing.get("packet_sha256"):
+                actual_sha = hashlib.sha256(packet_path.read_bytes()).hexdigest()
+                if actual_sha == existing["packet_sha256"]:
+                    existing["resumed_from_cache"] = True
+                    return existing
+        except Exception:
+            pass
+
+    t0 = time.monotonic()
+    # Prepend frozen Dec 15 Track-A Episode Harness code to sys.path BEFORE importing pancreatic_agent
+    harness_code_root = harness_code_root.resolve()
+    if str(harness_code_root) not in sys.path:
+        sys.path.insert(0, str(harness_code_root))
+
+    from pancreatic_agent.contracts.pdac_v21.common import InvocationContext
+    from pancreatic_agent.episode_construction.budget import (
+        CUMULATIVE_BUDGET_FIELDS,
+        DEFAULT_EPISODE_BUDGET,
+        EpisodeBudget,
+        EpisodeExecutionProfile,
+        ProviderCapacity,
+    )
+    from pancreatic_agent.episode_construction.episode_materialization import (
+        INCOMPLETE_VISIBILITY_REVIEWS,
+        ObservationScope,
+    )
+    from pancreatic_agent.episode_construction.evidence_visibility import clock_window
+    from pancreatic_agent.episode_construction.live import (
+        DEVELOPMENT_SCOPE,
+        GatewayTransport,
+        LiveCase,
+        prepare_sources,
+        save_json,
+        usage_totals,
+    )
+    from pancreatic_agent.episode_construction.runtime import digest
+    from pancreatic_agent.episode_construction import visibility_live
+    from pancreatic_agent.sequential.model_gateway import (
+        OpenAISDKAdapter,
+        UnifiedModelGateway,
+        expected_cache_namespace,
+    )
+    from pancreatic_agent.sequential.persistence import (
+        EPISODE_DEVELOPMENT_BUDGET_ID,
+        ArtifactRepository,
+        RunRepository,
+    )
+    from scripts.cohort_construction.natural_decision_probe.batch import continuous_inputs
+    from scripts.cohort_construction.natural_decision_probe.runner import _check_turns
+
+    # Clean previous incomplete attempt directory if retrying
+    attempt_ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:6]
+    attempt_dir = patient_work_dir / f"attempt-{attempt_ts}"
+    delivery_dir = attempt_dir / "delivery"
+    construction_dir = attempt_dir / "construction"
+    visibility_dir = attempt_dir / "visibility"
+    attempt_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    # Read raw patient bundle from batches.zip
+    batches_zip = raw_pdac_dir / "batches.zip"
+    with zipfile.ZipFile(batches_zip) as zf:
+        raw_bundle_bytes = zf.read(archive_relpath)
+    bundle_sha = hashlib.sha256(raw_bundle_bytes).hexdigest()
+    bundle = json.loads(raw_bundle_bytes.decode("utf-8"))
+
+    annex_path, delivery_info = project_raw_bundle_to_delivery(
+        bundle, bundle_sha, runner_alias, delivery_dir
+    )
+
+    clean_base_url = base_url.rstrip("/")
+    capacity = ProviderCapacity(
+        endpoint=clean_base_url,
+        thinking=None,
+        model=model,
+        context_tokens=DEFAULT_CONTEXT_TOKENS,
+        output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
+        temperature=DEFAULT_TEMPERATURE,
+        evidence=f"v3.0.2 verified MiniMax-M4 gateway ({clean_base_url}) reasoning_effort={reasoning_effort}",
+    )
+    ep_budget = EpisodeBudget(
+        **dict.fromkeys(CUMULATIVE_BUDGET_FIELDS),
+        effective_request_tokens=DEFAULT_CONTEXT_TOKENS,
+        max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
+        development=True,
+    )
+    warnings = {
+        key: getattr(DEFAULT_EPISODE_BUDGET, key) for key in CUMULATIVE_BUDGET_FIELDS
+    }
+    profile = EpisodeExecutionProfile(
+        "development",
+        ep_budget,
+        timeout_seconds,
+        http_max_attempts,
+        max_steps_per_turn,
+        capacity,
+        warnings,
+        "nonstream",
+    )
+
+    try:
+        with ExitStack() as stack:
+            runner = stack.enter_context(asyncio.Runner())
+            client_proxy = _make_reasoning_effort_client(
+                api_key, clean_base_url, reasoning_effort, backup_api_key=backup_api_key
+            )
+            adapter = OpenAISDKAdapter(
+                api_key=api_key,
+                base_url=clean_base_url,
+                client=client_proxy,
+                thinking=None,
+                streaming=False,
+                stream_idle_timeout_seconds=None,
+                wait_for_provider_after_send=False,
+            )
+            stack.callback(lambda: runner.run(adapter.aclose()))
+
+            construction_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            alias, sources, ingress = prepare_sources(
+                annex_path,
+                construction_dir,
+                authorization_basis=DEVELOPMENT_SCOPE,
+                expected_alias=runner_alias,
+            )
+            repository = stack.enter_context(
+                closing(
+                    RunRepository(
+                        construction_dir / "runs.sqlite3",
+                        ArtifactRepository(construction_dir / "artifacts"),
+                    )
+                )
+            )
+            gateway = UnifiedModelGateway(
+                adapter,
+                repository=repository,
+                max_attempts=profile.http_max_attempts,
+            )
+            allowed_profiles = set(getattr(gateway, "episode_recovery_provider_profiles", (gateway.provider_profile,)))
+            prior_construction_dirs = _discover_recoverable_stage_dirs(
+                patient_work_dir, "construction", model, allowed_profiles
+            )
+            if prior_construction_dirs:
+                print(
+                    f"[RECOVERY] {pid} construction replaying completed calls from {len(prior_construction_dirs)} prior ledger(s)",
+                    flush=True,
+                )
+
+            case = LiveCase(
+                alias=alias,
+                sources=sources,
+                ingress=ingress,
+                root=harness_code_root,
+                out=construction_dir,
+                repository=repository,
+                gateway=gateway,
+                model=model,
+                protocol="1.2",
+                execution=profile,
+                enable_transition_analysis=False,
+                runner=runner,
+                recover_from=prior_construction_dirs,
+            )
+            stack.callback(case.harness.close)
+
+            # Derive observation scope from delivered clocks
+            dates = []
+            for source in sources:
+                for clock in source.clocks:
+                    val = clock.get("original_value_as_permitted") or clock.get("parsed_value")
+                    w = clock_window(val)
+                    if w:
+                        dates.extend((w.start.date(), w.end.date()))
+            if not dates:
+                raise ValueError("E2E_OBSERVATION_SCOPE_UNAVAILABLE_FROM_DELIVERED_CLOCKS")
+            obs_scope_dict = {
+                "observation_id": f"{alias}-delivery-span",
+                "start": (min(dates) - timedelta(days=1)).isoformat(),
+                "end": (max(dates) + timedelta(days=1)).isoformat(),
+            }
+            save_json(construction_dir / "observation-scope.json", obs_scope_dict, immutable=True)
+
+            # Stage 1 & 2: Discovery -> Construction V6 (+ auto-repair)
+            construction_result = case.run(semantic_construction=True)
+
+            # Stage 3: Evidence Visibility (+ auto-repair) -> Episode Materialization
+            visibility_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            archive = visibility_live.Archive(construction_dir)
+            obs_scope = ObservationScope.from_dict(obs_scope_dict)
+            selected_cps = list(archive.checkpoints)
+            if not selected_cps:
+                raise RuntimeError("V30_HARNESS_NO_CHECKPOINTS_DISCOVERED")
+
+            vis_repo = stack.enter_context(
+                closing(
+                    RunRepository(
+                        visibility_dir / "runs.sqlite3",
+                        ArtifactRepository(visibility_dir / "artifacts"),
+                    )
+                )
+            )
+            vis_gateway = UnifiedModelGateway(
+                adapter,
+                repository=vis_repo,
+                max_attempts=profile.http_max_attempts,
+            )
+            vis_run_id = f"{EPISODE_DEVELOPMENT_BUDGET_ID}-visibility-{archive.alias}-{uuid4().hex}"
+            vis_manifest = {
+                "policy_version": visibility_live.POLICY_VERSION,
+                "clinical_status": visibility_live.CLINICAL_STATUS,
+                "patient_alias": archive.alias,
+                "archive": str(archive.path),
+                "archive_file_sha256": archive.hashes,
+                "checkpoints": selected_cps,
+                "review_mode": "AUTONOMOUS",
+                "observation_scope": obs_scope.declaration(),
+                "formal_historical_replay": False,
+                "independent_clinical_review": False,
+                "normalization_used": False,
+                "episode_relations_inferred": False,
+            }
+            vis_config = {
+                **profile.run_config(wait_for_provider_after_send=False),
+                "model": model,
+                "provider_profile": vis_gateway.provider_profile,
+                "prompt_sha256": digest(visibility_live.SYSTEM_PROMPT),
+                "visibility_input_sha256": digest(vis_manifest),
+                "run_id": vis_run_id,
+            }
+            vis_config_hash = digest(vis_config)
+            save_json(visibility_dir / "run_config.json", vis_config, immutable=True)
+            vis_manifest.update(
+                provider="v30_minimax_gateway",
+                model=model,
+                run_id=vis_run_id,
+                config_sha256=vis_config_hash,
+            )
+            vis_repo.ensure_run(vis_run_id, archive.alias, "D_evo", max_model_requests=0)
+            vis_ctx = InvocationContext(
+                patient_id=archive.alias,
+                purpose="D_evo",
+                condition="EPISODE_CONSTRUCTION_RETROSPECTIVE",
+                repetition=0,
+                run_id=vis_run_id,
+                budget_id=EPISODE_DEVELOPMENT_BUDGET_ID,
+                cache_namespace="pending",
+            )
+            vis_ctx = vis_ctx.model_copy(update={"cache_namespace": expected_cache_namespace(vis_ctx)})
+            vis_scope = [
+                {
+                    "source_handle": internal,
+                    "patient_alias": archive.alias,
+                    "body_sha256": source.text_sha256,
+                    "source_version": source.source_version,
+                    "deidentification_receipt_sha256": digest(archive.ingress),
+                    "authorization_basis": source.authorization_basis,
+                }
+                for internal, source in archive.pool.binding.sources.items()
+            ]
+            vis_gateway.start_source_construction(
+                vis_ctx,
+                vis_scope,
+                model,
+                [visibility_live.CONTRACT],
+                vis_config_hash,
+                authorized_by=DEVELOPMENT_SCOPE,
+                expires_at=None,
+            )
+            vis_allowed_profiles = set(
+                getattr(vis_gateway, "episode_recovery_provider_profiles", (vis_gateway.provider_profile,))
+            )
+            prior_visibility_dirs = _discover_recoverable_stage_dirs(
+                patient_work_dir, "visibility", model, vis_allowed_profiles
+            )
+            if prior_visibility_dirs:
+                print(
+                    f"[RECOVERY] {pid} visibility replaying completed calls from {len(prior_visibility_dirs)} prior ledger(s)",
+                    flush=True,
+                )
+            vis_transport = GatewayTransport(
+                vis_gateway,
+                vis_ctx,
+                vis_scope,
+                vis_config_hash,
+                model,
+                visibility_dir / "requests",
+                contract_prefix="EPISODE12",
+                request_prefix="EV02",
+                execution=profile,
+                runner=runner,
+                recover_from=prior_visibility_dirs,
+            )
+            vis_transport.stage = visibility_live.STAGE
+            save_json(visibility_dir / "run-manifest.json", vis_manifest, immutable=True)
+
+            vis_summary = visibility_live.run_case(
+                archive,
+                selected_cps,
+                visibility_dir,
+                transport=vis_transport,
+                limits=profile.budget,
+                observation_scope=obs_scope,
+            )
+            save_json(
+                visibility_dir / "run-summary.json",
+                {
+                    "checkpoints": vis_summary,
+                    "usage": usage_totals(vis_repo, include_cost=True),
+                    "usage_warnings": list(vis_transport.usage_warnings.values()),
+                },
+                immutable=True,
+            )
+
+            incomplete_cps = [
+                cp for cp, row in vis_summary.items() if row["agent"] in INCOMPLETE_VISIBILITY_REVIEWS
+            ]
+            episode_path = visibility_dir / "research" / "episode.json"
+            if not episode_path.is_file():
+                raise RuntimeError("V30_HARNESS_EPISODE_JSON_MISSING")
+            episode_sha = hashlib.sha256(episode_path.read_bytes()).hexdigest()
+
+            # Stage 4: Freeze general-question downstream user inputs
+            turns, scope = continuous_inputs(
+                episode_path,
+                construction_dir,
+                expected=episode_sha,
+                general_question=GENERAL_QUESTION,
+            )
+            _check_turns(turns, scope, sequential=True)
+            if not turns:
+                raise RuntimeError("V30_HARNESS_ZERO_FROZEN_TURNS")
+
+            frozen_path = construction_dir / "frozen-user-inputs.json"
+            save_json(
+                frozen_path,
+                {
+                    "classification": "FROZEN_DOWNSTREAM_USER_INPUT_NOT_EXECUTED",
+                    "decision_model_called": False,
+                    "general_question": GENERAL_QUESTION,
+                    "episode": str(episode_path),
+                    "episode_sha256": episode_sha,
+                    "turns": turns,
+                    "scope": scope,
+                },
+                immutable=True,
+            )
+            frozen_sha = hashlib.sha256(frozen_path.read_bytes()).hexdigest()
+            episode_obj = json.loads(episode_path.read_text(encoding="utf-8"))
+
+        # Stage 5: Materialize v3.0 purified packet.json & verify ZERO outcome leakage
+        cp_ids = [t["cp"] for t in turns]
+        raw_tags = [t for t in (patient_row.get("subcohort_tags") or []) if t in VALID_SUBCOHORT_TAGS]
+        if patient_row.get("subcohort_track") == "REPRESENTATIVE" and "REPRESENTATIVE" not in raw_tags:
+            raw_tags.insert(0, "REPRESENTATIVE")
+        if not raw_tags:
+            raw_tags = [
+                "ENRICHED_ABORTED_OR_R1R2"
+                if patient_row.get("subcohort_track") == "ENRICHED"
+                else "REPRESENTATIVE"
+            ]
+
+        packet = {
+            "packet_version": "v3.0",
+            "packet_source": "LLM_EPISODE_HARNESS_MINIMAX_M4",
+            "harness_model": model,
+            "harness_base_url": clean_base_url,
+            "harness_reasoning_effort": reasoning_effort,
+            "harness_code_commit": "7567a66",
+            "harness_runner_alias": runner_alias,
+            "patient_id": pid,
+            "index_year": patient_row.get("confirm_year"),
+            "subcohort_tags": raw_tags,
+            "cp_ids": cp_ids,
+            "turns": [
+                {
+                    "cp": t["cp"],
+                    "user": json.loads(t["user"]) if isinstance(t["user"], str) else t["user"],
+                    "episode_adjacent_from": t.get("episode_adjacent_from"),
+                    "predecessor_cp": (t.get("checkpoint_receipt") or {}).get("predecessor_cp"),
+                    "source_index": t.get("source_index", {}),
+                    "reset": bool(t.get("reset", False)),
+                }
+                for t in turns
+            ],
+            "episode_predecessors": {
+                cp: (episode_obj.get("checkpoints", {}).get(cp) or {}).get("predecessor_cp")
+                for cp in cp_ids
+            },
+            "source_frozen_sha256": frozen_sha,
+            "source_episode_sha256": episode_sha,
+            "source_bundle_sha256": bundle_sha,
+            "delivery_file_sha256": delivery_info["delivery_file_sha256"],
+        }
+        _assert_no_outcome_fields_in_packet(packet, context_label=f"harness_packet:{pid}")
+
+        packet_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        packet_bytes = (json.dumps(packet, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        packet_path.write_bytes(packet_bytes)
+        packet_sha = hashlib.sha256(packet_bytes).hexdigest()
+
+        metrics = _collect_call_metrics([construction_dir, visibility_dir])
+        elapsed = round(time.monotonic() - t0, 2)
+        receipt = {
+            "status": "COMPLETE",
+            "patient_id": pid,
+            "patient_uid": uid,
+            "split": patient_row.get("split"),
+            "subcohort_track": patient_row.get("subcohort_track"),
+            "confirm_year": patient_row.get("confirm_year"),
+            "model": model,
+            "base_url": clean_base_url,
+            "reasoning_effort": reasoning_effort,
+            "harness_code_commit": "7567a66",
+            "completed_at_utc": datetime.now(UTC).isoformat(),
+            "elapsed_seconds": elapsed,
+            "cp_count": len(cp_ids),
+            "cp_ids": cp_ids,
+            "incomplete_visibility_cps": incomplete_cps,
+            "zero_outcome_leakage_verified": True,
+            "packet_path": str(packet_path),
+            "packet_sha256": packet_sha,
+            "source_frozen_sha256": frozen_sha,
+            "source_episode_sha256": episode_sha,
+            "construction_dir": str(construction_dir),
+            "visibility_dir": str(visibility_dir),
+            "delivery_info": delivery_info,
+            "construction_completed_through": construction_result.get("completed_through"),
+            "metrics": metrics,
+            "resumed_from_cache": False,
+        }
+        receipt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return receipt
+
+    except Exception as exc:
+        elapsed = round(time.monotonic() - t0, 2)
+        metrics = _collect_call_metrics([construction_dir, visibility_dir])
+        failure = {
+            "status": "FAILED",
+            "patient_id": pid,
+            "patient_uid": uid,
+            "split": patient_row.get("split"),
+            "subcohort_track": patient_row.get("subcohort_track"),
+            "model": model,
+            "base_url": clean_base_url,
+            "failed_at_utc": datetime.now(UTC).isoformat(),
+            "elapsed_seconds": elapsed,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "traceback": traceback.format_exc(),
+            "attempt_dir": str(attempt_dir),
+            "metrics": metrics,
+            "resumed_from_cache": False,
+        }
+        fail_path = attempt_dir / "worker_failure.json"
+        fail_path.write_text(json.dumps(failure, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # Only overwrite receipt if not previously COMPLETE
+        if not receipt_path.is_file() or json.loads(receipt_path.read_text(encoding="utf-8")).get("status") != "COMPLETE":
+            receipt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            receipt_path.write_text(json.dumps(failure, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return failure
+
+
+def _spawn_patient_subprocess(
+    *,
+    selection_path: Path,
+    patient_id: str,
+    raw_pdac_dir: Path,
+    out_dir: Path,
+    harness_code_root: Path,
+    base_url: str,
+    model: str,
+    api_key_env: str,
+    backup_key_env: str | None,
+    reasoning_effort: str,
+    timeout_seconds: float,
+    http_max_attempts: int,
+    max_steps_per_turn: int,
+    resume: bool,
+) -> dict[str, Any]:
+    env = dict(os.environ)
+    env.pop("DASHSCOPE_API_KEY", None)
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--worker-patient",
+        patient_id,
+        "--selection",
+        str(selection_path),
+        "--raw-pdac-dir",
+        str(raw_pdac_dir),
+        "--out-dir",
+        str(out_dir),
+        "--harness-code-root",
+        str(harness_code_root),
+        "--base-url",
+        base_url,
+        "--model",
+        model,
+        "--api-key-env",
+        api_key_env,
+        "--reasoning-effort",
+        reasoning_effort,
+        "--timeout-seconds",
+        str(timeout_seconds),
+        "--http-max-attempts",
+        str(http_max_attempts),
+        "--max-steps-per-turn",
+        str(max_steps_per_turn),
+    ]
+    if backup_key_env:
+        cmd.extend(["--backup-key-env", backup_key_env])
+    if resume:
+        cmd.append("--resume")
+    log_dir = out_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_file = log_dir / f"{patient_id}.log"
+    t0 = time.monotonic()
+    with log_file.open("w", encoding="utf-8") as lf:
+        proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, text=True)
+    receipt_path = out_dir / "runs" / patient_id / "harness_run_receipt.json"
+    if receipt_path.is_file():
+        rec = json.loads(receipt_path.read_text(encoding="utf-8"))
+        rec["subprocess_exit_code"] = proc.returncode
+        return rec
+    return {
+        "status": "FAILED",
+        "patient_id": patient_id,
+        "subprocess_exit_code": proc.returncode,
+        "elapsed_seconds": round(time.monotonic() - t0, 2),
+        "error_type": "SubprocessNoReceipt",
+        "error": f"Worker exited with code {proc.returncode}; see {log_file}",
+        "metrics": {"http_429_count": 0, "http_503_count": 0, "timeout_count": 0},
+    }
+
+
+def _write_progress(out_dir: Path, all_pids: list[str], receipts: dict[str, dict[str, Any]], wave_history: list[dict[str, Any]]) -> dict[str, Any]:
+    completed = [r for r in receipts.values() if r.get("status") == "COMPLETE"]
+    failed = [r for r in receipts.values() if r.get("status") != "COMPLETE"]
+    fresh_completed = [r for r in completed if not r.get("resumed_from_cache")]
+    total_prompt = sum((r.get("metrics") or {}).get("prompt_tokens", 0) for r in completed)
+    total_comp = sum((r.get("metrics") or {}).get("completion_tokens", 0) for r in completed)
+    total_tok = sum((r.get("metrics") or {}).get("total_tokens", 0) for r in completed)
+    total_calls = sum((r.get("metrics") or {}).get("provider_calls", 0) for r in completed)
+    total_cps = sum(int(r.get("cp_count") or 0) for r in completed)
+    total_429 = sum((r.get("metrics") or {}).get("http_429_count", 0) for r in receipts.values())
+    total_503 = sum((r.get("metrics") or {}).get("http_503_count", 0) for r in receipts.values())
+    total_timeouts = sum((r.get("metrics") or {}).get("timeout_count", 0) for r in receipts.values())
+    elapseds = sorted(float(r.get("elapsed_seconds") or 0.0) for r in completed)
+    median_s = elapseds[len(elapseds) // 2] if elapseds else 0.0
+    mean_s = round(sum(elapseds) / len(elapseds), 2) if elapseds else 0.0
+    summary = {
+        "updated_at_utc": datetime.now(UTC).isoformat(),
+        "total_target": len(all_pids),
+        "completed_count": len(completed),
+        "fresh_completed_count": len(fresh_completed),
+        "failed_count": len(failed),
+        "pending_count": len(all_pids) - len(receipts),
+        "failed_patients": [r.get("patient_id") for r in failed],
+        "total_cps": total_cps,
+        "mean_cps_per_patient": round(total_cps / len(completed), 2) if completed else 0.0,
+        "total_provider_calls": total_calls,
+        "mean_provider_calls_per_patient": round(total_calls / len(completed), 2) if completed else 0.0,
+        "total_prompt_tokens": total_prompt,
+        "total_completion_tokens": total_comp,
+        "total_tokens": total_tok,
+        "mean_tokens_per_patient": round(total_tok / len(completed), 1) if completed else 0.0,
+        "median_elapsed_seconds": round(median_s, 2),
+        "mean_elapsed_seconds": mean_s,
+        "total_http_429": total_429,
+        "total_http_503": total_503,
+        "total_timeouts": total_timeouts,
+        "wave_history": wave_history,
+        "patients": {pid: receipts[pid] for pid in all_pids if pid in receipts},
+    }
+    (out_dir / "harness_batch_progress.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return summary
+
+
+def run_stepped_batch(
+    *,
+    selection_path: Path,
+    raw_pdac_dir: Path,
+    out_dir: Path,
+    harness_code_root: Path,
+    schedule: list[int],
+    patient_ids: list[str] | None = None,
+    limit: int | None = None,
+    base_url: str = DEFAULT_MINIMAX_BASE_URL,
+    model: str = DEFAULT_MINIMAX_MODEL,
+    api_key_env: str = DEFAULT_MINIMAX_API_KEY_ENV,
+    backup_key_env: str | None = DEFAULT_MINIMAX_BACKUP_KEY_ENV,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    http_max_attempts: int = DEFAULT_HTTP_MAX_ATTEMPTS,
+    max_steps_per_turn: int = DEFAULT_MAX_STEPS_PER_TURN,
+    resume: bool = True,
+    retry_failed_once: bool = True,
+) -> dict[str, Any]:
+    from concurrent.futures import FIRST_COMPLETED, wait as cf_wait
+
+    os.environ.pop("DASHSCOPE_API_KEY", None)
+    if "dashscope" in base_url.lower():
+        raise ValueError(f"V30_FORBIDDEN_PROVIDER_CHANNEL:dashscope:{base_url}")
+    resolved_keys = _resolve_minimax_keys(api_key_env, backup_key_env)
+    key_env_names = [name for name, _ in resolved_keys]
+
+    sel = json.loads(selection_path.read_text(encoding="utf-8"))
+    rows = list(sel.get("patients") or [])
+    if patient_ids:
+        wanted = set(patient_ids)
+        rows = [r for r in rows if r["phase15_alias"] in wanted]
+    if limit is not None:
+        rows = rows[:limit]
+    all_pids = [r["phase15_alias"] for r in rows]
+
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    receipts: dict[str, dict[str, Any]] = {}
+    pending: list[str] = []
+    for pid in all_pids:
+        pkt_path = out_dir / "packets" / pid / "packet.json"
+        rec_path = out_dir / "runs" / pid / "harness_run_receipt.json"
+        if resume and pkt_path.is_file() and rec_path.is_file():
+            try:
+                rec = json.loads(rec_path.read_text(encoding="utf-8"))
+                if rec.get("status") == "COMPLETE" and rec.get("packet_sha256") == hashlib.sha256(pkt_path.read_bytes()).hexdigest():
+                    rec["resumed_from_cache"] = True
+                    receipts[pid] = rec
+                    continue
+            except Exception:
+                pass
+        pending.append(pid)
+
+    wave_history: list[dict[str, Any]] = []
+    tier_idx = 0
+    window_no = 0
+    dispatch_counter = 0
+    batch_t0 = time.monotonic()
+
+    print(
+        f"[HARNESS_BATCH] target={len(all_pids)} cached={len(receipts)} pending={len(pending)} "
+        f"model={model} base_url={base_url} schedule={schedule} key_pool={key_env_names}",
+        flush=True,
+    )
+    _write_progress(out_dir, all_pids, receipts, wave_history)
+
+    def _pick_key_pair(idx: int) -> tuple[str, str | None]:
+        if len(key_env_names) >= 2:
+            p_env = key_env_names[idx % len(key_env_names)]
+            b_env = key_env_names[(idx + 1) % len(key_env_names)]
+            return p_env, b_env
+        return key_env_names[0], None
+
+    max_pool_workers = max(schedule)
+    in_flight: dict[Any, str] = {}
+    window_results: list[dict[str, Any]] = []
+    window_t0 = time.monotonic()
+
+    with ThreadPoolExecutor(max_workers=max_pool_workers) as pool:
+        while pending or in_flight:
+            target_conc = schedule[tier_idx]
+            while pending and len(in_flight) < target_conc:
+                pid = pending.pop(0)
+                p_env, b_env = _pick_key_pair(dispatch_counter)
+                dispatch_counter += 1
+                fut = pool.submit(
+                    _spawn_patient_subprocess,
+                    selection_path=selection_path,
+                    patient_id=pid,
+                    raw_pdac_dir=raw_pdac_dir,
+                    out_dir=out_dir,
+                    harness_code_root=harness_code_root,
+                    base_url=base_url,
+                    model=model,
+                    api_key_env=p_env,
+                    backup_key_env=b_env,
+                    reasoning_effort=reasoning_effort,
+                    timeout_seconds=timeout_seconds,
+                    http_max_attempts=http_max_attempts,
+                    max_steps_per_turn=max_steps_per_turn,
+                    resume=resume,
+                )
+                in_flight[fut] = pid
+                print(
+                    f"[DISPATCH] {pid} key={p_env} (backup={b_env}) active={len(in_flight)}/{target_conc} remaining={len(pending)}",
+                    flush=True,
+                )
+
+            if not in_flight:
+                break
+            done_futs, _ = cf_wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            for fut in done_futs:
+                pid = in_flight.pop(fut)
+                rec = fut.result()
+                receipts[pid] = rec
+                window_results.append(rec)
+                m = rec.get("metrics") or {}
+                print(
+                    f"  -> {pid} status={rec.get('status')} cps={rec.get('cp_count')} "
+                    f"calls={m.get('provider_calls')} tok={m.get('total_tokens')} "
+                    f"elapsed={rec.get('elapsed_seconds')}s "
+                    f"429={m.get('http_429_count',0)} 503={m.get('http_503_count',0)} "
+                    f"to={m.get('timeout_count',0)} "
+                    f"done={sum(1 for r in receipts.values() if r.get('status')=='COMPLETE')}/{len(all_pids)}"
+                    + (f" err={rec.get('error_type')}:{str(rec.get('error'))[:120]}" if rec.get("status") != "COMPLETE" else ""),
+                    flush=True,
+                )
+                _write_progress(out_dir, all_pids, receipts, wave_history)
+
+            # Evaluate sliding concurrency window every `target_conc` completions (or when drained)
+            if len(window_results) >= target_conc or (not pending and not in_flight):
+                window_no += 1
+                w_elapsed = round(time.monotonic() - window_t0, 2)
+                w_429 = sum((r.get("metrics") or {}).get("http_429_count", 0) for r in window_results)
+                w_503 = sum((r.get("metrics") or {}).get("http_503_count", 0) for r in window_results)
+                w_to = sum((r.get("metrics") or {}).get("timeout_count", 0) for r in window_results)
+                w_fail = sum(1 for r in window_results if r.get("status") != "COMPLETE")
+                w_ok = len(window_results) - w_fail
+                timeout_rate = w_to / max(1, len(window_results))
+
+                action = "HOLD"
+                circuit_break = False
+                if w_503 >= 3 and w_ok == 0:
+                    action = "CIRCUIT_BREAK_PAUSE_503"
+                    circuit_break = True
+                elif w_429 >= 3 or w_503 >= 3 or timeout_rate >= 0.30 or (w_fail >= 2 and target_conc > schedule[0]):
+                    if tier_idx > 0:
+                        tier_idx -= 1
+                        action = f"STEP_DOWN_TO_{schedule[tier_idx]}"
+                    else:
+                        action = "HOLD_MIN_TIER_COOLDOWN"
+                    if pending:
+                        time.sleep(8.0)
+                elif w_429 == 0 and w_503 == 0 and w_fail == 0:
+                    if tier_idx + 1 < len(schedule):
+                        tier_idx += 1
+                        action = f"STEP_UP_TO_{schedule[tier_idx]}"
+                    else:
+                        action = f"HOLD_MAX_TIER_{schedule[tier_idx]}"
+
+                wave_info = {
+                    "wave_no": window_no,
+                    "concurrency": target_conc,
+                    "patients": [r.get("patient_id") for r in window_results],
+                    "ok_count": w_ok,
+                    "failed_count": w_fail,
+                    "http_429": w_429,
+                    "http_503": w_503,
+                    "timeouts": w_to,
+                    "wave_wall_seconds": w_elapsed,
+                    "next_action": action,
+                }
+                wave_history.append(wave_info)
+                print(f"[WINDOW {window_no} EVAL] {wave_info}", flush=True)
+                window_results = []
+                window_t0 = time.monotonic()
+                _write_progress(out_dir, all_pids, receipts, wave_history)
+                if circuit_break:
+                    print("[CIRCUIT BREAKER] Upstream 503 outage detected; halting new dispatches until watchdog detects recovery.", flush=True)
+                    pending.clear()
+                    retry_failed_once = False
+
+    # Optional single retry pass for any transient failed patients at conservative concurrency
+    if retry_failed_once:
+        failed_pids = [pid for pid in all_pids if receipts.get(pid, {}).get("status") != "COMPLETE"]
+        if failed_pids:
+            retry_conc = min(4, max(schedule))
+            window_no += 1
+            print(
+                f"[RETRY WAVE {window_no}] retrying {len(failed_pids)} failed patients at concurrency={retry_conc}: {failed_pids}",
+                flush=True,
+            )
+            w_t0 = time.monotonic()
+            retry_results = []
+            with ThreadPoolExecutor(max_workers=retry_conc) as pool:
+                futs = {}
+                for r_idx, pid in enumerate(failed_pids):
+                    p_env, b_env = _pick_key_pair(r_idx + 1)
+                    futs[
+                        pool.submit(
+                            _spawn_patient_subprocess,
+                            selection_path=selection_path,
+                            patient_id=pid,
+                            raw_pdac_dir=raw_pdac_dir,
+                            out_dir=out_dir,
+                            harness_code_root=harness_code_root,
+                            base_url=base_url,
+                            model=model,
+                            api_key_env=p_env,
+                            backup_key_env=b_env,
+                            reasoning_effort=reasoning_effort,
+                            timeout_seconds=max(timeout_seconds, 480.0),
+                            http_max_attempts=max(http_max_attempts, 4),
+                            max_steps_per_turn=max_steps_per_turn,
+                            resume=False,
+                        )
+                    ] = pid
+                for fut in as_completed(futs):
+                    pid = futs[fut]
+                    rec = fut.result()
+                    receipts[pid] = rec
+                    retry_results.append(rec)
+                    print(f"  [RETRY] -> {pid} status={rec.get('status')} cps={rec.get('cp_count')} elapsed={rec.get('elapsed_seconds')}s", flush=True)
+                    _write_progress(out_dir, all_pids, receipts, wave_history)
+            wave_history.append({
+                "wave_no": window_no,
+                "is_retry_wave": True,
+                "concurrency": retry_conc,
+                "patients": failed_pids,
+                "ok_count": sum(1 for r in retry_results if r.get("status") == "COMPLETE"),
+                "failed_count": sum(1 for r in retry_results if r.get("status") != "COMPLETE"),
+                "wave_wall_seconds": round(time.monotonic() - w_t0, 2),
+                "next_action": "RETRY_COMPLETE",
+            })
+
+    summary = _write_progress(out_dir, all_pids, receipts, wave_history)
+    summary["batch_total_wall_seconds"] = round(time.monotonic() - batch_t0, 2)
+    (out_dir / "harness_batch_progress.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return summary
+
+
+def probe_minimax_endpoints(
+    *,
+    api_key_env: str = DEFAULT_MINIMAX_API_KEY_ENV,
+    backup_key_env: str | None = DEFAULT_MINIMAX_BACKUP_KEY_ENV,
+    model: str = DEFAULT_MINIMAX_MODEL,
+) -> dict[str, Any]:
+    """Lightweight probe across authorized non-DashScope MiniMax-M4 endpoints.
+
+    Note: ``keystar.dpdns.org`` only accepts the primary key; ``106.14.38.45:10006`` and
+    ``kizzy.dpdns.org:10006`` accept both primary and backup keys.
+    """
+    import httpx
+
+    keys = dict(_resolve_minimax_keys(api_key_env, backup_key_env))
+    candidates = [
+        ("http://106.14.38.45:10006/v1", list(keys.keys())),
+        ("http://kizzy.dpdns.org:10006/v1", list(keys.keys())),
+        ("https://keystar.dpdns.org/v1", [api_key_env]),
+    ]
+    results: list[dict[str, Any]] = []
+    ready_endpoint: dict[str, Any] | None = None
+    for url, k_envs in candidates:
+        if "dashscope" in url.lower():
+            continue
+        ok_keys: list[str] = []
+        ep_checks: list[dict[str, Any]] = []
+        for k_env in k_envs:
+            k_val = keys[k_env]
+            try:
+                resp = httpx.post(
+                    f"{url}/chat/completions",
+                    headers={"Authorization": f"Bearer {k_val}", "Content-Type": "application/json"},
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": "ok"}],
+                        "max_tokens": 8,
+                        "temperature": 0.6,
+                        "reasoning_effort": DEFAULT_REASONING_EFFORT,
+                    },
+                    timeout=httpx.Timeout(30.0, connect=15.0),
+                )
+                ep_checks.append({
+                    "key_env": k_env,
+                    "http_status": resp.status_code,
+                    "retry_after": resp.headers.get("retry-after"),
+                    "body_head": resp.text[:160],
+                })
+                if resp.status_code == 200:
+                    ok_keys.append(k_env)
+            except Exception as exc:
+                ep_checks.append({
+                    "key_env": k_env,
+                    "http_status": None,
+                    "error": f"{type(exc).__name__}:{str(exc)[:120]}",
+                })
+        entry = {"base_url": url, "ok_keys": ok_keys, "checks": ep_checks}
+        results.append(entry)
+        if ok_keys and ready_endpoint is None:
+            ready_endpoint = entry
+    return {
+        "probed_at_utc": datetime.now(UTC).isoformat(),
+        "model": model,
+        "ready": ready_endpoint is not None,
+        "recommended": ready_endpoint,
+        "endpoints": results,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="v3.0.2 MiniMax-M4 LLM Episode Harness Batch Runner")
+    parser.add_argument("--probe-only", action="store_true", help="Probe authorized MiniMax-M4 endpoints and exit")
+    parser.add_argument("--selection", type=Path, default=None)
+    parser.add_argument("--raw-pdac-dir", type=Path, default=DEFAULT_RAW_PDAC_DIR)
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--harness-code-root", type=Path, default=DEFAULT_HARNESS_FROZEN_CODE)
+    parser.add_argument("--base-url", default=DEFAULT_MINIMAX_BASE_URL)
+    parser.add_argument("--model", default=DEFAULT_MINIMAX_MODEL)
+    parser.add_argument("--api-key-env", default=DEFAULT_MINIMAX_API_KEY_ENV)
+    parser.add_argument("--backup-key-env", default=DEFAULT_MINIMAX_BACKUP_KEY_ENV)
+    parser.add_argument("--reasoning-effort", default=DEFAULT_REASONING_EFFORT)
+    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument("--http-max-attempts", type=int, default=DEFAULT_HTTP_MAX_ATTEMPTS)
+    parser.add_argument("--max-steps-per-turn", type=int, default=DEFAULT_MAX_STEPS_PER_TURN)
+    parser.add_argument("--schedule", default="3,6,8,10", help="Comma-separated step-up concurrency tiers")
+    parser.add_argument("--patients", nargs="*", default=None)
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--no-retry-failed", action="store_true")
+    parser.add_argument("--worker-patient", default=None, help="Internal single-patient worker mode")
+    args = parser.parse_args(argv)
+
+    if args.probe_only:
+        probe = probe_minimax_endpoints(
+            api_key_env=args.api_key_env,
+            backup_key_env=args.backup_key_env or None,
+            model=args.model,
+        )
+        print(json.dumps(probe, ensure_ascii=False, indent=2), flush=True)
+        return 0 if probe["ready"] else 3
+
+    if args.selection is None or args.out_dir is None:
+        parser.error("--selection and --out-dir are required unless --probe-only is set")
+
+    if args.worker_patient:
+        sel = json.loads(args.selection.read_text(encoding="utf-8"))
+        row = next((r for r in sel.get("patients") or [] if r["phase15_alias"] == args.worker_patient), None)
+        if row is None:
+            raise KeyError(f"PATIENT_NOT_IN_SELECTION:{args.worker_patient}")
+        rec = run_single_patient_worker(
+            patient_row=row,
+            raw_pdac_dir=args.raw_pdac_dir,
+            out_dir=args.out_dir,
+            harness_code_root=args.harness_code_root,
+            base_url=args.base_url,
+            model=args.model,
+            api_key_env=args.api_key_env,
+            backup_key_env=args.backup_key_env or None,
+            reasoning_effort=args.reasoning_effort,
+            timeout_seconds=args.timeout_seconds,
+            http_max_attempts=args.http_max_attempts,
+            max_steps_per_turn=args.max_steps_per_turn,
+            resume=args.resume,
+        )
+        print(json.dumps({k: v for k, v in rec.items() if k != "traceback"}, ensure_ascii=False, indent=2), flush=True)
+        return 0 if rec.get("status") == "COMPLETE" else 2
+
+    schedule = [int(x.strip()) for x in args.schedule.split(",") if x.strip()]
+    if not schedule or any(x < 1 for x in schedule):
+        raise ValueError(f"INVALID_SCHEDULE:{args.schedule}")
+    summary = run_stepped_batch(
+        selection_path=args.selection,
+        raw_pdac_dir=args.raw_pdac_dir,
+        out_dir=args.out_dir,
+        harness_code_root=args.harness_code_root,
+        schedule=schedule,
+        patient_ids=args.patients,
+        limit=args.limit,
+        base_url=args.base_url,
+        model=args.model,
+        api_key_env=args.api_key_env,
+        backup_key_env=args.backup_key_env or None,
+        reasoning_effort=args.reasoning_effort,
+        timeout_seconds=args.timeout_seconds,
+        http_max_attempts=args.http_max_attempts,
+        max_steps_per_turn=args.max_steps_per_turn,
+        resume=args.resume,
+        retry_failed_once=not args.no_retry_failed,
+    )
+    print(
+        json.dumps(
+            {k: v for k, v in summary.items() if k != "patients"},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        flush=True,
+    )
+    return 0 if summary["failed_count"] == 0 else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
