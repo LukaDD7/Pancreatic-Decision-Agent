@@ -6,7 +6,7 @@ to historical Episode Harness or v0.8 files).
 Key guarantees:
   - Single Episode Harness model locked to ``MiniMax-M4`` on ``http://106.14.38.45:10006/v1``
     using ``V30_MINIMAX_API_KEY`` with ``reasoning_effort="low"``, ``temperature=0.6``.
-  - Hard DashScope prohibition: explicitly strips ``DASHSCOPE_API_KEY`` and rejects any DashScope URL.
+  - Both the probe and worker accept only the locked gateway and model.
   - Invokes the frozen Track-A Dec 15 LLM Episode Harness
     (``code-empty-assistant-repair-20261215``, commit ``7567a66``):
     Source Filter -> Discovery -> Construction V6 (+ auto-repair) -> Evidence Visibility (+ auto-repair)
@@ -22,13 +22,14 @@ import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing
+import csv
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
+from statistics import median
 import subprocess
 import sys
 import time
@@ -48,29 +49,39 @@ DEFAULT_HARNESS_FROZEN_CODE = (
 )
 DEFAULT_RAW_PDAC_DIR = Path("/Volumes/CASIA-LUCA/PDAC")
 DEFAULT_MINIMAX_BASE_URL = "http://106.14.38.45:10006/v1"
+LEGACY_MINIMAX_BASE_URL = DEFAULT_MINIMAX_BASE_URL
+DEFAULT_BOYU_BASE_URL = "https://apicz.boyuerichdata.com/v1"
+DEFAULT_MINIMAX_BASE_URL = DEFAULT_BOYU_BASE_URL
+ALLOWED_MINIMAX_BASE_URLS = frozenset({DEFAULT_BOYU_BASE_URL, LEGACY_MINIMAX_BASE_URL})
 DEFAULT_MINIMAX_MODEL = "MiniMax-M4"
-DEFAULT_MINIMAX_API_KEY_ENV = "V30_MINIMAX_API_KEY"
-DEFAULT_MINIMAX_BACKUP_KEY_ENV = "V30_MINIMAX_API_KEY_BACKUP"
+DEFAULT_MINIMAX_API_KEY_ENV = "BOYU_API_KEY"
+DEFAULT_MINIMAX_BACKUP_KEY_ENV: str | None = None
 DEFAULT_REASONING_EFFORT = "low"
 DEFAULT_TEMPERATURE = 0.6
-DEFAULT_CONTEXT_TOKENS = 180_000
+DEFAULT_CONTEXT_TOKENS = 500_000
 DEFAULT_MAX_OUTPUT_TOKENS = 32_768
 DEFAULT_TIMEOUT_SECONDS = 360.0
+DEFAULT_TRANSPORT_MODE = "stream"
+DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 120.0
+DEFAULT_MAX_IN_WORKER_RETRY_AFTER_SECONDS = 60.0
 DEFAULT_HTTP_MAX_ATTEMPTS = 3
-DEFAULT_MAX_STEPS_PER_TURN = 16
+DEFAULT_MAX_STEPS_PER_TURN = 48
+DELIVERY_CLOCK_SCHEMA_VERSION = "v3_imaging_supp_and_lab_report"
+IMAGING_REPORT_TIME_CSV_ENV = "PDAC_IMAGING_REPORT_TIME_CSV"
+DEFAULT_IMAGING_REPORT_TIME_CSV_NAME = "报告时间补充表.csv"
+REQUIRED_IMAGING_REPORT_TIME_COLUMNS = frozenset({
+    "patient_uid",
+    "index_report_uid",
+    "报告日期",
+    "报告时间",
+    "审核日期",
+    "审核时间",
+})
 
 GENERAL_QUESTION = (
     "围绕患者的根治性切除管理目标，根据截至当前时点已获得的临床信息及此前决策历史，"
     "重新评估患者当前状态，并确定现阶段合理的管理方向、行动及后续条件。"
 )
-
-VALID_SUBCOHORT_TAGS = frozenset({
-    "REPRESENTATIVE",
-    "ENRICHED_ABORTED_OR_R1R2",
-    "ENRICHED_NAT_CONVERSION",
-    "ENRICHED_CLOCK_ASYNC",
-    "CONTROL_R0_UNCOMPLICATED",
-})
 
 FORBIDDEN_OUTCOME_FIELD_NAMES = frozenset({
     "IsolatedOutcomeRecord",
@@ -85,6 +96,10 @@ FORBIDDEN_OUTCOME_FIELD_NAMES = frozenset({
     "vault.sha256",
     "NAT_outcome_summary_analysis_only",
     "followup_analysis_only",
+    "subcohort_tags",
+    "subcohort_track",
+    "sampling_stratum",
+    "provisional_margin",
 })
 
 FORBIDDEN_OUTCOME_ENUM_LITERALS = frozenset({
@@ -97,7 +112,19 @@ FORBIDDEN_OUTCOME_ENUM_LITERALS = frozenset({
     "OCCULT_METASTASIS",
     "VASCULAR_INVOLVEMENT",
     "PHYSIOLOGIC_UNFIT",
+    "ENRICHED_ABORTED_OR_R1R2",
+    "ENRICHED_NAT_CONVERSION",
+    "CONTROL_R0_UNCOMPLICATED",
 })
+
+
+def _locked_gateway(base_url: str, model: str) -> str:
+    endpoint = base_url.rstrip("/")
+    if endpoint not in ALLOWED_MINIMAX_BASE_URLS:
+        raise ValueError("V30_FORBIDDEN_PROVIDER_CHANNEL:locked_gateway_required")
+    if model != DEFAULT_MINIMAX_MODEL:
+        raise ValueError("V30_FORBIDDEN_HARNESS_MODEL:MiniMax-M4_required")
+    return endpoint
 
 
 def _load_env_local(repo_root: Path = REPO_ROOT) -> dict[str, str]:
@@ -124,9 +151,9 @@ def _load_env_local(repo_root: Path = REPO_ROOT) -> dict[str, str]:
 def _resolve_minimax_key(api_key_env: str = DEFAULT_MINIMAX_API_KEY_ENV) -> str:
     if api_key_env.strip().upper() == "DASHSCOPE_API_KEY":
         raise ValueError("V30_FORBIDDEN_PROVIDER_CHANNEL:dashscope")
-    val = os.environ.get(api_key_env, "").strip()
+    val = _load_env_local().get(api_key_env, "").strip()
     if not val:
-        val = _load_env_local().get(api_key_env, "").strip()
+        val = os.environ.get(api_key_env, "").strip()
     if not val:
         raise RuntimeError(f"V30_MISSING_API_KEY:{api_key_env}")
     return val
@@ -157,32 +184,56 @@ def _assert_no_outcome_fields_in_packet(payload: Any, context_label: str) -> Non
     _walk(payload, "$")
 
 
-def _clock_precision(raw: str | None) -> tuple[str | None, str]:
+_DOC_HEADER_TIME_RE = re.compile(
+    r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2}[T\s]+\d{1,2}:\d{2}(?::\d{2})?)(?:[\s\u3000]|$)"
+)
+_DOC_RECORD_TIME_RE = re.compile(
+    r"记录时间[：:]\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}[T\s]+\d{1,2}:\d{2}(?::\d{2})?)"
+)
+
+
+def _extract_document_body_record_time(text: str) -> str | None:
+    """Extract explicit leading header or '记录时间' timestamp from a clinical note body."""
+    non_empty = [line.strip() for line in text.splitlines() if line.strip()][:4]
+    if not non_empty:
+        return None
+    m_head = _DOC_HEADER_TIME_RE.match(non_empty[0])
+    if m_head:
+        return m_head.group(1)
+    for line in non_empty:
+        m_rec = _DOC_RECORD_TIME_RE.search(line)
+        if m_rec:
+            return m_rec.group(1)
+    return None
+
+
+def _clock_precision(raw: str | None) -> tuple[str | None, str | None]:
+    """Parse timestamp to ISO string and canonical UPPERCASE precision expected by frozen evidence_visibility."""
     if raw is None:
-        return None, "unknown"
+        return None, None
     s = str(raw).strip()
     if not s:
-        return None, "unknown"
-    m_sec = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s](\d{1,2}):(\d{2}):(\d{2})", s)
+        return None, None
+    m_sec = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s]+(\d{1,2}):(\d{2}):(\d{2})", s)
     if m_sec:
         y, mo, d, h, mi, se = (int(x) for x in m_sec.groups())
-        return f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:{se:02d}", "second"
-    m_min = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s](\d{1,2}):(\d{2})", s)
+        return f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:{se:02d}", "SECOND"
+    m_min = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s]+(\d{1,2}):(\d{2})", s)
     if m_min:
         y, mo, d, h, mi = (int(x) for x in m_min.groups())
-        return f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:00", "minute"
+        return f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:00", "MINUTE"
     m_day = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
     if m_day:
         y, mo, d = (int(x) for x in m_day.groups())
-        return f"{y:04d}-{mo:02d}-{d:02d}", "date"
-    return None, "unknown"
+        return f"{y:04d}-{mo:02d}-{d:02d}", "DAY"
+    return None, None
 
 
 def _make_clock(
     field_label: str,
     raw_value: Any,
     *,
-    role: str | None = None,
+    role: str,
     mapping_status: str | None = None,
     source_field: str | None = None,
 ) -> dict[str, Any]:
@@ -191,11 +242,136 @@ def _make_clock(
     return {
         "field_label": field_label,
         "parsed_value": parsed,
-        "role": role or field_label,
+        "original_value_as_permitted": parsed or raw_str,
+        "role": role,
         "raw_value": raw_str,
         "precision": prec,
+        "status": "OBSERVED" if parsed else "NOT_DELIVERED",
         "mapping_status": mapping_status,
         "source_field": source_field,
+    }
+
+
+def _combine_supp_date_time(date_raw: Any, time_raw: Any) -> str | None:
+    d = str(date_raw or "").strip()
+    t = str(time_raw or "").strip()
+    if not d:
+        return None
+    combined = d if (" " in d or "T" in d or not t) else f"{d} {t}"
+    parsed, _ = _clock_precision(combined)
+    return parsed
+
+
+def resolve_imaging_report_time_csv(
+    explicit_path: Path | None = None,
+    *,
+    raw_pdac_dir: Path = DEFAULT_RAW_PDAC_DIR,
+    repo_root: Path = REPO_ROOT,
+) -> Path:
+    """Resolve mandatory 报告时间补充表.csv or fail fast before starting Episode Harness."""
+    candidates: list[tuple[str, Path]] = []
+    if explicit_path is not None:
+        p = Path(explicit_path).expanduser().resolve()
+        if p.is_file():
+            return p
+        raise FileNotFoundError(
+            f"V30_MISSING_IMAGING_REPORT_TIME_SUPPLEMENT: 指定的影像报告时间补充表不存在: {p}。"
+            f"请通过 --imaging-report-time-csv 或环境变量 {IMAGING_REPORT_TIME_CSV_ENV} 指定有效的 "
+            f"{DEFAULT_IMAGING_REPORT_TIME_CSV_NAME}，否则拒绝启动 Episode Harness。"
+        )
+    env_val = _load_env_local(repo_root).get(IMAGING_REPORT_TIME_CSV_ENV, "").strip() or os.environ.get(
+        IMAGING_REPORT_TIME_CSV_ENV, ""
+    ).strip()
+    if env_val:
+        candidates.append((f"env:{IMAGING_REPORT_TIME_CSV_ENV}", Path(env_val).expanduser().resolve()))
+    candidates.append((
+        "repo:private/supplements",
+        (repo_root / "private" / "supplements" / DEFAULT_IMAGING_REPORT_TIME_CSV_NAME).resolve(),
+    ))
+    candidates.append((
+        "raw_pdac_dir",
+        (Path(raw_pdac_dir).expanduser() / DEFAULT_IMAGING_REPORT_TIME_CSV_NAME).resolve(),
+    ))
+    for _, cand in candidates:
+        if cand.is_file():
+            return cand
+    searched = ", ".join(f"{label}={path}" for label, path in candidates)
+    raise FileNotFoundError(
+        f"V30_MISSING_IMAGING_REPORT_TIME_SUPPLEMENT: 未找到必需的影像报告时间补充表 "
+        f"({DEFAULT_IMAGING_REPORT_TIME_CSV_NAME})，已拒绝启动 Episode Harness（防止跨平台迁移时静默丢失影像报告时间戳）。"
+        f"已检查路径: [{searched}]。请通过 --imaging-report-time-csv <path>、环境变量 "
+        f"{IMAGING_REPORT_TIME_CSV_ENV}=<path>，或将文件放置于 private/supplements/{DEFAULT_IMAGING_REPORT_TIME_CSV_NAME} 后重试。"
+    )
+
+
+def load_imaging_report_time_supplement(
+    csv_path: Path,
+    *,
+    patient_uid: str | None = None,
+) -> dict[str, Any]:
+    """Validate and load 报告时间补充表.csv into lookup indices (optionally filtered to one patient_uid)."""
+    csv_path = Path(csv_path).expanduser().resolve()
+    if not csv_path.is_file():
+        raise FileNotFoundError(
+            f"V30_MISSING_IMAGING_REPORT_TIME_SUPPLEMENT: 文件不存在: {csv_path}"
+        )
+    raw_bytes = csv_path.read_bytes()
+    if not raw_bytes.strip():
+        raise ValueError(
+            f"V30_EMPTY_IMAGING_REPORT_TIME_SUPPLEMENT: 影像报告时间补充表为空: {csv_path}"
+        )
+    file_sha = hashlib.sha256(raw_bytes).hexdigest()
+    by_uid_report: dict[tuple[str, str], dict[str, Any]] = {}
+    by_uid_exam: dict[tuple[str, str, str], dict[str, Any]] = {}
+    total_rows = 0
+    reported_rows = 0
+    verified_rows = 0
+    target_uid = str(patient_uid).strip() if patient_uid else None
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        cols = set(reader.fieldnames or ())
+        missing_cols = sorted(REQUIRED_IMAGING_REPORT_TIME_COLUMNS - cols)
+        if missing_cols:
+            raise ValueError(
+                f"V30_INVALID_IMAGING_REPORT_TIME_SUPPLEMENT: 缺少必需列 {missing_cols} (file={csv_path})"
+            )
+        for row in reader:
+            total_rows += 1
+            rep = _combine_supp_date_time(row.get("报告日期"), row.get("报告时间"))
+            ver = _combine_supp_date_time(row.get("审核日期"), row.get("审核时间"))
+            if rep:
+                reported_rows += 1
+            if ver:
+                verified_rows += 1
+            p_uid = str(row.get("patient_uid") or "").strip()
+            if target_uid and p_uid != target_uid:
+                continue
+            r_uid = str(row.get("index_report_uid") or "").strip()
+            exam_no = str(row.get("原影像或检查编号") or "").strip()
+            exam_dt_raw = str(row.get("原检查日期时间") or "").strip()
+            exam_dt_norm, _ = _clock_precision(exam_dt_raw)
+            entry = {
+                "reported": rep,
+                "verified": ver,
+                "match_status": str(row.get("匹配状态") or "").strip(),
+            }
+            if p_uid and r_uid:
+                by_uid_report[(p_uid, r_uid)] = entry
+            if p_uid and exam_no and (exam_dt_norm or exam_dt_raw):
+                by_uid_exam[(p_uid, exam_no, exam_dt_norm or exam_dt_raw)] = entry
+    if total_rows == 0 or reported_rows == 0:
+        raise ValueError(
+            f"V30_EMPTY_IMAGING_REPORT_TIME_SUPPLEMENT: 影像报告时间补充表无有效报告时间记录 "
+            f"(rows={total_rows}, reported_rows={reported_rows}, file={csv_path})"
+        )
+    return {
+        "path": str(csv_path),
+        "sha256": file_sha,
+        "total_rows": total_rows,
+        "reported_rows": reported_rows,
+        "verified_rows": verified_rows,
+        "by_uid_report": by_uid_report,
+        "by_uid_exam": by_uid_exam,
     }
 
 
@@ -204,6 +380,9 @@ def project_raw_bundle_to_delivery(
     bundle_sha256: str,
     runner_alias: str,
     delivery_root: Path,
+    *,
+    patient_uid: str | None = None,
+    imaging_report_time_supplement: dict[str, Any] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Convert raw CASIA-PDAC patient_source_bundle.json into Track-A schema-aliased delivery package."""
     sources: list[dict[str, Any]] = []
@@ -247,43 +426,113 @@ def project_raw_bundle_to_delivery(
             continue
         title = str(d.get("文书名称") or "临床文书").strip()
         base_key = str(d.get("source_record_key") or d.get("row_hash") or f"doc-{idx:04d}")[:24]
+        body_time = _extract_document_body_record_time(text)
         clocks = [
-            _make_clock("body_record_time", None),
-            _make_clock("source_create_time", d.get("create_time") or d.get("CREATE_DATE_TIME")),
-            _make_clock("encounter_admission_time", d.get("admission_time") or d.get("ADMISSION_DATE_TIME")),
+            _make_clock(
+                "body_record_time",
+                body_time,
+                role="DOCUMENTED_IN_BODY",
+                mapping_status="EXTRACTED_FROM_HEADER" if body_time else "NOT_PRESENT_IN_HEADER",
+            ),
+            _make_clock(
+                "source_create_time",
+                d.get("create_time") or d.get("CREATE_DATE_TIME"),
+                role="CREATED",
+                source_field="create_time",
+            ),
+            _make_clock(
+                "encounter_admission_time",
+                d.get("admission_time") or d.get("ADMISSION_DATE_TIME"),
+                role="ADMITTED",
+                source_field="admission_time",
+            ),
         ]
         _add_source(base_key, text, "document", title, clocks)
 
-    # 2. Imaging reports
+    # 2. Imaging reports (joined with 报告时间补充表.csv when supplied)
+    supp_by_uid_report = (imaging_report_time_supplement or {}).get("by_uid_report") or {}
+    supp_by_uid_exam = (imaging_report_time_supplement or {}).get("by_uid_exam") or {}
+    bundle_uid = str(
+        patient_uid
+        or bundle.get("patient_uid")
+        or (bundle.get("patient_summary") or {}).get("patient_uid")
+        or ""
+    ).strip()
+    imaging_supp_stats = {
+        "total_imaging": 0,
+        "matched_rows": 0,
+        "reported_populated": 0,
+        "verified_populated": 0,
+        "missing_report_time": 0,
+    }
     for idx, im in enumerate(bundle.get("imaging_all") or []):
         findings = str(im.get("original_findings") or "").strip()
         impr = str(im.get("original_impression") or "").strip()
         if not findings and not impr:
             continue
+        imaging_supp_stats["total_imaging"] += 1
         text = f"[original_findings]\n{findings}\n[original_impression]\n{impr}"
         title = str(im.get("exam_method") or "影像报告").strip()
-        base_key = str(im.get("index_report_uid") or f"img-{idx:04d}")[:24]
+        rep_uid = str(im.get("index_report_uid") or "").strip()
+        base_key = (rep_uid or f"img-{idx:04d}")[:24]
         exam_raw = im.get("exam_datetime")
         rep_raw = im.get("report_datetime") or im.get("available_time")
         avail_status = str(im.get("available_time_status") or "")
         if "未认证" in avail_status or "UNKNOWN" in avail_status.upper():
             rep_raw = None
+        rep_mapping = "MAPPED_FROM_NAMED_EXPORT_FIELD" if rep_raw else "NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"
+        rep_source_field = "report_datetime" if rep_raw else None
+        ver_raw = None
+        ver_mapping = "NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"
+        ver_source_field = None
+
+        p_uid = str(im.get("patient_uid") or bundle_uid).strip()
+        supp_hit = supp_by_uid_report.get((p_uid, rep_uid)) if (p_uid and rep_uid) else None
+        if supp_hit is None and p_uid:
+            exam_no = str(im.get("exam_no_raw") or im.get("原影像或检查编号") or "").strip()
+            exam_dt_norm, _ = _clock_precision(str(exam_raw or "").strip())
+            if exam_no and (exam_dt_norm or exam_raw):
+                supp_hit = supp_by_uid_exam.get((p_uid, exam_no, exam_dt_norm or str(exam_raw).strip()))
+        if supp_hit is not None:
+            imaging_supp_stats["matched_rows"] += 1
+            if supp_hit.get("reported"):
+                rep_raw = supp_hit["reported"]
+                rep_mapping = "MAPPED_FROM_IMAGING_REPORT_TIME_SUPPLEMENT"
+                rep_source_field = "报告时间补充表.报告日期+报告时间"
+            if supp_hit.get("verified"):
+                ver_raw = supp_hit["verified"]
+                ver_mapping = "MAPPED_FROM_IMAGING_REPORT_TIME_SUPPLEMENT"
+                ver_source_field = "报告时间补充表.审核日期+审核时间"
+        if rep_raw:
+            imaging_supp_stats["reported_populated"] += 1
+        else:
+            imaging_supp_stats["missing_report_time"] += 1
+        if ver_raw:
+            imaging_supp_stats["verified_populated"] += 1
         clocks = [
             _make_clock(
                 "exam_time",
                 exam_raw,
+                role="EXAMINED",
                 mapping_status="MAPPED_FROM_NAMED_EXPORT_FIELD" if exam_raw else "NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW",
                 source_field="exam_datetime" if exam_raw else None,
             ),
             _make_clock(
                 "report_time",
                 rep_raw,
-                mapping_status="MAPPED_FROM_NAMED_EXPORT_FIELD" if rep_raw else "NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW",
-                source_field="report_datetime" if rep_raw else None,
+                role="REPORTED",
+                mapping_status=rep_mapping,
+                source_field=rep_source_field,
             ),
-            _make_clock("report_date", None, mapping_status="NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"),
-            _make_clock("issued", None, mapping_status="NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"),
-            _make_clock("verified_time", None, mapping_status="NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"),
+            _make_clock("report_date", None, role="REPORTED", mapping_status="NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"),
+            _make_clock("issued", None, role="REPORTED", mapping_status="NOT_MAPPED_NO_NAMED_FIELD_IN_PROVIDED_ROW"),
+            _make_clock(
+                "verified_time",
+                ver_raw,
+                role="VERIFIED",
+                mapping_status=ver_mapping,
+                source_field=ver_source_field,
+            ),
         ]
         _add_source(base_key, text, "imaging", title, clocks)
 
@@ -296,9 +545,11 @@ def project_raw_bundle_to_delivery(
             continue
         unit = str(lb.get("检验结果单位") or lb.get("unit_raw") or "").strip()
         flag = str(lb.get("结果正常标志") or lb.get("source_abnormal_flag") or "").strip()
-        sample_t = lb.get("送检时间") or lb.get("sample_time")
+        sample_t = lb.get("送检时间") or lb.get("sample_time") or lb.get("event_time")
         report_t = lb.get("报告时间") or lb.get("report_time") or lb.get("available_time")
         ref = str(lb.get("检验参考值") or lb.get("reference_raw") or "").strip()
+        order_no = str(lb.get("检验单号") or "").strip()
+        specimen = str(lb.get("标本") or "").strip()
         text = (
             f"[检验项目名称]\n{iname}\n"
             f"[检验结果值]\n{rval}\n"
@@ -306,13 +557,15 @@ def project_raw_bundle_to_delivery(
             f"[结果正常标志]\n{flag}\n"
             f"[送检时间]\n{sample_t or ''}\n"
             f"[报告时间]\n{report_t or ''}\n"
-            f"[检验参考值]\n{ref}"
+            f"[检验参考值]\n{ref}\n"
+            f"[检验单号]\n{order_no}\n"
+            f"[标本]\n{specimen}"
         )
         raw_id = str(lb.get("row_hash") or lb.get("source_record_key") or lb.get("event_id") or f"lab-{idx:05d}")
         base_key = hashlib.sha256(f"lab:{idx}:{raw_id}".encode("utf-8")).hexdigest()[:24]
         clocks = [
-            _make_clock("sample_time", sample_t),
-            _make_clock("report_time", report_t),
+            _make_clock("sample_time", sample_t, role="SAMPLED", source_field="送检时间"),
+            _make_clock("report_time", report_t, role="REPORTED", source_field="报告时间"),
         ]
         _add_source(base_key, text, "lab", iname or "检验项目", clocks)
 
@@ -341,10 +594,10 @@ def project_raw_bundle_to_delivery(
         raw_id = str(p.get("source_record_key") or p.get("pathology_record_uid") or f"path-{idx:04d}")
         base_key = hashlib.sha256(f"path:{idx}:{raw_id}".encode("utf-8")).hexdigest()[:24]
         rep_t = p.get("report_date_parsed") or p.get("报告日期")
-        spec_t = p.get("specimen_date_parsed") or p.get("取材日期")
+        spec_t = p.get("specimen_date_parsed") or p.get("取材日期") or p.get("received_date_parsed") or p.get("收到日期")
         clocks = [
-            _make_clock("report_time", rep_t),
-            _make_clock("specimen_time", spec_t),
+            _make_clock("specimen_time", spec_t, role="SAMPLED", source_field="取材日期"),
+            _make_clock("report_time", rep_t, role="REPORTED", source_field="报告日期"),
         ]
         _add_source(base_key, text, "pathology", "原始病理报告", clocks)
 
@@ -383,10 +636,14 @@ def project_raw_bundle_to_delivery(
     )
     return annex_path, {
         "runner_alias": runner_alias,
+        "delivery_clock_schema_version": DELIVERY_CLOCK_SCHEMA_VERSION,
         "delivery_file_sha256": annex_sha,
         "delivery_bytes": len(raw_bytes),
         "source_counts": dict(counts),
         "total_sources": len(sources),
+        "imaging_report_time_supplement_path": (imaging_report_time_supplement or {}).get("path"),
+        "imaging_report_time_supplement_sha256": (imaging_report_time_supplement or {}).get("sha256"),
+        "imaging_supplement_stats": imaging_supp_stats,
     }
 
 
@@ -403,11 +660,12 @@ def _collect_call_metrics(run_dirs: list[Path]) -> dict[str, Any]:
     timeouts = 0
     errors: list[str] = []
     by_stage = Counter()
+    http_attempts = 0
+    usage_reported_attempts = 0
+    retry_not_before = 0.0
     for d in run_dirs:
         cj = d / "calls.jsonl"
-        if not cj.is_file():
-            continue
-        for line in cj.read_text(encoding="utf-8").splitlines():
+        for line in cj.read_text(encoding="utf-8").splitlines() if cj.is_file() else ():
             line = line.strip()
             if not line:
                 continue
@@ -418,23 +676,30 @@ def _collect_call_metrics(run_dirs: list[Path]) -> dict[str, Any]:
                 provider_calls += 1
             if row.get("cache_hit"):
                 cache_hits += 1
-            u = row.get("usage") or {}
-            prompt_tokens += int(u.get("prompt_tokens") or 0)
-            completion_tokens += int(u.get("completion_tokens") or 0)
-            total_tokens += int(u.get("total_tokens") or 0)
-            for att in row.get("attempts") or []:
-                st = att.get("http_status")
-                ec = str(att.get("error_code") or "")
-                if st == 429 or "RATE_LIMIT" in ec:
-                    http_429 += 1
-                elif st == 503:
-                    http_503 += 1
-                elif isinstance(st, int) and 500 <= st < 600:
-                    http_5xx += 1
-                if "TIMEOUT" in ec or "DEADLINE" in ec:
-                    timeouts += 1
             if row.get("error"):
                 errors.append(str(row["error"]))
+        for attempt_file in (d / "artifacts").glob("*-attempt-*/1/*.json"):
+            attempt = json.loads(attempt_file.read_text(encoding="utf-8"))
+            http_attempts += 1
+            usage = attempt.get("usage") or {}
+            if usage.get("status") == "REPORTED":
+                usage_reported_attempts += 1
+                prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                completion_tokens += int(usage.get("completion_tokens") or 0)
+                total_tokens += int(usage.get("total_tokens") or 0)
+            status = attempt.get("http_status")
+            reason = attempt.get("reason_code") or ""
+            if status == 429:
+                http_429 += 1
+            elif status == 503:
+                http_503 += 1
+            elif isinstance(status, int) and 500 <= status < 600:
+                http_5xx += 1
+            if "TIMEOUT" in reason or "DEADLINE" in reason:
+                timeouts += 1
+            retry_after = attempt.get("provider_retry_after_seconds")
+            if status in {429, 503} and retry_after is not None:
+                retry_not_before = max(retry_not_before, attempt_file.stat().st_mtime + retry_after)
     return {
         "logical_calls": total_calls,
         "provider_calls": provider_calls,
@@ -446,6 +711,9 @@ def _collect_call_metrics(run_dirs: list[Path]) -> dict[str, Any]:
         "http_503_count": http_503,
         "http_5xx_count": http_5xx,
         "timeout_count": timeouts,
+        "provider_attempt_records": http_attempts,
+        "reported_usage_attempts": usage_reported_attempts,
+        "gateway_retry_not_before_epoch": retry_not_before,
         "error_codes": dict(Counter(errors)),
         "calls_by_stage": dict(by_stage),
     }
@@ -462,10 +730,149 @@ def _resolve_minimax_keys(
     if backup_key_env:
         if backup_key_env.strip().upper() == "DASHSCOPE_API_KEY":
             raise ValueError("V30_FORBIDDEN_PROVIDER_CHANNEL:dashscope")
-        bval = os.environ.get(backup_key_env, "").strip() or _load_env_local().get(backup_key_env, "").strip()
+        bval = _load_env_local().get(backup_key_env, "").strip() or os.environ.get(backup_key_env, "").strip()
         if bval and bval != primary:
             out.append((backup_key_env, bval))
     return out
+
+
+def _parse_tool_args_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {"raw_arguments": raw}
+        except Exception:
+            return {"raw_arguments": raw}
+    return {}
+
+
+class _StrayToolCallsStreamProxy:
+    """Adapt MiniMax streaming delta.tool_calls to JSON-in-content when no tools were sent."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self.response = getattr(stream, "response", None)
+        self._request_id = getattr(stream, "_request_id", None)
+
+    async def close(self) -> None:
+        close = getattr(self._stream, "close", None)
+        if close is not None:
+            await close()
+
+    def __aiter__(self):
+        return self._iterate()
+
+    async def _iterate(self):
+        from types import SimpleNamespace
+
+        saw_nonws_content = False
+        pending_ws_chunks: list[Any] = []
+        tool_parts: dict[int, dict[str, list[str]]] = {}
+        last_meta: dict[str, Any] = {"id": None, "model": None, "_request_id": self._request_id}
+
+        def _adapted_stop_chunk(usage: Any, *, include_tool_json: bool) -> Any:
+            content_out: str | None = None
+            if include_tool_json and tool_parts:
+                adapted = [
+                    {"name": "".join(p["name"]), "arguments": _parse_tool_args_json("".join(p["arguments"]))}
+                    for _, p in sorted(tool_parts.items())
+                ]
+                content_out = json.dumps({"tool_calls": adapted}, ensure_ascii=False)
+            return SimpleNamespace(
+                id=last_meta["id"],
+                model=last_meta["model"],
+                _request_id=last_meta["_request_id"],
+                usage=usage,
+                choices=[
+                    SimpleNamespace(
+                        index=0,
+                        finish_reason="stop",
+                        delta=SimpleNamespace(
+                            content=content_out,
+                            refusal=None,
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+            )
+
+        async for chunk in self._stream:
+            last_meta["id"] = last_meta["id"] or getattr(chunk, "id", None)
+            last_meta["model"] = last_meta["model"] or getattr(chunk, "model", None)
+            last_meta["_request_id"] = last_meta["_request_id"] or getattr(chunk, "_request_id", None)
+            choices = getattr(chunk, "choices", None) or ()
+            if not choices:
+                yield chunk
+                continue
+            choice = choices[0]
+            delta = getattr(choice, "delta", None)
+            content = getattr(delta, "content", None) if delta is not None else None
+            tcs = getattr(delta, "tool_calls", None) if delta is not None else None
+            finish_reason = getattr(choice, "finish_reason", None)
+            if tcs:
+                pending_ws_chunks.clear()
+                for tc in tcs:
+                    idx = getattr(tc, "index", 0) or 0
+                    part = tool_parts.setdefault(idx, {"name": [], "arguments": []})
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        if getattr(fn, "name", None):
+                            part["name"].append(fn.name)
+                        if getattr(fn, "arguments", None):
+                            part["arguments"].append(fn.arguments)
+                if finish_reason == "tool_calls":
+                    out_chunk = _adapted_stop_chunk(
+                        getattr(chunk, "usage", None), include_tool_json=not saw_nonws_content
+                    )
+                    tool_parts.clear()
+                    yield out_chunk
+                continue
+            if tool_parts and finish_reason in {"tool_calls", "stop"}:
+                out_chunk = _adapted_stop_chunk(
+                    getattr(chunk, "usage", None), include_tool_json=not saw_nonws_content
+                )
+                tool_parts.clear()
+                yield out_chunk
+                continue
+            if not saw_nonws_content and content is not None and not str(content).strip() and finish_reason is None:
+                pending_ws_chunks.append(chunk)
+                continue
+            if content and str(content).strip():
+                saw_nonws_content = True
+                if pending_ws_chunks:
+                    for ws_chunk in pending_ws_chunks:
+                        yield ws_chunk
+                    pending_ws_chunks.clear()
+            if finish_reason == "tool_calls":
+                for ws_chunk in pending_ws_chunks:
+                    yield ws_chunk
+                pending_ws_chunks.clear()
+                yield SimpleNamespace(
+                    id=last_meta["id"],
+                    model=last_meta["model"],
+                    _request_id=last_meta["_request_id"],
+                    usage=getattr(chunk, "usage", None),
+                    choices=[
+                        SimpleNamespace(
+                            index=0,
+                            finish_reason="stop",
+                            delta=SimpleNamespace(content=content, refusal=None, tool_calls=None),
+                        )
+                    ],
+                )
+                continue
+            if pending_ws_chunks and finish_reason is not None:
+                for ws_chunk in pending_ws_chunks:
+                    yield ws_chunk
+                pending_ws_chunks.clear()
+            yield chunk
+        if tool_parts and not saw_nonws_content:
+            yield _adapted_stop_chunk(None, include_tool_json=True)
+        elif pending_ws_chunks:
+            for ws_chunk in pending_ws_chunks:
+                yield ws_chunk
 
 
 def _make_reasoning_effort_client(
@@ -473,50 +880,64 @@ def _make_reasoning_effort_client(
     base_url: str,
     reasoning_effort: str,
     *,
-    backup_api_key: str | None = None,
+    backup_api_keys: tuple[str, ...] = (),
+    transport_retry_attempts: int = 4,
+    transport_retry_backoff_seconds: float = 2.0,
 ):
-    """Thin AsyncOpenAI proxy injecting reasoning_effort, dual-key 429 failover, and MiniMax tool_calls adaptation.
-
-    The Episode Harness uses a JSON-in-content tool protocol (request.tools is empty,
-    response_format=json_object). MiniMax-M4's proxy occasionally parses a model's tool call
-    into OpenAI ``message.tool_calls`` with ``finish_reason="tool_calls"`` and ``content=None``
-    even when ``tools`` was not sent, which UnifiedModelGateway rejects as fatal
-    ``UNEXPECTED_PROVIDER_TOOL_CALLS``. When no ``tools`` were sent, this deterministic adapter
-    converts ``message.tool_calls`` back into JSON-in-content ``{"tool_calls": [...]}`` so the
-    Harness Agent's native validator / repair loop handles it without crashing the patient.
-    If a backup MiniMax API key is configured and the primary key hits HTTP 429 (RateLimitError),
-    the request immediately fails over to the backup key without burning a gateway attempt.
-    """
+    """Inject reasoning_effort, retry transient connection resets, rotate backup keys, and adapt tool_calls."""
     import openai
 
-    primary_client = openai.AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
-    backup_client = (
-        openai.AsyncOpenAI(api_key=backup_api_key, base_url=base_url, max_retries=0)
-        if backup_api_key and backup_api_key != api_key
-        else None
-    )
+    all_keys = tuple(dict.fromkeys([api_key, *(k for k in backup_api_keys if k)]))
+    clients = [
+        openai.AsyncOpenAI(
+            api_key=key,
+            base_url=base_url,
+            max_retries=0,
+            http_client=openai.DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False),
+        )
+        for key in all_keys
+    ]
+    state = {"active_idx": 0}
+    failover_statuses = {401, 403, 429, 502, 503, 504}
 
     class _CompletionsProxy:
-        def __init__(self, primary, backup):
-            self._primary = primary
-            self._backup = backup
-            self._use_backup_first = False
-
         async def create(self, **kwargs):
+            _locked_gateway(base_url, kwargs.get("model"))
             extra = dict(kwargs.get("extra_body") or {})
             extra.setdefault("reasoning_effort", reasoning_effort)
             kwargs["extra_body"] = extra
             sent_tools = bool(kwargs.get("tools"))
+            is_stream = bool(kwargs.get("stream"))
 
-            first = self._backup if (self._use_backup_first and self._backup is not None) else self._primary
-            second = self._primary if (self._use_backup_first and self._backup is not None) else self._backup
-            try:
-                resp = await first.chat.completions.create(**kwargs)
-            except openai.RateLimitError:
-                if second is None:
+            conn_retries = 0
+            status_failovers = 0
+            resp = None
+            while True:
+                idx = state["active_idx"]
+                try:
+                    resp = await clients[idx].chat.completions.create(**kwargs)
+                    break
+                except Exception as exc:
+                    if isinstance(exc, openai.APIConnectionError) and conn_retries < transport_retry_attempts:
+                        conn_retries += 1
+                        if len(clients) > 1:
+                            state["active_idx"] = (idx + 1) % len(clients)
+                        delay = min(8.0, transport_retry_backoff_seconds * (2 ** (conn_retries - 1)))
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                    status_code = getattr(exc, "status_code", None)
+                    is_status_failover = isinstance(exc, openai.RateLimitError) or (
+                        isinstance(exc, openai.APIStatusError) and status_code in failover_statuses
+                    )
+                    if is_status_failover and len(clients) > 1 and status_failovers + 1 < len(clients):
+                        status_failovers += 1
+                        state["active_idx"] = (idx + 1) % len(clients)
+                        continue
                     raise
-                self._use_backup_first = not self._use_backup_first
-                resp = await second.chat.completions.create(**kwargs)
+
+            if is_stream:
+                return _StrayToolCallsStreamProxy(resp) if not sent_tools else resp
 
             if not sent_tools and hasattr(resp, "choices") and resp.choices:
                 choice = resp.choices[0]
@@ -527,17 +948,7 @@ def _make_reasoning_effort_client(
                     for tc in tcs:
                         fn = getattr(tc, "function", None)
                         fname = getattr(fn, "name", "") if fn is not None else ""
-                        fargs_raw = getattr(fn, "arguments", "") if fn is not None else ""
-                        if isinstance(fargs_raw, dict):
-                            fargs = fargs_raw
-                        elif isinstance(fargs_raw, str):
-                            try:
-                                parsed = json.loads(fargs_raw)
-                                fargs = parsed if isinstance(parsed, dict) else {"raw_arguments": fargs_raw}
-                            except Exception:
-                                fargs = {"raw_arguments": fargs_raw}
-                        else:
-                            fargs = {}
+                        fargs = _parse_tool_args_json(getattr(fn, "arguments", "") if fn is not None else "")
                         adapted_calls.append({"name": fname, "arguments": fargs})
                     msg.content = json.dumps({"tool_calls": adapted_calls}, ensure_ascii=False)
                     msg.tool_calls = None
@@ -546,22 +957,119 @@ def _make_reasoning_effort_client(
             return resp
 
     class _ChatProxy:
-        def __init__(self, primary, backup):
-            self.completions = _CompletionsProxy(primary, backup)
+        completions = _CompletionsProxy()
 
     class _ClientProxy:
-        def __init__(self, primary, backup):
-            self._primary = primary
-            self._backup = backup
-            self.chat = _ChatProxy(primary, backup)
-            self.base_url = primary.base_url
+        chat = _ChatProxy()
+        base_url = clients[0].base_url
 
         async def close(self):
-            await self._primary.close()
-            if self._backup is not None:
-                await self._backup.close()
+            for c in clients:
+                await c.close()
 
-    return _ClientProxy(primary_client, backup_client)
+    return _ClientProxy()
+
+
+class _V30RetryableStreamAdapter:
+    """Wrap OpenAISDKAdapter so SSE stream errors retry and empty request IDs normalize to None."""
+
+    def __init__(self, adapter: Any, observation_cls: Any) -> None:
+        self.adapter = adapter
+        self._observation_cls = observation_cls
+
+    async def aclose(self) -> None:
+        await self.adapter.aclose()
+
+    async def send_once(self, request: Any) -> Any:
+        obs = await self.adapter.send_once(request)
+        updates: dict[str, Any] = {}
+        if (
+            (obs.status == "PROVIDER_ERROR" and obs.error_code == "PROVIDER_STREAM_ERROR")
+            or (obs.status == "FAILED" and obs.error_code == "PROVIDER_RESPONSE_INVALID" and obs.raw_content is None)
+        ) and not obs.retryable:
+            updates["retryable"] = True
+        for field in ("provider_request_id", "http_request_id", "completion_id"):
+            val = getattr(obs, field, None)
+            if isinstance(val, str) and not val.strip():
+                updates[field] = None
+        if updates:
+            return self._observation_cls(**{**obs.__dict__, **updates})
+        return obs
+
+
+def _build_v30_gateway_class(
+    base_gateway_cls: Any,
+    observation_cls: Any,
+    canonical_sha256_fn: Any,
+    *,
+    max_retry_after_seconds: float = DEFAULT_MAX_IN_WORKER_RETRY_AFTER_SECONDS,
+):
+    """Wrap UnifiedModelGateway for cross-gateway/nonstream->stream replay and fast 503 failover."""
+
+    class _V30MiniMaxGateway(base_gateway_cls):
+        @property
+        def episode_recovery_provider_profiles(self):
+            base_profiles = getattr(super(), "episode_recovery_provider_profiles", None)
+            profiles = set(base_profiles) if base_profiles is not None else {self.provider_profile}
+            adapter = getattr(self.adapter, "adapter", self.adapter)
+            endpoint = str(
+                getattr(adapter, "base_url", None)
+                or getattr(getattr(adapter, "client", None), "base_url", "")
+            )
+            thinking = getattr(adapter, "thinking", None)
+            adapter_name = type(adapter).__module__ + "." + type(adapter).__qualname__
+            endpoints = set()
+            if endpoint:
+                endpoints.add(endpoint)
+                endpoints.add(endpoint.rstrip("/"))
+                endpoints.add(endpoint.rstrip("/") + "/")
+            for allowed in ALLOWED_MINIMAX_BASE_URLS:
+                clean = allowed.rstrip("/")
+                endpoints.add(clean)
+                endpoints.add(clean + "/")
+            idle_timeouts = {DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS}
+            if getattr(adapter, "stream_idle_timeout_seconds", None) is not None:
+                idle_timeouts.add(adapter.stream_idle_timeout_seconds)
+            for ep in endpoints:
+                for fresh_client in (False, True):
+                    nonstream_profile = {
+                        "adapter": adapter_name,
+                        "endpoint": ep,
+                        "thinking": thinking,
+                        "fresh_client": fresh_client,
+                    }
+                    profiles.add(canonical_sha256_fn(nonstream_profile))
+                    for idle_t in idle_timeouts:
+                        stream_profile = {
+                            **nonstream_profile,
+                            "streaming": True,
+                            "stream_idle_timeout_seconds": idle_t,
+                        }
+                        profiles.add(canonical_sha256_fn(stream_profile))
+            return profiles
+
+        @classmethod
+        def _classify_development_exception(cls, exc, chain):
+            obs = super()._classify_development_exception(exc, chain)
+            if (
+                obs.status == "EXTERNAL_OUTCOME_UNKNOWN"
+                and obs.http_status is None
+                and any(isinstance(c, ConnectionResetError) for c in chain)
+            ):
+                return observation_cls(
+                    **{
+                        **obs.__dict__,
+                        "status": "PROVIDER_ERROR",
+                        "error_code": "PROVIDER_CONNECTION_RESET_BEFORE_HEADERS",
+                        "retryable": True,
+                        "outcome_unknown": False,
+                    }
+                )
+            if obs.retryable and (obs.retry_after_seconds or 0.0) > max_retry_after_seconds:
+                return observation_cls(**{**obs.__dict__, "retryable": False})
+            return obs
+
+    return _V30MiniMaxGateway
 
 
 def _discover_recoverable_stage_dirs(
@@ -569,39 +1077,145 @@ def _discover_recoverable_stage_dirs(
     stage_subdir: str,
     model: str,
     allowed_profiles: set[str],
-) -> list[Path]:
-    """Find prior attempt stage directories with >=1 replayable call and 0 unresolved/in-flight calls."""
+    *,
+    clear_stale_guards: bool = False,
+) -> tuple[list[Path], list[Path]]:
+    """Find replayable requests and guard unresolved requests from prior compatible ledgers."""
     import sqlite3
 
     recoverable: list[Path] = []
-    if not patient_work_dir.is_dir():
-        return recoverable
-    for att_dir in sorted(patient_work_dir.glob("attempt-*")):
+    guarded: list[Path] = []
+    # RequestRecovery takes the first response for a matching request. Start
+    # with the latest compatible attempt so its subsequent requests can replay.
+    for att_dir in sorted(patient_work_dir.glob("attempt-*"), reverse=True):
         stage_dir = att_dir / stage_subdir
         cfg_path = stage_dir / "run_config.json"
         db_path = stage_dir / "runs.sqlite3"
         if not cfg_path.is_file() or not db_path.is_file():
             continue
-        try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if cfg.get("model") != model or cfg.get("provider_profile") not in allowed_profiles:
-                continue
-            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
-                rows = con.execute(
-                    "SELECT status, json_extract(result_json, '$.error_code') FROM model_invocations"
-                ).fetchall()
-            if not rows:
-                continue
-            has_unresolved = any(
-                st in {"IN_FLIGHT", "EXTERNAL_OUTCOME_UNKNOWN"} or (st == "FAILED" and ec == "ReadError")
-                for st, ec in rows
-            )
-            has_replayable = any(st in {"SUCCESS", "PARSE_ERROR"} for st, _ in rows)
-            if has_replayable and not has_unresolved:
-                recoverable.append(stage_dir)
-        except Exception:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if cfg.get("model") != model or cfg.get("provider_profile") not in allowed_profiles:
             continue
-    return recoverable
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            rows = con.execute(
+                "SELECT status, json_extract(result_json, '$.error_code') FROM model_invocations"
+            ).fetchall()
+        has_in_flight = any(st == "IN_FLIGHT" for st, _ in rows)
+        if clear_stale_guards and has_in_flight:
+            continue
+        if any(st in {"SUCCESS", "PARSE_ERROR"} or ec == "OUTPUT_TRUNCATED" for st, ec in rows):
+            recoverable.append(stage_dir)
+        if not clear_stale_guards and any(
+            st in {"IN_FLIGHT", "EXTERNAL_OUTCOME_UNKNOWN"} or (st == "FAILED" and ec == "ReadError")
+            for st, ec in rows
+        ):
+            guarded.append(stage_dir)
+    return recoverable, guarded
+
+
+def _collect_retryable_unknown_invocations(stage_dirs: list[Path]) -> tuple[str, ...]:
+    """Collect EXTERNAL_OUTCOME_UNKNOWN invocation_ids whose logical request key has no usable reply."""
+    import gzip
+    import sqlite3
+
+    def _logical_key_map(stage_dir: Path) -> tuple[bool, dict[str, tuple[str, str, str]]]:
+        req_dir = stage_dir / "requests"
+        if not req_dir.is_dir():
+            return False, {}
+        mapping: dict[str, tuple[str, str, str]] = {}
+        for req_file in sorted(req_dir.glob("*.request.json*")):
+            raw = gzip.decompress(req_file.read_bytes()) if req_file.suffix == ".gz" else req_file.read_bytes()
+            artifact = json.loads(raw)
+            req_sha = str(artifact.get("request_sha256") or "")
+            req_obj = artifact.get("request")
+            if not req_sha or not isinstance(req_obj, dict):
+                continue
+            body = {k: v for k, v in req_obj.items() if k not in {"request_id", "timeout_seconds"}}
+            body_sha = hashlib.sha256(
+                json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            mapping[req_sha] = (str(artifact.get("stage") or ""), str(artifact.get("unit") or ""), body_sha)
+        return True, mapping
+
+    resolved_keys: set[Any] = set()
+    unknown_rows: list[tuple[str, Any]] = []
+    for stage_dir in stage_dirs:
+        db_path = stage_dir / "runs.sqlite3"
+        if not db_path.is_file():
+            continue
+        has_req_dir, sha_to_key = _logical_key_map(stage_dir)
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(model_invocations)").fetchall()}
+            if "invocation_id" not in cols or "request_sha256" not in cols:
+                continue
+            rows = con.execute(
+                "SELECT invocation_id, request_sha256, status, json_extract(result_json, '$.error_code') "
+                "FROM model_invocations"
+            ).fetchall()
+        for inv_id, req_sha, st, ec in rows:
+            req_sha_str = str(req_sha or "")
+            if has_req_dir:
+                logical_key: Any = sha_to_key.get(req_sha_str)
+                if logical_key is None:
+                    continue
+                stage_name = logical_key[0]
+            else:
+                logical_key = req_sha_str
+                stage_name = ""
+            is_truncated_replayable = (
+                st == "FAILED"
+                and ec == "OUTPUT_TRUNCATED"
+                and (not has_req_dir or stage_name in {"discovery", "evidence-visibility"})
+            )
+            if st in {"SUCCESS", "PARSE_ERROR"} or is_truncated_replayable:
+                if logical_key:
+                    resolved_keys.add(logical_key)
+            elif st == "EXTERNAL_OUTCOME_UNKNOWN" and inv_id:
+                unknown_rows.append((str(inv_id), logical_key))
+    return tuple(dict.fromkeys(inv_id for inv_id, key in unknown_rows if key not in resolved_keys))
+
+
+def _load_complete_packet(out_dir: Path, patient_row: dict[str, Any]) -> dict[str, Any] | None:
+    pid = patient_row["phase15_alias"]
+    packet_path = out_dir / "packets" / pid / "packet.json"
+    receipt_path = out_dir / "runs" / pid / "harness_run_receipt.json"
+    if not packet_path.is_file() or not receipt_path.is_file():
+        return None
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if receipt.get("status") != "COMPLETE":
+        return None
+    packet_bytes = packet_path.read_bytes()
+    if (receipt.get("delivery_info") or {}).get("delivery_clock_schema_version") != DELIVERY_CLOCK_SCHEMA_VERSION:
+        return None
+    binding = {
+        "patient_id": pid,
+        "patient_uid": patient_row["patient_uid"],
+        "split": patient_row.get("split"),
+        "subcohort_track": patient_row.get("subcohort_track"),
+        "confirm_year": patient_row.get("confirm_year"),
+        "model": DEFAULT_MINIMAX_MODEL,
+        "zero_outcome_leakage_verified": True,
+        "packet_sha256": hashlib.sha256(packet_bytes).hexdigest(),
+    }
+    if any(receipt.get(field) != expected for field, expected in binding.items()) or (
+        str(receipt.get("base_url") or "").rstrip("/") not in ALLOWED_MINIMAX_BASE_URLS
+    ):
+        raise ValueError(f"V30_PACKET_RESUME_BINDING_MISMATCH:{pid}")
+    packet = json.loads(packet_bytes)
+    if (
+        packet.get("patient_id") != pid
+        or packet.get("packet_source") != "LLM_EPISODE_HARNESS_MINIMAX_M4"
+        or packet.get("harness_model") != DEFAULT_MINIMAX_MODEL
+        or str(packet.get("harness_base_url") or "").rstrip("/") not in ALLOWED_MINIMAX_BASE_URLS
+        or packet.get("delivery_clock_schema_version") != DELIVERY_CLOCK_SCHEMA_VERSION
+        or not packet.get("turns")
+        or packet.get("cp_ids") != [turn.get("cp") for turn in packet["turns"]]
+        or packet.get("cp_ids") != receipt.get("cp_ids")
+        or receipt.get("incomplete_visibility_cps")
+    ):
+        raise ValueError(f"V30_PACKET_RESUME_PROVENANCE_MISMATCH:{pid}")
+    _assert_no_outcome_fields_in_packet(packet, context_label=f"resume_packet:{pid}")
+    return {**receipt, "resumed_from_cache": True}
 
 
 def run_single_patient_worker(
@@ -610,27 +1224,33 @@ def run_single_patient_worker(
     raw_pdac_dir: Path,
     out_dir: Path,
     harness_code_root: Path,
+    imaging_report_time_csv: Path | None = None,
     base_url: str = DEFAULT_MINIMAX_BASE_URL,
     model: str = DEFAULT_MINIMAX_MODEL,
     api_key_env: str = DEFAULT_MINIMAX_API_KEY_ENV,
     backup_key_env: str | None = DEFAULT_MINIMAX_BACKUP_KEY_ENV,
     reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    transport_mode: str = DEFAULT_TRANSPORT_MODE,
+    stream_idle_timeout_seconds: float = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
     http_max_attempts: int = DEFAULT_HTTP_MAX_ATTEMPTS,
     max_steps_per_turn: int = DEFAULT_MAX_STEPS_PER_TURN,
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS,
     resume: bool = True,
+    clear_stale_guards: bool = False,
 ) -> dict[str, Any]:
     """Run full LLM Episode Harness (Discovery -> Construction V6 -> Visibility -> Frozen Packet) for 1 patient."""
-    # Hard DashScope red-line
     os.environ.pop("DASHSCOPE_API_KEY", None)
-    if "dashscope" in base_url.lower():
-        raise ValueError(f"V30_FORBIDDEN_PROVIDER_CHANNEL:dashscope:{base_url}")
+    clean_base_url = _locked_gateway(base_url, model)
+
+    pid = str(patient_row["phase15_alias"])
+    uid = str(patient_row["patient_uid"])
+    # Mandatory startup guard: fail fast before any LLM call if 报告时间补充表.csv is missing or invalid.
+    supp_csv_path = resolve_imaging_report_time_csv(imaging_report_time_csv, raw_pdac_dir=raw_pdac_dir)
+    imaging_supp = load_imaging_report_time_supplement(supp_csv_path, patient_uid=uid)
 
     resolved_keys = _resolve_minimax_keys(api_key_env, backup_key_env)
     api_key = resolved_keys[0][1]
-    backup_api_key = resolved_keys[1][1] if len(resolved_keys) > 1 else None
-    pid = str(patient_row["phase15_alias"])
-    uid = str(patient_row["patient_uid"])
     archive_relpath = str(patient_row["archive_relpath"])
     runner_alias = "SCALE-01"  # Isolated per-patient delivery dir; satisfies runtime.py ^(SCALE-\d{2}|SYNTHETIC-...)$
 
@@ -639,16 +1259,8 @@ def run_single_patient_worker(
     patient_work_dir = out_dir / "runs" / pid
     receipt_path = patient_work_dir / "harness_run_receipt.json"
 
-    if resume and packet_path.is_file() and receipt_path.is_file():
-        try:
-            existing = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if existing.get("status") == "COMPLETE" and existing.get("packet_sha256"):
-                actual_sha = hashlib.sha256(packet_path.read_bytes()).hexdigest()
-                if actual_sha == existing["packet_sha256"]:
-                    existing["resumed_from_cache"] = True
-                    return existing
-        except Exception:
-            pass
+    if resume and (existing := _load_complete_packet(out_dir, patient_row)) is not None:
+        return existing
 
     t0 = time.monotonic()
     # Prepend frozen Dec 15 Track-A Episode Harness code to sys.path BEFORE importing pancreatic_agent
@@ -679,8 +1291,10 @@ def run_single_patient_worker(
     )
     from pancreatic_agent.episode_construction.runtime import digest
     from pancreatic_agent.episode_construction import visibility_live
+    from pancreatic_agent.sequential.contracts import canonical_sha256
     from pancreatic_agent.sequential.model_gateway import (
         OpenAISDKAdapter,
+        ProviderObservation,
         UnifiedModelGateway,
         expected_cache_namespace,
     )
@@ -692,7 +1306,7 @@ def run_single_patient_worker(
     from scripts.cohort_construction.natural_decision_probe.batch import continuous_inputs
     from scripts.cohort_construction.natural_decision_probe.runner import _check_turns
 
-    # Clean previous incomplete attempt directory if retrying
+    # Keep prior attempts immutable. Each patient retry has a separate ledger.
     attempt_ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:6]
     attempt_dir = patient_work_dir / f"attempt-{attempt_ts}"
     delivery_dir = attempt_dir / "delivery"
@@ -708,28 +1322,35 @@ def run_single_patient_worker(
     bundle = json.loads(raw_bundle_bytes.decode("utf-8"))
 
     annex_path, delivery_info = project_raw_bundle_to_delivery(
-        bundle, bundle_sha, runner_alias, delivery_dir
+        bundle,
+        bundle_sha,
+        runner_alias,
+        delivery_dir,
+        patient_uid=uid,
+        imaging_report_time_supplement=imaging_supp,
     )
 
-    clean_base_url = base_url.rstrip("/")
     capacity = ProviderCapacity(
         endpoint=clean_base_url,
         thinking=None,
         model=model,
-        context_tokens=DEFAULT_CONTEXT_TOKENS,
+        context_tokens=context_tokens,
         output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
         temperature=DEFAULT_TEMPERATURE,
         evidence=f"v3.0.2 verified MiniMax-M4 gateway ({clean_base_url}) reasoning_effort={reasoning_effort}",
     )
     ep_budget = EpisodeBudget(
         **dict.fromkeys(CUMULATIVE_BUDGET_FIELDS),
-        effective_request_tokens=DEFAULT_CONTEXT_TOKENS,
+        effective_request_tokens=context_tokens,
         max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
         development=True,
     )
     warnings = {
         key: getattr(DEFAULT_EPISODE_BUDGET, key) for key in CUMULATIVE_BUDGET_FIELDS
     }
+    use_streaming = transport_mode == "stream"
+    if transport_mode not in {"stream", "nonstream"}:
+        raise ValueError(f"V30_INVALID_TRANSPORT_MODE:{transport_mode}")
     profile = EpisodeExecutionProfile(
         "development",
         ep_budget,
@@ -738,24 +1359,33 @@ def run_single_patient_worker(
         max_steps_per_turn,
         capacity,
         warnings,
-        "nonstream",
+        transport_mode,
+    )
+    v30_gateway_cls = _build_v30_gateway_class(
+        UnifiedModelGateway,
+        ProviderObservation,
+        canonical_sha256,
     )
 
     try:
         with ExitStack() as stack:
             runner = stack.enter_context(asyncio.Runner())
             client_proxy = _make_reasoning_effort_client(
-                api_key, clean_base_url, reasoning_effort, backup_api_key=backup_api_key
+                api_key,
+                clean_base_url,
+                reasoning_effort,
+                backup_api_keys=tuple(k for _, k in resolved_keys[1:]),
             )
-            adapter = OpenAISDKAdapter(
+            raw_adapter = OpenAISDKAdapter(
                 api_key=api_key,
                 base_url=clean_base_url,
                 client=client_proxy,
                 thinking=None,
-                streaming=False,
-                stream_idle_timeout_seconds=None,
+                streaming=use_streaming,
+                stream_idle_timeout_seconds=(stream_idle_timeout_seconds if use_streaming else None),
                 wait_for_provider_after_send=False,
             )
+            adapter = _V30RetryableStreamAdapter(raw_adapter, ProviderObservation)
             stack.callback(lambda: runner.run(adapter.aclose()))
 
             construction_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -773,18 +1403,28 @@ def run_single_patient_worker(
                     )
                 )
             )
-            gateway = UnifiedModelGateway(
+            gateway = v30_gateway_cls(
                 adapter,
                 repository=repository,
                 max_attempts=profile.http_max_attempts,
             )
             allowed_profiles = set(getattr(gateway, "episode_recovery_provider_profiles", (gateway.provider_profile,)))
-            prior_construction_dirs = _discover_recoverable_stage_dirs(
-                patient_work_dir, "construction", model, allowed_profiles
+            prior_construction_dirs, guard_construction_dirs = _discover_recoverable_stage_dirs(
+                patient_work_dir,
+                "construction",
+                model,
+                allowed_profiles,
+                clear_stale_guards=clear_stale_guards,
+            )
+            construction_retry_unresolved = (
+                _collect_retryable_unknown_invocations(prior_construction_dirs)
+                if (resume and clear_stale_guards)
+                else ()
             )
             if prior_construction_dirs:
                 print(
-                    f"[RECOVERY] {pid} construction replaying completed calls from {len(prior_construction_dirs)} prior ledger(s)",
+                    f"[RECOVERY] {pid} construction replaying completed calls from {len(prior_construction_dirs)} prior ledger(s)"
+                    + (f" (retrying {len(construction_retry_unresolved)} unknown)" if construction_retry_unresolved else ""),
                     flush=True,
                 )
 
@@ -801,7 +1441,9 @@ def run_single_patient_worker(
                 execution=profile,
                 enable_transition_analysis=False,
                 runner=runner,
-                recover_from=prior_construction_dirs,
+                recover_from=prior_construction_dirs if resume else (),
+                guard_recovery_from=guard_construction_dirs,
+                retry_unresolved=construction_retry_unresolved,
             )
             stack.callback(case.harness.close)
 
@@ -828,7 +1470,7 @@ def run_single_patient_worker(
             # Stage 3: Evidence Visibility (+ auto-repair) -> Episode Materialization
             visibility_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             archive = visibility_live.Archive(construction_dir)
-            obs_scope = ObservationScope.from_dict(obs_scope_dict)
+            obs_scope = ObservationScope.parse(obs_scope_dict)
             selected_cps = list(archive.checkpoints)
             if not selected_cps:
                 raise RuntimeError("V30_HARNESS_NO_CHECKPOINTS_DISCOVERED")
@@ -841,7 +1483,7 @@ def run_single_patient_worker(
                     )
                 )
             )
-            vis_gateway = UnifiedModelGateway(
+            vis_gateway = v30_gateway_cls(
                 adapter,
                 repository=vis_repo,
                 max_attempts=profile.http_max_attempts,
@@ -860,6 +1502,15 @@ def run_single_patient_worker(
                 "independent_clinical_review": False,
                 "normalization_used": False,
                 "episode_relations_inferred": False,
+                "implementation_sha256": {
+                    f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                    for f in (
+                        Path(visibility_live.__file__),
+                        Path(visibility_live.__file__).with_name("binding.py"),
+                        Path(visibility_live.__file__).with_name("evidence_visibility.py"),
+                        Path(visibility_live.__file__).with_name("episode_materialization.py"),
+                    )
+                },
             }
             vis_config = {
                 **profile.run_config(wait_for_provider_after_send=False),
@@ -911,12 +1562,22 @@ def run_single_patient_worker(
             vis_allowed_profiles = set(
                 getattr(vis_gateway, "episode_recovery_provider_profiles", (vis_gateway.provider_profile,))
             )
-            prior_visibility_dirs = _discover_recoverable_stage_dirs(
-                patient_work_dir, "visibility", model, vis_allowed_profiles
+            prior_visibility_dirs, guard_visibility_dirs = _discover_recoverable_stage_dirs(
+                patient_work_dir,
+                "visibility",
+                model,
+                vis_allowed_profiles,
+                clear_stale_guards=clear_stale_guards,
+            )
+            vis_retry_unresolved = (
+                _collect_retryable_unknown_invocations(prior_visibility_dirs)
+                if (resume and clear_stale_guards)
+                else ()
             )
             if prior_visibility_dirs:
                 print(
-                    f"[RECOVERY] {pid} visibility replaying completed calls from {len(prior_visibility_dirs)} prior ledger(s)",
+                    f"[RECOVERY] {pid} visibility replaying completed calls from {len(prior_visibility_dirs)} prior ledger(s)"
+                    + (f" (retrying {len(vis_retry_unresolved)} unknown)" if vis_retry_unresolved else ""),
                     flush=True,
                 )
             vis_transport = GatewayTransport(
@@ -930,7 +1591,9 @@ def run_single_patient_worker(
                 request_prefix="EV02",
                 execution=profile,
                 runner=runner,
-                recover_from=prior_visibility_dirs,
+                recover_from=prior_visibility_dirs if resume else (),
+                guard_recovery_from=guard_visibility_dirs,
+                retry_invocations=vis_retry_unresolved,
             )
             vis_transport.stage = visibility_live.STAGE
             save_json(visibility_dir / "run-manifest.json", vis_manifest, immutable=True)
@@ -956,6 +1619,8 @@ def run_single_patient_worker(
             incomplete_cps = [
                 cp for cp, row in vis_summary.items() if row["agent"] in INCOMPLETE_VISIBILITY_REVIEWS
             ]
+            if incomplete_cps:
+                raise RuntimeError(f"V30_HARNESS_INCOMPLETE_VISIBILITY:{','.join(incomplete_cps)}")
             episode_path = visibility_dir / "research" / "episode.json"
             if not episode_path.is_file():
                 raise RuntimeError("V30_HARNESS_EPISODE_JSON_MISSING")
@@ -991,16 +1656,6 @@ def run_single_patient_worker(
 
         # Stage 5: Materialize v3.0 purified packet.json & verify ZERO outcome leakage
         cp_ids = [t["cp"] for t in turns]
-        raw_tags = [t for t in (patient_row.get("subcohort_tags") or []) if t in VALID_SUBCOHORT_TAGS]
-        if patient_row.get("subcohort_track") == "REPRESENTATIVE" and "REPRESENTATIVE" not in raw_tags:
-            raw_tags.insert(0, "REPRESENTATIVE")
-        if not raw_tags:
-            raw_tags = [
-                "ENRICHED_ABORTED_OR_R1R2"
-                if patient_row.get("subcohort_track") == "ENRICHED"
-                else "REPRESENTATIVE"
-            ]
-
         packet = {
             "packet_version": "v3.0",
             "packet_source": "LLM_EPISODE_HARNESS_MINIMAX_M4",
@@ -1011,7 +1666,6 @@ def run_single_patient_worker(
             "harness_runner_alias": runner_alias,
             "patient_id": pid,
             "index_year": patient_row.get("confirm_year"),
-            "subcohort_tags": raw_tags,
             "cp_ids": cp_ids,
             "turns": [
                 {
@@ -1032,6 +1686,7 @@ def run_single_patient_worker(
             "source_episode_sha256": episode_sha,
             "source_bundle_sha256": bundle_sha,
             "delivery_file_sha256": delivery_info["delivery_file_sha256"],
+            "delivery_clock_schema_version": DELIVERY_CLOCK_SCHEMA_VERSION,
         }
         _assert_no_outcome_fields_in_packet(packet, context_label=f"harness_packet:{pid}")
 
@@ -1110,15 +1765,20 @@ def _spawn_patient_subprocess(
     raw_pdac_dir: Path,
     out_dir: Path,
     harness_code_root: Path,
+    imaging_report_time_csv: Path | None = None,
     base_url: str,
     model: str,
     api_key_env: str,
     backup_key_env: str | None,
     reasoning_effort: str,
     timeout_seconds: float,
+    transport_mode: str = DEFAULT_TRANSPORT_MODE,
+    stream_idle_timeout_seconds: float = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
     http_max_attempts: int,
     max_steps_per_turn: int,
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS,
     resume: bool,
+    clear_stale_guards: bool = False,
 ) -> dict[str, Any]:
     env = dict(os.environ)
     env.pop("DASHSCOPE_API_KEY", None)
@@ -1145,23 +1805,36 @@ def _spawn_patient_subprocess(
         reasoning_effort,
         "--timeout-seconds",
         str(timeout_seconds),
+        "--transport-mode",
+        transport_mode,
+        "--stream-idle-timeout-seconds",
+        str(stream_idle_timeout_seconds),
         "--http-max-attempts",
         str(http_max_attempts),
         "--max-steps-per-turn",
         str(max_steps_per_turn),
+        "--context-tokens",
+        str(context_tokens),
     ]
+    if imaging_report_time_csv is not None:
+        cmd.extend(["--imaging-report-time-csv", str(imaging_report_time_csv)])
     if backup_key_env:
         cmd.extend(["--backup-key-env", backup_key_env])
     if resume:
         cmd.append("--resume")
+    if clear_stale_guards:
+        cmd.append("--clear-stale-guards")
     log_dir = out_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     log_file = log_dir / f"{patient_id}.log"
-    t0 = time.monotonic()
-    with log_file.open("w", encoding="utf-8") as lf:
-        proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, text=True)
     receipt_path = out_dir / "runs" / patient_id / "harness_run_receipt.json"
-    if receipt_path.is_file():
+    previous_mtime = receipt_path.stat().st_mtime_ns if receipt_path.is_file() else None
+    t0 = time.monotonic()
+    with log_file.open("a", encoding="utf-8") as lf:
+        lf.write(f"\n[WORKER START] {datetime.now(UTC).isoformat()}\n")
+        lf.flush()
+        proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, text=True)
+    if receipt_path.is_file() and (proc.returncode == 0 or receipt_path.stat().st_mtime_ns != previous_mtime):
         rec = json.loads(receipt_path.read_text(encoding="utf-8"))
         rec["subprocess_exit_code"] = proc.returncode
         return rec
@@ -1188,8 +1861,8 @@ def _write_progress(out_dir: Path, all_pids: list[str], receipts: dict[str, dict
     total_429 = sum((r.get("metrics") or {}).get("http_429_count", 0) for r in receipts.values())
     total_503 = sum((r.get("metrics") or {}).get("http_503_count", 0) for r in receipts.values())
     total_timeouts = sum((r.get("metrics") or {}).get("timeout_count", 0) for r in receipts.values())
-    elapseds = sorted(float(r.get("elapsed_seconds") or 0.0) for r in completed)
-    median_s = elapseds[len(elapseds) // 2] if elapseds else 0.0
+    elapseds = [float(r.get("elapsed_seconds") or 0.0) for r in completed]
+    median_s = median(elapseds) if elapseds else 0.0
     mean_s = round(sum(elapseds) / len(elapseds), 2) if elapseds else 0.0
     summary = {
         "updated_at_utc": datetime.now(UTC).isoformat(),
@@ -1209,6 +1882,8 @@ def _write_progress(out_dir: Path, all_pids: list[str], receipts: dict[str, dict
         "mean_tokens_per_patient": round(total_tok / len(completed), 1) if completed else 0.0,
         "median_elapsed_seconds": round(median_s, 2),
         "mean_elapsed_seconds": mean_s,
+        "provider_attempt_records": sum((r.get("metrics") or {}).get("provider_attempt_records", 0) for r in receipts.values() if not r.get("resumed_from_cache")),
+        "reported_usage_attempts": sum((r.get("metrics") or {}).get("reported_usage_attempts", 0) for r in receipts.values() if not r.get("resumed_from_cache")),
         "total_http_429": total_429,
         "total_http_503": total_503,
         "total_timeouts": total_timeouts,
@@ -1227,6 +1902,7 @@ def run_stepped_batch(
     raw_pdac_dir: Path,
     out_dir: Path,
     harness_code_root: Path,
+    imaging_report_time_csv: Path | None = None,
     schedule: list[int],
     patient_ids: list[str] | None = None,
     limit: int | None = None,
@@ -1236,16 +1912,28 @@ def run_stepped_batch(
     backup_key_env: str | None = DEFAULT_MINIMAX_BACKUP_KEY_ENV,
     reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    transport_mode: str = DEFAULT_TRANSPORT_MODE,
+    stream_idle_timeout_seconds: float = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
     http_max_attempts: int = DEFAULT_HTTP_MAX_ATTEMPTS,
     max_steps_per_turn: int = DEFAULT_MAX_STEPS_PER_TURN,
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS,
     resume: bool = True,
+    clear_stale_guards: bool = False,
     retry_failed_once: bool = True,
 ) -> dict[str, Any]:
     from concurrent.futures import FIRST_COMPLETED, wait as cf_wait
 
     os.environ.pop("DASHSCOPE_API_KEY", None)
-    if "dashscope" in base_url.lower():
-        raise ValueError(f"V30_FORBIDDEN_PROVIDER_CHANNEL:dashscope:{base_url}")
+    base_url = _locked_gateway(base_url, model)
+    # Mandatory startup guard: validate 报告时间补充表.csv before launching any workers or LLM calls.
+    supp_csv_path = resolve_imaging_report_time_csv(imaging_report_time_csv, raw_pdac_dir=raw_pdac_dir)
+    supp_meta = load_imaging_report_time_supplement(supp_csv_path, patient_uid="__startup_check__")
+    print(
+        f"[IMAGING_SUPP] verified path={supp_meta['path']} rows={supp_meta['total_rows']} "
+        f"reported={supp_meta['reported_rows']} verified={supp_meta['verified_rows']} "
+        f"sha256={supp_meta['sha256'][:12]}",
+        flush=True,
+    )
     resolved_keys = _resolve_minimax_keys(api_key_env, backup_key_env)
     key_env_names = [name for name, _ in resolved_keys]
 
@@ -1254,34 +1942,34 @@ def run_stepped_batch(
     if patient_ids:
         wanted = set(patient_ids)
         rows = [r for r in rows if r["phase15_alias"] in wanted]
+        if {r["phase15_alias"] for r in rows} != wanted:
+            raise ValueError("V30_REQUESTED_PATIENT_MISSING_FROM_SELECTION")
     if limit is not None:
         rows = rows[:limit]
     all_pids = [r["phase15_alias"] for r in rows]
+    if not all_pids or len(all_pids) != len(set(all_pids)):
+        raise ValueError("V30_INVALID_HARNESS_PATIENT_SELECTION")
 
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     receipts: dict[str, dict[str, Any]] = {}
     pending: list[str] = []
-    for pid in all_pids:
-        pkt_path = out_dir / "packets" / pid / "packet.json"
-        rec_path = out_dir / "runs" / pid / "harness_run_receipt.json"
-        if resume and pkt_path.is_file() and rec_path.is_file():
-            try:
-                rec = json.loads(rec_path.read_text(encoding="utf-8"))
-                if rec.get("status") == "COMPLETE" and rec.get("packet_sha256") == hashlib.sha256(pkt_path.read_bytes()).hexdigest():
-                    rec["resumed_from_cache"] = True
-                    receipts[pid] = rec
-                    continue
-            except Exception:
-                pass
-        pending.append(pid)
+    for row in rows:
+        pid = row["phase15_alias"]
+        rec = _load_complete_packet(out_dir, row) if resume else None
+        if rec is None:
+            pending.append(pid)
+        else:
+            receipts[pid] = rec
 
     wave_history: list[dict[str, Any]] = []
     tier_idx = 0
+    max_tier_idx = len(schedule) - 1
     window_no = 0
     dispatch_counter = 0
     batch_t0 = time.monotonic()
+    dispatch_not_before = 0.0
 
     print(
         f"[HARNESS_BATCH] target={len(all_pids)} cached={len(receipts)} pending={len(pending)} "
@@ -1305,7 +1993,12 @@ def run_stepped_batch(
     with ThreadPoolExecutor(max_workers=max_pool_workers) as pool:
         while pending or in_flight:
             target_conc = schedule[tier_idx]
-            while pending and len(in_flight) < target_conc:
+            if not in_flight and (remaining := dispatch_not_before - time.time()) > 0:
+                time.sleep(min(30.0, remaining))
+                continue
+            while pending and len(in_flight) < target_conc and not window_results:
+                if not in_flight:
+                    window_t0 = time.monotonic()
                 pid = pending.pop(0)
                 p_env, b_env = _pick_key_pair(dispatch_counter)
                 dispatch_counter += 1
@@ -1316,15 +2009,20 @@ def run_stepped_batch(
                     raw_pdac_dir=raw_pdac_dir,
                     out_dir=out_dir,
                     harness_code_root=harness_code_root,
+                    imaging_report_time_csv=supp_csv_path,
                     base_url=base_url,
                     model=model,
                     api_key_env=p_env,
                     backup_key_env=b_env,
                     reasoning_effort=reasoning_effort,
                     timeout_seconds=timeout_seconds,
+                    transport_mode=transport_mode,
+                    stream_idle_timeout_seconds=stream_idle_timeout_seconds,
                     http_max_attempts=http_max_attempts,
                     max_steps_per_turn=max_steps_per_turn,
+                    context_tokens=context_tokens,
                     resume=resume,
+                    clear_stale_guards=clear_stale_guards,
                 )
                 in_flight[fut] = pid
                 print(
@@ -1341,6 +2039,7 @@ def run_stepped_batch(
                 receipts[pid] = rec
                 window_results.append(rec)
                 m = rec.get("metrics") or {}
+                dispatch_not_before = max(dispatch_not_before, m.get("gateway_retry_not_before_epoch", 0.0))
                 print(
                     f"  -> {pid} status={rec.get('status')} cps={rec.get('cp_count')} "
                     f"calls={m.get('provider_calls')} tok={m.get('total_tokens')} "
@@ -1353,7 +2052,7 @@ def run_stepped_batch(
                 )
                 _write_progress(out_dir, all_pids, receipts, wave_history)
 
-            # Evaluate sliding concurrency window every `target_conc` completions (or when drained)
+            # Complete the current wave before admitting patients to the next tier.
             if len(window_results) >= target_conc or (not pending and not in_flight):
                 window_no += 1
                 w_elapsed = round(time.monotonic() - window_t0, 2)
@@ -1362,23 +2061,24 @@ def run_stepped_batch(
                 w_to = sum((r.get("metrics") or {}).get("timeout_count", 0) for r in window_results)
                 w_fail = sum(1 for r in window_results if r.get("status") != "COMPLETE")
                 w_ok = len(window_results) - w_fail
-                timeout_rate = w_to / max(1, len(window_results))
+                timeout_rate = sum(bool((r.get("metrics") or {}).get("timeout_count")) for r in window_results) / len(window_results)
 
                 action = "HOLD"
                 circuit_break = False
                 if w_503 >= 3 and w_ok == 0:
                     action = "CIRCUIT_BREAK_PAUSE_503"
                     circuit_break = True
-                elif w_429 >= 3 or w_503 >= 3 or timeout_rate >= 0.30 or (w_fail >= 2 and target_conc > schedule[0]):
+                elif w_429 or w_503 or timeout_rate >= 0.30:
                     if tier_idx > 0:
                         tier_idx -= 1
+                        max_tier_idx = tier_idx
                         action = f"STEP_DOWN_TO_{schedule[tier_idx]}"
                     else:
                         action = "HOLD_MIN_TIER_COOLDOWN"
                     if pending:
-                        time.sleep(8.0)
-                elif w_429 == 0 and w_503 == 0 and w_fail == 0:
-                    if tier_idx + 1 < len(schedule):
+                        dispatch_not_before = max(dispatch_not_before, time.time() + 8.0)
+                elif not w_to and not w_fail:
+                    if tier_idx < max_tier_idx:
                         tier_idx += 1
                         action = f"STEP_UP_TO_{schedule[tier_idx]}"
                     else:
@@ -1393,6 +2093,7 @@ def run_stepped_batch(
                     "http_429": w_429,
                     "http_503": w_503,
                     "timeouts": w_to,
+                    "patient_timeout_rate": round(timeout_rate, 4),
                     "wave_wall_seconds": w_elapsed,
                     "next_action": action,
                 }
@@ -1408,9 +2109,14 @@ def run_stepped_batch(
 
     # Optional single retry pass for any transient failed patients at conservative concurrency
     if retry_failed_once:
-        failed_pids = [pid for pid in all_pids if receipts.get(pid, {}).get("status") != "COMPLETE"]
+        failed_pids = [
+            pid for pid in all_pids
+            if str(receipts.get(pid, {}).get("error", "")).startswith("GATEWAY_TERMINAL_PROVIDER_ERROR:")
+        ]
         if failed_pids:
-            retry_conc = min(4, max(schedule))
+            while (remaining := dispatch_not_before - time.time()) > 0:
+                time.sleep(min(30.0, remaining))
+            retry_conc = schedule[0]
             window_no += 1
             print(
                 f"[RETRY WAVE {window_no}] retrying {len(failed_pids)} failed patients at concurrency={retry_conc}: {failed_pids}",
@@ -1430,15 +2136,20 @@ def run_stepped_batch(
                             raw_pdac_dir=raw_pdac_dir,
                             out_dir=out_dir,
                             harness_code_root=harness_code_root,
+                            imaging_report_time_csv=supp_csv_path,
                             base_url=base_url,
                             model=model,
                             api_key_env=p_env,
                             backup_key_env=b_env,
                             reasoning_effort=reasoning_effort,
-                            timeout_seconds=max(timeout_seconds, 480.0),
-                            http_max_attempts=max(http_max_attempts, 4),
+                            timeout_seconds=timeout_seconds,
+                            transport_mode=transport_mode,
+                            stream_idle_timeout_seconds=stream_idle_timeout_seconds,
+                            http_max_attempts=http_max_attempts,
                             max_steps_per_turn=max_steps_per_turn,
-                            resume=False,
+                            context_tokens=context_tokens,
+                            resume=resume,
+                            clear_stale_guards=clear_stale_guards,
                         )
                     ] = pid
                 for fut in as_completed(futs):
@@ -1469,69 +2180,65 @@ def run_stepped_batch(
 
 def probe_minimax_endpoints(
     *,
+    base_url: str = DEFAULT_MINIMAX_BASE_URL,
     api_key_env: str = DEFAULT_MINIMAX_API_KEY_ENV,
     backup_key_env: str | None = DEFAULT_MINIMAX_BACKUP_KEY_ENV,
     model: str = DEFAULT_MINIMAX_MODEL,
 ) -> dict[str, Any]:
-    """Lightweight probe across authorized non-DashScope MiniMax-M4 endpoints.
-
-    Note: ``keystar.dpdns.org`` only accepts the primary key; ``106.14.38.45:10006`` and
-    ``kizzy.dpdns.org:10006`` accept both primary and backup keys.
-    """
+    """Check the locked endpoint with a synthetic JSON completion."""
     import httpx
 
-    keys = dict(_resolve_minimax_keys(api_key_env, backup_key_env))
-    candidates = [
-        ("http://106.14.38.45:10006/v1", list(keys.keys())),
-        ("http://kizzy.dpdns.org:10006/v1", list(keys.keys())),
-        ("https://keystar.dpdns.org/v1", [api_key_env]),
-    ]
-    results: list[dict[str, Any]] = []
-    ready_endpoint: dict[str, Any] | None = None
-    for url, k_envs in candidates:
-        if "dashscope" in url.lower():
-            continue
-        ok_keys: list[str] = []
-        ep_checks: list[dict[str, Any]] = []
-        for k_env in k_envs:
-            k_val = keys[k_env]
+    endpoint = _locked_gateway(base_url, model)
+    keys = _resolve_minimax_keys(api_key_env, backup_key_env)
+    checks: list[dict[str, Any]] = []
+    ok_keys: list[str] = []
+    with httpx.Client(timeout=httpx.Timeout(45.0, connect=10.0), trust_env=False, follow_redirects=False) as client:
+        for key_env, secret in keys:
+            started = time.monotonic()
+            row: dict[str, Any] = {"key_env": key_env}
             try:
-                resp = httpx.post(
-                    f"{url}/chat/completions",
-                    headers={"Authorization": f"Bearer {k_val}", "Content-Type": "application/json"},
+                response = client.post(
+                    f"{endpoint}/chat/completions",
+                    headers={"Authorization": f"Bearer {secret}"},
                     json={
                         "model": model,
-                        "messages": [{"role": "user", "content": "ok"}],
-                        "max_tokens": 8,
-                        "temperature": 0.6,
+                        "messages": [{"role": "user", "content": 'Return only {"ready":true} as JSON.'}],
+                        "max_tokens": 64,
+                        "temperature": DEFAULT_TEMPERATURE,
                         "reasoning_effort": DEFAULT_REASONING_EFFORT,
+                        "response_format": {"type": "json_object"},
                     },
-                    timeout=httpx.Timeout(30.0, connect=15.0),
                 )
-                ep_checks.append({
-                    "key_env": k_env,
-                    "http_status": resp.status_code,
-                    "retry_after": resp.headers.get("retry-after"),
-                    "body_head": resp.text[:160],
-                })
-                if resp.status_code == 200:
-                    ok_keys.append(k_env)
-            except Exception as exc:
-                ep_checks.append({
-                    "key_env": k_env,
-                    "http_status": None,
-                    "error": f"{type(exc).__name__}:{str(exc)[:120]}",
-                })
-        entry = {"base_url": url, "ok_keys": ok_keys, "checks": ep_checks}
-        results.append(entry)
-        if ok_keys and ready_endpoint is None:
-            ready_endpoint = entry
+                row.update(http_status=response.status_code, retry_after=response.headers.get("retry-after"),
+                           request_id=response.headers.get("x-request-id"))
+                if response.is_success:
+                    body = response.json()
+                    row.update(response_model=body.get("model"), usage=body.get("usage"))
+                    if row["response_model"] == model and body.get("choices"):
+                        ok_keys.append(key_env)
+                else:
+                    try:
+                        error = response.json().get("error") or {}
+                    except (ValueError, AttributeError):
+                        error = {}
+                    if isinstance(error, dict):
+                        message = str(error.get("message") or "")
+                        for _, configured_secret in keys:
+                            message = message.replace(configured_secret, "[redacted]")
+                        row.update(provider_error_type=error.get("type"), provider_error_code=error.get("code"),
+                                   provider_message=message[:240])
+            except (httpx.HTTPError, ValueError, AttributeError) as exc:
+                row["error_type"] = type(exc).__name__
+            row["elapsed_seconds"] = round(time.monotonic() - started, 2)
+            checks.append(row)
+    entry = {"base_url": endpoint, "ok_keys": ok_keys, "checks": checks}
     return {
         "probed_at_utc": datetime.now(UTC).isoformat(),
         "model": model,
-        "ready": ready_endpoint is not None,
-        "recommended": ready_endpoint,
-        "endpoints": results,
+        "synthetic_no_patient_data": True,
+        "ready": bool(ok_keys),
+        "recommended": entry if ok_keys else None,
+        "endpoints": [entry],
     }
 
 
@@ -1542,24 +2249,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--raw-pdac-dir", type=Path, default=DEFAULT_RAW_PDAC_DIR)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--harness-code-root", type=Path, default=DEFAULT_HARNESS_FROZEN_CODE)
+    parser.add_argument(
+        "--imaging-report-time-csv",
+        type=Path,
+        default=None,
+        help="Mandatory path to 报告时间补充表.csv (or set PDAC_IMAGING_REPORT_TIME_CSV / private/supplements/报告时间补充表.csv)",
+    )
     parser.add_argument("--base-url", default=DEFAULT_MINIMAX_BASE_URL)
     parser.add_argument("--model", default=DEFAULT_MINIMAX_MODEL)
     parser.add_argument("--api-key-env", default=DEFAULT_MINIMAX_API_KEY_ENV)
     parser.add_argument("--backup-key-env", default=DEFAULT_MINIMAX_BACKUP_KEY_ENV)
     parser.add_argument("--reasoning-effort", default=DEFAULT_REASONING_EFFORT)
     parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument("--transport-mode", choices=("stream", "nonstream"), default=DEFAULT_TRANSPORT_MODE)
+    parser.add_argument("--stream-idle-timeout-seconds", type=float, default=DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS)
     parser.add_argument("--http-max-attempts", type=int, default=DEFAULT_HTTP_MAX_ATTEMPTS)
     parser.add_argument("--max-steps-per-turn", type=int, default=DEFAULT_MAX_STEPS_PER_TURN)
+    parser.add_argument("--context-tokens", type=int, default=DEFAULT_CONTEXT_TOKENS)
     parser.add_argument("--schedule", default="3,6,8,10", help="Comma-separated step-up concurrency tiers")
     parser.add_argument("--patients", nargs="*", default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--clear-stale-guards",
+        action="store_true",
+        help="Skip stale IN_FLIGHT ledgers and explicitly retry unresolved EXTERNAL_OUTCOME_UNKNOWN invocations",
+    )
     parser.add_argument("--no-retry-failed", action="store_true")
     parser.add_argument("--worker-patient", default=None, help="Internal single-patient worker mode")
     args = parser.parse_args(argv)
 
     if args.probe_only:
         probe = probe_minimax_endpoints(
+            base_url=args.base_url,
             api_key_env=args.api_key_env,
             backup_key_env=args.backup_key_env or None,
             model=args.model,
@@ -1580,15 +2302,20 @@ def main(argv: list[str] | None = None) -> int:
             raw_pdac_dir=args.raw_pdac_dir,
             out_dir=args.out_dir,
             harness_code_root=args.harness_code_root,
+            imaging_report_time_csv=args.imaging_report_time_csv,
             base_url=args.base_url,
             model=args.model,
             api_key_env=args.api_key_env,
             backup_key_env=args.backup_key_env or None,
             reasoning_effort=args.reasoning_effort,
             timeout_seconds=args.timeout_seconds,
+            transport_mode=args.transport_mode,
+            stream_idle_timeout_seconds=args.stream_idle_timeout_seconds,
             http_max_attempts=args.http_max_attempts,
             max_steps_per_turn=args.max_steps_per_turn,
+            context_tokens=args.context_tokens,
             resume=args.resume,
+            clear_stale_guards=args.clear_stale_guards,
         )
         print(json.dumps({k: v for k, v in rec.items() if k != "traceback"}, ensure_ascii=False, indent=2), flush=True)
         return 0 if rec.get("status") == "COMPLETE" else 2
@@ -1601,6 +2328,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_pdac_dir=args.raw_pdac_dir,
         out_dir=args.out_dir,
         harness_code_root=args.harness_code_root,
+        imaging_report_time_csv=args.imaging_report_time_csv,
         schedule=schedule,
         patient_ids=args.patients,
         limit=args.limit,
@@ -1610,9 +2338,13 @@ def main(argv: list[str] | None = None) -> int:
         backup_key_env=args.backup_key_env or None,
         reasoning_effort=args.reasoning_effort,
         timeout_seconds=args.timeout_seconds,
+        transport_mode=args.transport_mode,
+        stream_idle_timeout_seconds=args.stream_idle_timeout_seconds,
         http_max_attempts=args.http_max_attempts,
         max_steps_per_turn=args.max_steps_per_turn,
+        context_tokens=args.context_tokens,
         resume=args.resume,
+        clear_stale_guards=args.clear_stale_guards,
         retry_failed_once=not args.no_retry_failed,
     )
     print(
@@ -1623,7 +2355,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
         flush=True,
     )
-    return 0 if summary["failed_count"] == 0 else 2
+    return 0 if summary["completed_count"] == summary["total_target"] else 2
 
 
 if __name__ == "__main__":
