@@ -652,7 +652,9 @@ def _collect_call_metrics(run_dirs: list[Path]) -> dict[str, Any]:
     provider_calls = 0
     cache_hits = 0
     prompt_tokens = 0
+    cached_prompt_tokens = 0
     completion_tokens = 0
+    reasoning_tokens = 0
     total_tokens = 0
     http_429 = 0
     http_503 = 0
@@ -687,6 +689,10 @@ def _collect_call_metrics(run_dirs: list[Path]) -> dict[str, Any]:
                 prompt_tokens += int(usage.get("prompt_tokens") or 0)
                 completion_tokens += int(usage.get("completion_tokens") or 0)
                 total_tokens += int(usage.get("total_tokens") or 0)
+            if isinstance(attempt.get("prompt_cached_tokens"), int):
+                cached_prompt_tokens += attempt["prompt_cached_tokens"]
+            if isinstance(attempt.get("completion_reasoning_tokens"), int):
+                reasoning_tokens += attempt["completion_reasoning_tokens"]
             status = attempt.get("http_status")
             reason = attempt.get("reason_code") or ""
             if status == 429:
@@ -705,7 +711,10 @@ def _collect_call_metrics(run_dirs: list[Path]) -> dict[str, Any]:
         "provider_calls": provider_calls,
         "cache_hits": cache_hits,
         "prompt_tokens": prompt_tokens,
+        "cached_prompt_tokens": cached_prompt_tokens,
+        "prompt_cache_hit_rate": round(cached_prompt_tokens / prompt_tokens, 4) if prompt_tokens else 0.0,
         "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
         "total_tokens": total_tokens,
         "http_429_count": http_429,
         "http_503_count": http_503,
@@ -1854,7 +1863,9 @@ def _write_progress(out_dir: Path, all_pids: list[str], receipts: dict[str, dict
     failed = [r for r in receipts.values() if r.get("status") != "COMPLETE"]
     fresh_completed = [r for r in completed if not r.get("resumed_from_cache")]
     total_prompt = sum((r.get("metrics") or {}).get("prompt_tokens", 0) for r in completed)
+    total_cached_prompt = sum((r.get("metrics") or {}).get("cached_prompt_tokens", 0) for r in completed)
     total_comp = sum((r.get("metrics") or {}).get("completion_tokens", 0) for r in completed)
+    total_reasoning = sum((r.get("metrics") or {}).get("reasoning_tokens", 0) for r in completed)
     total_tok = sum((r.get("metrics") or {}).get("total_tokens", 0) for r in completed)
     total_calls = sum((r.get("metrics") or {}).get("provider_calls", 0) for r in completed)
     total_cps = sum(int(r.get("cp_count") or 0) for r in completed)
@@ -1877,7 +1888,10 @@ def _write_progress(out_dir: Path, all_pids: list[str], receipts: dict[str, dict
         "total_provider_calls": total_calls,
         "mean_provider_calls_per_patient": round(total_calls / len(completed), 2) if completed else 0.0,
         "total_prompt_tokens": total_prompt,
+        "total_cached_prompt_tokens": total_cached_prompt,
+        "overall_prompt_cache_hit_rate": round(total_cached_prompt / total_prompt, 4) if total_prompt else 0.0,
         "total_completion_tokens": total_comp,
+        "total_reasoning_tokens": total_reasoning,
         "total_tokens": total_tok,
         "mean_tokens_per_patient": round(total_tok / len(completed), 1) if completed else 0.0,
         "median_elapsed_seconds": round(median_s, 2),
