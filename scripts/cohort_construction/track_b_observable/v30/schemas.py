@@ -324,6 +324,7 @@ class GatewayRouteSpec(Wire):
     timeout_seconds: float = 180.0
     max_tokens: int = 8192
     use_json_object: bool = True
+    use_streaming: bool = False
     merge_system_into_user: bool = False
     reasoning_effort: str | None = None
 

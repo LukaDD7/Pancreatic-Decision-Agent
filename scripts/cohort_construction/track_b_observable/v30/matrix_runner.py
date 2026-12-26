@@ -10,6 +10,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import random
 import time
 from typing import Any, Callable
 
@@ -99,11 +100,11 @@ def load_env_local(repo_root: Path | None = None) -> dict[str, str]:
 
 
 def resolve_api_key(env_name: str, *, extra_env: dict[str, str] | None = None) -> str:
-    val = os.environ.get(env_name, "").strip()
-    if not val and extra_env:
-        val = extra_env.get(env_name, "").strip()
+    val = (extra_env or {}).get(env_name, "").strip()
     if not val:
         val = load_env_local().get(env_name, "").strip()
+    if not val:
+        val = os.environ.get(env_name, "").strip()
     return val
 
 
@@ -116,7 +117,7 @@ class V30Gateway:
         *,
         mock_fn: Callable[[str, list[dict[str, str]], float], dict[str, Any]] | None = None,
         extra_env: dict[str, str] | None = None,
-        max_retries: int = 2,
+        max_retries: int = 5,
     ) -> None:
         self.routes = routes or {}
         self.mock_fn = mock_fn
@@ -191,20 +192,138 @@ class V30Gateway:
                 rest.insert(0, {"role": "user", "content": sys_text})
             wire_messages = rest
 
+        effective_temperature = 1.0 if "kimi-k3" in route.model_name.lower() else temperature
         payload: dict[str, Any] = {
             "model": route.model_name,
             "messages": wire_messages,
-            "temperature": temperature,
+            "temperature": effective_temperature,
             "max_tokens": max_tokens or route.max_tokens,
         }
         if route.reasoning_effort is not None:
             payload["reasoning_effort"] = route.reasoning_effort
         if force_json_object and route.use_json_object:
+            has_json_word = any(
+                "json" in str(m.get("content", "")).lower() for m in wire_messages
+            )
+            if not has_json_word and wire_messages:
+                wire_messages = [dict(m) for m in wire_messages]
+                wire_messages[-1]["content"] = (
+                    str(wire_messages[-1].get("content", ""))
+                    + "\n\n（请严格以合法 JSON 格式返回。）"
+                )
+                payload["messages"] = wire_messages
             payload["response_format"] = {"type": "json_object"}
+
+        if route.use_streaming:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
 
         last_err: dict[str, Any] | None = None
         for attempt in range(self.max_retries + 1):
             try:
+                if route.use_streaming:
+                    read_timeout = min(route.timeout_seconds, 180.0)
+                    content_parts: list[str] = []
+                    reasoning_parts: list[str] = []
+                    finish: str | None = None
+                    reported_model: str | None = None
+                    usage_raw: Any = None
+                    with httpx.Client(timeout=httpx.Timeout(route.timeout_seconds, connect=15.0, read=read_timeout)) as client:
+                        with client.stream(
+                            "POST",
+                            url,
+                            headers={
+                                "Authorization": f"Bearer {api_key}",
+                                "Content-Type": "application/json",
+                            },
+                            json=payload,
+                        ) as resp:
+                            status_code = resp.status_code
+                            if status_code != 200:
+                                err_body = resp.read().decode("utf-8", errors="replace")
+                                elapsed = round(time.monotonic() - t0, 4)
+                                text_low = err_body.lower()
+                                is_quota = (
+                                    status_code in {402, 403, 429}
+                                    and any(k in text_low for k in ("quota", "insufficient", "balance", "rate_limit", "rate limit"))
+                                )
+                                last_err = {
+                                    "status": "QUOTA_BLOCKED" if is_quota else "TECHNICAL_UNSCORED",
+                                    "http_status": status_code,
+                                    "requested_model": model_name,
+                                    "reported_model": None,
+                                    "temperature": effective_temperature,
+                                    "temperature_confounded": False,
+                                    "raw_text": None,
+                                    "reasoning_content": None,
+                                    "finish_reason": None,
+                                    "error_code": "QUOTA_BLOCKED" if is_quota else f"HTTP_{status_code}",
+                                    "error_message": err_body[:400],
+                                    "usage": None,
+                                    "elapsed_seconds": elapsed,
+                                }
+                                if status_code in {429, 502, 503, 504} and attempt < self.max_retries:
+                                    delay = min(3.0 * (2 ** attempt), 30.0) + random.uniform(0.0, 1.5)
+                                    time.sleep(delay)
+                                    continue
+                                break
+                            for line in resp.iter_lines():
+                                if not line:
+                                    continue
+                                if line.startswith("data:"):
+                                    data_str = line[5:].strip()
+                                else:
+                                    continue
+                                if data_str == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(data_str)
+                                except Exception:
+                                    continue
+                                if not reported_model and chunk.get("model"):
+                                    reported_model = str(chunk["model"])
+                                if isinstance(chunk.get("usage"), dict):
+                                    usage_raw = chunk["usage"]
+                                choices = chunk.get("choices") or []
+                                if choices:
+                                    ch0 = choices[0]
+                                    if ch0.get("finish_reason"):
+                                        finish = ch0["finish_reason"]
+                                    delta = ch0.get("delta") or {}
+                                    if isinstance(delta.get("content"), str):
+                                        content_parts.append(delta["content"])
+                                    rc = delta.get("reasoning_content") or delta.get("reasoning")
+                                    if isinstance(rc, str):
+                                        reasoning_parts.append(rc)
+                    elapsed = round(time.monotonic() - t0, 4)
+                    raw_text = "".join(content_parts)
+                    reasoning_text = "".join(reasoning_parts) or None
+                    usage = (
+                        {k: int(v) for k, v in usage_raw.items() if isinstance(v, (int, float))}
+                        if isinstance(usage_raw, dict)
+                        else None
+                    )
+                    status: CallOutcomeStatus = (
+                        "COMPLETE"
+                        if (isinstance(raw_text, str) and raw_text.strip() and finish != "length")
+                        else "TECHNICAL_UNSCORED"
+                    )
+                    return {
+                        "status": status,
+                        "http_status": 200,
+                        "requested_model": model_name,
+                        "reported_model": reported_model or route.model_name,
+                        "temperature": effective_temperature,
+                        "temperature_confounded": False,
+                        "raw_text": raw_text,
+                        "reasoning_content": reasoning_text,
+                        "finish_reason": finish,
+                        "error_code": "TRUNCATED_LENGTH" if finish == "length" else (None if status == "COMPLETE" else "EMPTY_CONTENT"),
+                        "error_message": None if status == "COMPLETE" else f"finish_reason={finish}",
+                        "usage": usage,
+                        "elapsed_seconds": elapsed,
+                    }
+
                 with httpx.Client(timeout=httpx.Timeout(route.timeout_seconds, connect=15.0)) as client:
                     resp = client.post(
                         url,
@@ -241,7 +360,7 @@ class V30Gateway:
                         "http_status": 200,
                         "requested_model": model_name,
                         "reported_model": body.get("model") or route.model_name,
-                        "temperature": temperature,
+                        "temperature": effective_temperature,
                         "temperature_confounded": False,
                         "raw_text": raw_text,
                         "reasoning_content": msg.get("reasoning_content"),
@@ -273,7 +392,8 @@ class V30Gateway:
                     "elapsed_seconds": elapsed,
                 }
                 if resp.status_code in {429, 502, 503, 504} and attempt < self.max_retries:
-                    time.sleep(min(2.0 * (attempt + 1), 6.0))
+                    delay = min(3.0 * (2 ** attempt), 30.0) + random.uniform(0.0, 1.5)
+                    time.sleep(delay)
                     continue
                 break
             except Exception as exc:
@@ -293,7 +413,8 @@ class V30Gateway:
                     "elapsed_seconds": round(time.monotonic() - t0, 4),
                 }
                 if attempt < self.max_retries:
-                    time.sleep(min(2.0 * (attempt + 1), 6.0))
+                    delay = min(3.0 * (2 ** attempt), 30.0) + random.uniform(0.0, 1.5)
+                    time.sleep(delay)
                     continue
                 break
 

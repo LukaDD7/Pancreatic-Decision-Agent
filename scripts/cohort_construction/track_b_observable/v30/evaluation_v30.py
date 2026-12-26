@@ -446,22 +446,26 @@ def select_heterogeneous_judge_model(
 ) -> str:
     """Enforce heterogeneous Judge selection (never evaluate a model with itself).
 
-    When a dedicated universal heterogeneous Judge route (``glm-5.3-flash``) is configured
-    in ``available_routes``, it is preferred uniformly across Track A and Track B arms to
-    eliminate cross-arm Judge confounders.
+    Unified flagship Judge policy: prefer ``MiniMax-M4`` or ``kimi-k3.1-pro``
+    across non-matching target arms (never route to weak/flash models such as ``glm-5.3-flash``).
     """
     routes = list(available_routes)
     target_low = target_model_name.lower()
-    if "glm-5.3-flash" in routes and target_low != "glm-5.3-flash":
-        return "glm-5.3-flash"
     if "minimax" in target_low:
-        for preferred in ("deepseek-flash", "qwen3.8-flash"):
+        for preferred in ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "deepseek-flash", "qwen3.8-flash"):
             if preferred in routes and preferred.lower() != target_low:
                 return preferred
-    else:
+    elif "kimi" in target_low:
         for preferred in ("MiniMax-M4", "MiniMax-M3", "deepseek-flash", "qwen3.8-flash"):
             if preferred in routes and preferred.lower() != target_low:
                 return preferred
+    else:
+        for preferred in ("MiniMax-M4", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "MiniMax-M3", "deepseek-flash", "qwen3.8-flash"):
+            if preferred in routes and preferred.lower() != target_low:
+                return preferred
+    for cand in routes:
+        if cand.lower() != target_low and "glm-5.3-flash" not in cand.lower():
+            return cand
     for cand in routes:
         if cand.lower() != target_low:
             return cand

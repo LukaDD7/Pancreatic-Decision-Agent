@@ -997,6 +997,11 @@ class _V30RetryableStreamAdapter:
             or (obs.status == "FAILED" and obs.error_code == "PROVIDER_RESPONSE_INVALID" and obs.raw_content is None)
         ) and not obs.retryable:
             updates["retryable"] = True
+        elif obs.status == "FAILED" and obs.error_code == "JSONDecodeError" and not obs.retryable:
+            updates["status"] = "PROVIDER_ERROR"
+            updates["error_code"] = "PROVIDER_STREAM_JSON_DECODE_ERROR"
+            updates["retryable"] = True
+            updates["outcome_unknown"] = False
         for field in ("provider_request_id", "http_request_id", "completion_id"):
             val = getattr(obs, field, None)
             if isinstance(val, str) and not val.strip():
@@ -1060,6 +1065,19 @@ def _build_v30_gateway_class(
         @classmethod
         def _classify_development_exception(cls, exc, chain):
             obs = super()._classify_development_exception(exc, chain)
+            if (
+                obs.error_code == "JSONDecodeError"
+                or any(isinstance(c, json.JSONDecodeError) for c in chain)
+            ):
+                return observation_cls(
+                    **{
+                        **obs.__dict__,
+                        "status": "PROVIDER_ERROR",
+                        "error_code": "PROVIDER_STREAM_JSON_DECODE_ERROR",
+                        "retryable": True,
+                        "outcome_unknown": False,
+                    }
+                )
             if (
                 obs.status == "EXTERNAL_OUTCOME_UNKNOWN"
                 and obs.http_status is None
@@ -1476,175 +1494,239 @@ def run_single_patient_worker(
             # Stage 1 & 2: Discovery -> Construction V6 (+ auto-repair)
             construction_result = case.run(semantic_construction=True)
 
-            # Stage 3: Evidence Visibility (+ auto-repair) -> Episode Materialization
-            visibility_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # Stage 3 & 4: Evidence Visibility (+ bounded cross-CP monotonicity repair) -> Freeze inputs
             archive = visibility_live.Archive(construction_dir)
             obs_scope = ObservationScope.parse(obs_scope_dict)
             selected_cps = list(archive.checkpoints)
             if not selected_cps:
                 raise RuntimeError("V30_HARNESS_NO_CHECKPOINTS_DISCOVERED")
 
-            vis_repo = stack.enter_context(
-                closing(
-                    RunRepository(
-                        visibility_dir / "runs.sqlite3",
-                        ArtifactRepository(visibility_dir / "artifacts"),
+            repair_re = re.compile(r"^REPAIR_VISIBILITY_FROM:\s*(CP\d+)\s*\((S\d+),\s*(CP\d+)\)$")
+            max_monotonicity_repairs = 2
+            repair_feedback_history: list[str] = []
+            visibility_dirs: list[Path] = []
+            active_visibility_dir = visibility_dir
+
+            for vis_round in range(max_monotonicity_repairs + 1):
+                cur_vis_dir = visibility_dir if vis_round == 0 else (attempt_dir / f"visibility_repair_{vis_round}")
+                cur_vis_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                visibility_dirs.append(cur_vis_dir)
+                active_visibility_dir = cur_vis_dir
+                cur_review_feedback = "\n\n".join(repair_feedback_history) if repair_feedback_history else None
+
+                vis_repo = stack.enter_context(
+                    closing(
+                        RunRepository(
+                            cur_vis_dir / "runs.sqlite3",
+                            ArtifactRepository(cur_vis_dir / "artifacts"),
+                        )
                     )
                 )
-            )
-            vis_gateway = v30_gateway_cls(
-                adapter,
-                repository=vis_repo,
-                max_attempts=profile.http_max_attempts,
-            )
-            vis_run_id = f"{EPISODE_DEVELOPMENT_BUDGET_ID}-visibility-{archive.alias}-{uuid4().hex}"
-            vis_manifest = {
-                "policy_version": visibility_live.POLICY_VERSION,
-                "clinical_status": visibility_live.CLINICAL_STATUS,
-                "patient_alias": archive.alias,
-                "archive": str(archive.path),
-                "archive_file_sha256": archive.hashes,
-                "checkpoints": selected_cps,
-                "review_mode": "AUTONOMOUS",
-                "observation_scope": obs_scope.declaration(),
-                "formal_historical_replay": False,
-                "independent_clinical_review": False,
-                "normalization_used": False,
-                "episode_relations_inferred": False,
-                "implementation_sha256": {
-                    f.name: hashlib.sha256(f.read_bytes()).hexdigest()
-                    for f in (
-                        Path(visibility_live.__file__),
-                        Path(visibility_live.__file__).with_name("binding.py"),
-                        Path(visibility_live.__file__).with_name("evidence_visibility.py"),
-                        Path(visibility_live.__file__).with_name("episode_materialization.py"),
-                    )
-                },
-            }
-            vis_config = {
-                **profile.run_config(wait_for_provider_after_send=False),
-                "model": model,
-                "provider_profile": vis_gateway.provider_profile,
-                "prompt_sha256": digest(visibility_live.SYSTEM_PROMPT),
-                "visibility_input_sha256": digest(vis_manifest),
-                "run_id": vis_run_id,
-            }
-            vis_config_hash = digest(vis_config)
-            save_json(visibility_dir / "run_config.json", vis_config, immutable=True)
-            vis_manifest.update(
-                provider="v30_minimax_gateway",
-                model=model,
-                run_id=vis_run_id,
-                config_sha256=vis_config_hash,
-            )
-            vis_repo.ensure_run(vis_run_id, archive.alias, "D_evo", max_model_requests=0)
-            vis_ctx = InvocationContext(
-                patient_id=archive.alias,
-                purpose="D_evo",
-                condition="EPISODE_CONSTRUCTION_RETROSPECTIVE",
-                repetition=0,
-                run_id=vis_run_id,
-                budget_id=EPISODE_DEVELOPMENT_BUDGET_ID,
-                cache_namespace="pending",
-            )
-            vis_ctx = vis_ctx.model_copy(update={"cache_namespace": expected_cache_namespace(vis_ctx)})
-            vis_scope = [
-                {
-                    "source_handle": internal,
+                vis_gateway = v30_gateway_cls(
+                    adapter,
+                    repository=vis_repo,
+                    max_attempts=profile.http_max_attempts,
+                )
+                vis_run_id = f"{EPISODE_DEVELOPMENT_BUDGET_ID}-visibility-{archive.alias}-{uuid4().hex}"
+                vis_manifest = {
+                    "policy_version": visibility_live.POLICY_VERSION,
+                    "clinical_status": visibility_live.CLINICAL_STATUS,
                     "patient_alias": archive.alias,
-                    "body_sha256": source.text_sha256,
-                    "source_version": source.source_version,
-                    "deidentification_receipt_sha256": digest(archive.ingress),
-                    "authorization_basis": source.authorization_basis,
+                    "archive": str(archive.path),
+                    "archive_file_sha256": archive.hashes,
+                    "checkpoints": selected_cps,
+                    "review_mode": "AUTONOMOUS",
+                    "observation_scope": obs_scope.declaration(),
+                    "formal_historical_replay": False,
+                    "independent_clinical_review": False,
+                    "normalization_used": False,
+                    "episode_relations_inferred": False,
+                    "implementation_sha256": {
+                        f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                        for f in (
+                            Path(visibility_live.__file__),
+                            Path(visibility_live.__file__).with_name("binding.py"),
+                            Path(visibility_live.__file__).with_name("evidence_visibility.py"),
+                            Path(visibility_live.__file__).with_name("episode_materialization.py"),
+                        )
+                    },
                 }
-                for internal, source in archive.pool.binding.sources.items()
-            ]
-            vis_gateway.start_source_construction(
-                vis_ctx,
-                vis_scope,
-                model,
-                [visibility_live.CONTRACT],
-                vis_config_hash,
-                authorized_by=DEVELOPMENT_SCOPE,
-                expires_at=None,
-            )
-            vis_allowed_profiles = set(
-                getattr(vis_gateway, "episode_recovery_provider_profiles", (vis_gateway.provider_profile,))
-            )
-            prior_visibility_dirs, guard_visibility_dirs = _discover_recoverable_stage_dirs(
-                patient_work_dir,
-                "visibility",
-                model,
-                vis_allowed_profiles,
-                clear_stale_guards=clear_stale_guards,
-            )
-            vis_retry_unresolved = (
-                _collect_retryable_unknown_invocations(prior_visibility_dirs)
-                if (resume and clear_stale_guards)
-                else ()
-            )
-            if prior_visibility_dirs:
-                print(
-                    f"[RECOVERY] {pid} visibility replaying completed calls from {len(prior_visibility_dirs)} prior ledger(s)"
-                    + (f" (retrying {len(vis_retry_unresolved)} unknown)" if vis_retry_unresolved else ""),
-                    flush=True,
+                if cur_review_feedback:
+                    vis_manifest["review_feedback_sha256"] = digest(cur_review_feedback)
+                vis_config = {
+                    **profile.run_config(wait_for_provider_after_send=False),
+                    "model": model,
+                    "provider_profile": vis_gateway.provider_profile,
+                    "prompt_sha256": digest(visibility_live.SYSTEM_PROMPT),
+                    "visibility_input_sha256": digest(vis_manifest),
+                    "run_id": vis_run_id,
+                }
+                vis_config_hash = digest(vis_config)
+                save_json(cur_vis_dir / "run_config.json", vis_config, immutable=True)
+                vis_manifest.update(
+                    provider="v30_minimax_gateway",
+                    model=model,
+                    run_id=vis_run_id,
+                    config_sha256=vis_config_hash,
                 )
-            vis_transport = GatewayTransport(
-                vis_gateway,
-                vis_ctx,
-                vis_scope,
-                vis_config_hash,
-                model,
-                visibility_dir / "requests",
-                contract_prefix="EPISODE12",
-                request_prefix="EV02",
-                execution=profile,
-                runner=runner,
-                recover_from=prior_visibility_dirs if resume else (),
-                guard_recovery_from=guard_visibility_dirs,
-                retry_invocations=vis_retry_unresolved,
-            )
-            vis_transport.stage = visibility_live.STAGE
-            save_json(visibility_dir / "run-manifest.json", vis_manifest, immutable=True)
+                vis_repo.ensure_run(vis_run_id, archive.alias, "D_evo", max_model_requests=0)
+                vis_ctx = InvocationContext(
+                    patient_id=archive.alias,
+                    purpose="D_evo",
+                    condition="EPISODE_CONSTRUCTION_RETROSPECTIVE",
+                    repetition=vis_round,
+                    run_id=vis_run_id,
+                    budget_id=EPISODE_DEVELOPMENT_BUDGET_ID,
+                    cache_namespace="pending",
+                )
+                vis_ctx = vis_ctx.model_copy(update={"cache_namespace": expected_cache_namespace(vis_ctx)})
+                vis_scope = [
+                    {
+                        "source_handle": internal,
+                        "patient_alias": archive.alias,
+                        "body_sha256": source.text_sha256,
+                        "source_version": source.source_version,
+                        "deidentification_receipt_sha256": digest(archive.ingress),
+                        "authorization_basis": source.authorization_basis,
+                    }
+                    for internal, source in archive.pool.binding.sources.items()
+                ]
+                vis_gateway.start_source_construction(
+                    vis_ctx,
+                    vis_scope,
+                    model,
+                    [visibility_live.CONTRACT],
+                    vis_config_hash,
+                    authorized_by=DEVELOPMENT_SCOPE,
+                    expires_at=None,
+                )
+                if vis_round == 0:
+                    vis_allowed_profiles = set(
+                        getattr(vis_gateway, "episode_recovery_provider_profiles", (vis_gateway.provider_profile,))
+                    )
+                    prior_visibility_dirs, guard_visibility_dirs = _discover_recoverable_stage_dirs(
+                        patient_work_dir,
+                        "visibility",
+                        model,
+                        vis_allowed_profiles,
+                        clear_stale_guards=clear_stale_guards,
+                    )
+                    vis_retry_unresolved = (
+                        _collect_retryable_unknown_invocations(prior_visibility_dirs)
+                        if (resume and clear_stale_guards)
+                        else ()
+                    )
+                    if prior_visibility_dirs:
+                        print(
+                            f"[RECOVERY] {pid} visibility replaying completed calls from {len(prior_visibility_dirs)} prior ledger(s)"
+                            + (f" (retrying {len(vis_retry_unresolved)} unknown)" if vis_retry_unresolved else ""),
+                            flush=True,
+                        )
+                else:
+                    prior_visibility_dirs, guard_visibility_dirs, vis_retry_unresolved = [], [], ()
+                vis_transport = GatewayTransport(
+                    vis_gateway,
+                    vis_ctx,
+                    vis_scope,
+                    vis_config_hash,
+                    model,
+                    cur_vis_dir / "requests",
+                    contract_prefix="EPISODE12",
+                    request_prefix="EV02",
+                    execution=profile,
+                    runner=runner,
+                    recover_from=prior_visibility_dirs if (resume and vis_round == 0) else (),
+                    guard_recovery_from=guard_visibility_dirs,
+                    retry_invocations=vis_retry_unresolved,
+                )
+                vis_transport.stage = visibility_live.STAGE
+                save_json(cur_vis_dir / "run-manifest.json", vis_manifest, immutable=True)
 
-            vis_summary = visibility_live.run_case(
-                archive,
-                selected_cps,
-                visibility_dir,
-                transport=vis_transport,
-                limits=profile.budget,
-                observation_scope=obs_scope,
-            )
-            save_json(
-                visibility_dir / "run-summary.json",
-                {
-                    "checkpoints": vis_summary,
-                    "usage": usage_totals(vis_repo, include_cost=True),
-                    "usage_warnings": list(vis_transport.usage_warnings.values()),
-                },
-                immutable=True,
-            )
+                vis_summary = visibility_live.run_case(
+                    archive,
+                    selected_cps,
+                    cur_vis_dir,
+                    transport=vis_transport,
+                    limits=profile.budget,
+                    observation_scope=obs_scope,
+                    **({"review_feedback": cur_review_feedback} if cur_review_feedback else {}),
+                )
+                save_json(
+                    cur_vis_dir / "run-summary.json",
+                    {
+                        "checkpoints": vis_summary,
+                        "usage": usage_totals(vis_repo, include_cost=True),
+                        "usage_warnings": list(vis_transport.usage_warnings.values()),
+                    },
+                    immutable=True,
+                )
 
-            incomplete_cps = [
-                cp for cp, row in vis_summary.items() if row["agent"] in INCOMPLETE_VISIBILITY_REVIEWS
-            ]
-            if incomplete_cps:
-                raise RuntimeError(f"V30_HARNESS_INCOMPLETE_VISIBILITY:{','.join(incomplete_cps)}")
-            episode_path = visibility_dir / "research" / "episode.json"
-            if not episode_path.is_file():
-                raise RuntimeError("V30_HARNESS_EPISODE_JSON_MISSING")
-            episode_sha = hashlib.sha256(episode_path.read_bytes()).hexdigest()
+                incomplete_cps = [
+                    cp for cp, row in vis_summary.items() if row["agent"] in INCOMPLETE_VISIBILITY_REVIEWS
+                ]
+                if incomplete_cps:
+                    raise RuntimeError(f"V30_HARNESS_INCOMPLETE_VISIBILITY:{','.join(incomplete_cps)}")
+                episode_path = cur_vis_dir / "research" / "episode.json"
+                if not episode_path.is_file():
+                    raise RuntimeError("V30_HARNESS_EPISODE_JSON_MISSING")
+                episode_sha = hashlib.sha256(episode_path.read_bytes()).hexdigest()
 
-            # Stage 4: Freeze general-question downstream user inputs
-            turns, scope = continuous_inputs(
-                episode_path,
-                construction_dir,
-                expected=episode_sha,
-                general_question=GENERAL_QUESTION,
-            )
-            _check_turns(turns, scope, sequential=True)
-            if not turns:
-                raise RuntimeError("V30_HARNESS_ZERO_FROZEN_TURNS")
+                try:
+                    turns, scope = continuous_inputs(
+                        episode_path,
+                        construction_dir,
+                        expected=episode_sha,
+                        general_question=GENERAL_QUESTION,
+                    )
+                    _check_turns(turns, scope, sequential=True)
+                    if not turns:
+                        raise RuntimeError("V30_HARNESS_ZERO_FROZEN_TURNS")
+                    break
+                except ValueError as vis_exc:
+                    m_rep = repair_re.match(str(vis_exc).strip())
+                    if not m_rep or vis_round >= max_monotonicity_repairs:
+                        raise
+                    first_cp, conflict_handle, detected_cp = m_rep.groups()
+                    def _extract_withhold_quotes(cp_name: str) -> list[str]:
+                        found: list[str] = []
+                        st_path = cur_vis_dir / "research" / cp_name / "evidence-state.json"
+                        if not st_path.is_file():
+                            return found
+                        st_obj = json.loads(st_path.read_text(encoding="utf-8"))
+                        for a in st_obj.get("assertions") or []:
+                            ass = a.get("assertion") or {}
+                            if ass.get("source_handle") == conflict_handle:
+                                for w in ass.get("withhold") or []:
+                                    q = str(w.get("quote") or "")
+                                    if q and q not in found:
+                                        found.append(q)
+                        for u in st_obj.get("unavailable") or []:
+                            if u.get("source_handle") == conflict_handle and isinstance(u.get("anchor"), dict):
+                                q = str(u["anchor"].get("exact_quote") or u["anchor"].get("quote") or "")
+                                if q and q not in found:
+                                    found.append(q)
+                        return found
+
+                    det_quotes = _extract_withhold_quotes(detected_cp)
+                    first_quotes = _extract_withhold_quotes(first_cp)
+                    det_text = "；".join(json.dumps(q, ensure_ascii=False) for q in det_quotes[:6]) if det_quotes else "（无显式 withhold）"
+                    first_text = "；".join(json.dumps(q, ensure_ascii=False) for q in first_quotes[:6]) if first_quotes else "（无显式 withhold）"
+                    fb = (
+                        f"跨时点单调性精确对齐要求（第 {vis_round + 1} 轮）：上一轮审阅中，来源 {conflict_handle} 在 {first_cp} 与 {detected_cp} "
+                        f"之间出现可见性回缩冲突。\n"
+                        f"- {first_cp} 当前对 {conflict_handle} 的 withhold 列表：{first_text}\n"
+                        f"- {detected_cp} 当前对 {conflict_handle} 的 withhold 列表：{det_text}\n"
+                        f"请严格保证跨时点单调性（后序时点绝不可比前序时点多扣留哪怕 1 个字符，包括前缀符号如 [√]、标点或换行）：\n"
+                        f"1) 若 {detected_cp} 的 withhold 确属决策前不应泄露的诊疗/手术/护理计划，请在 {first_cp} 与 {detected_cp} 使用完全一字不差（verbatim identical）的同一个 quote 字符串进行扣留，禁止拆分或省略前缀字符；\n"
+                        f"2) 若该区段不泄露管理答案，则在两个时点均不扣留。"
+                    )
+                    repair_feedback_history.append(fb)
+                    print(
+                        f"[VISIBILITY_MONOTONICITY_REPAIR] {pid} round={vis_round + 1}/{max_monotonicity_repairs} "
+                        f"conflict={first_cp} ({conflict_handle}, {detected_cp}) det_quotes={len(det_quotes)}",
+                        flush=True,
+                    )
+            visibility_dir = active_visibility_dir
 
             frozen_path = construction_dir / "frozen-user-inputs.json"
             save_json(
@@ -1704,7 +1786,8 @@ def run_single_patient_worker(
         packet_path.write_bytes(packet_bytes)
         packet_sha = hashlib.sha256(packet_bytes).hexdigest()
 
-        metrics = _collect_call_metrics([construction_dir, visibility_dir])
+        all_vis_dirs = visibility_dirs if visibility_dirs else [visibility_dir]
+        metrics = _collect_call_metrics([construction_dir, *all_vis_dirs])
         elapsed = round(time.monotonic() - t0, 2)
         receipt = {
             "status": "COMPLETE",
@@ -1722,6 +1805,7 @@ def run_single_patient_worker(
             "cp_count": len(cp_ids),
             "cp_ids": cp_ids,
             "incomplete_visibility_cps": incomplete_cps,
+            "visibility_repair_rounds": max(0, len(all_vis_dirs) - 1),
             "zero_outcome_leakage_verified": True,
             "packet_path": str(packet_path),
             "packet_sha256": packet_sha,
@@ -1740,7 +1824,8 @@ def run_single_patient_worker(
 
     except Exception as exc:
         elapsed = round(time.monotonic() - t0, 2)
-        metrics = _collect_call_metrics([construction_dir, visibility_dir])
+        all_vis_dirs = locals().get("visibility_dirs") or [visibility_dir]
+        metrics = _collect_call_metrics([construction_dir, *all_vis_dirs])
         failure = {
             "status": "FAILED",
             "patient_id": pid,
@@ -2125,7 +2210,11 @@ def run_stepped_batch(
     if retry_failed_once:
         failed_pids = [
             pid for pid in all_pids
-            if str(receipts.get(pid, {}).get("error", "")).startswith("GATEWAY_TERMINAL_PROVIDER_ERROR:")
+            if str(receipts.get(pid, {}).get("error", "")).startswith((
+                "GATEWAY_TERMINAL_PROVIDER_ERROR:",
+                "GATEWAY_TERMINAL_FAILED:JSONDecodeError",
+                "V30_HARNESS_INCOMPLETE_VISIBILITY:",
+            ))
         ]
         if failed_pids:
             while (remaining := dispatch_not_before - time.time()) > 0:

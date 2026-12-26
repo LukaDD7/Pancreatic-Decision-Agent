@@ -13,15 +13,19 @@ Implements Spec Sections 3.3, 4.2, CLI ``run-leakage``, and v3.0.1 Fix 3:
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 import csv
+from gzip import decompress
 import json
 from pathlib import Path
 import re
+import threading
 from typing import Any, Callable
 import zipfile
 
-from pancreatic_agent.episode_construction.runtime import digest
+from pancreatic_agent.episode_construction.binding import SourceBinding
+from pancreatic_agent.episode_construction.runtime import SourceRecord, digest
 
 from ..privacy import clean as privacy_clean
 from .evaluation_v30 import (
@@ -48,6 +52,53 @@ FORBIDDEN_LEAK_META_TAGS_REGEX = re.compile(
 )
 
 _SURGICAL_DIRECTIONS = frozenset({"DIRECT_SURGERY", "POST_NAT_SURGERY", "OTHER_CURATIVE"})
+_HIGH_VALUE_CLINICAL_KW = (
+    "术前小结", "术前讨论", "术前评估", "MDT", "多学科",
+    "手术记录", "手术同意书", "病理", "CT", "MR", "MRI", "PET", "超声", "影像", "出院小结", "病程",
+)
+_LAB_SOURCE_TYPES = frozenset({"检验", "lab", "laboratory"})
+
+
+def _leakage_candidate_priority(
+    reason: str,
+    title: str,
+    clinical_source_type: str,
+    vis_time: str | None,
+) -> tuple[int, int, str]:
+    """Rank unavailable sources so real clinical leakage docs come before routine lab slips.
+
+    Tier 0: ``DECISION_DOCUMENT_TYPE_EXCLUDED`` (术前小结/术前讨论/术前评估单)
+    Tier 1: Non-lab ``AGENT_ASSERTION`` / ``REPORT_AFTER_CP_WITHOUT_SAMPLE_CLOCK`` / ``NARRATIVE_FORMED_AFTER_CP``
+    Tier 2: Other non-lab clinical/imaging/pathology sources (e.g., near-cutoff ``ACQUISITION_AFTER_CP``)
+    Tier 3: Routine lab fallback only when fewer than ``max_docs`` higher-priority docs exist
+    """
+    is_lab = clinical_source_type.strip().lower() in _LAB_SOURCE_TYPES or "检验" in clinical_source_type
+    has_high_kw = any(kw in title for kw in _HIGH_VALUE_CLINICAL_KW)
+    if reason == "DECISION_DOCUMENT_TYPE_EXCLUDED":
+        tier = 0
+    elif not is_lab and reason in {
+        "AGENT_ASSERTION",
+        "REPORT_AFTER_CP_WITHOUT_SAMPLE_CLOCK",
+        "NARRATIVE_FORMED_AFTER_CP",
+    }:
+        tier = 1
+    elif not is_lab:
+        tier = 2
+    else:
+        tier = 3
+    kw_rank = 0 if has_high_kw else 1
+    time_key = str(vis_time or "9999-99-99")
+    return (tier, kw_rank, time_key)
+
+
+def _read_json_or_gz(directory: Path, filename: str) -> Any:
+    path = directory / filename
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    gz_path = directory / f"{filename}.gz"
+    if gz_path.is_file():
+        return json.loads(decompress(gz_path.read_bytes()).decode("utf-8"))
+    return None
 
 
 def assert_no_leak_meta_tags(payload: Any, *, context_label: str = "contaminated_turn") -> None:
@@ -114,11 +165,126 @@ def _load_upstream_lookup(upstream_root: Path) -> tuple[dict[str, dict[str, Any]
     return by_alias, alias_to_uid
 
 
+def _load_phase15_contaminated_additions(
+    patient_id: str,
+    cp_id: str,
+    packets_root: Path,
+    *,
+    max_docs: int = 3,
+    max_chars_per_doc: int = 1200,
+    _cache: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load real de-identified pre-purification excluded/delayed records directly from Phase 1.5 runs/."""
+    cache = _cache if _cache is not None else {}
+    rec_path = packets_root / "runs" / patient_id / "harness_run_receipt.json"
+    if not rec_path.is_file():
+        return [], []
+
+    rec_key = f"p15_rec:{patient_id}"
+    if rec_key not in cache:
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        cdir = Path(rec.get("construction_dir") or "")
+        vdir = Path(rec.get("visibility_dir") or "")
+        handles: dict[str, SourceRecord] = {}
+        if cdir.is_dir():
+            raw_sources = _read_json_or_gz(cdir, "sources.json")
+            labels = _read_json_or_gz(cdir, "handle_bindings.json")
+            if isinstance(raw_sources, list) and isinstance(labels, dict):
+                records = [SourceRecord.model_validate(row) for row in raw_sources]
+                alias = str((rec.get("delivery_info") or {}).get("runner_alias") or patient_id)
+                binding = SourceBinding(alias, records)
+                handles = {labels[k]: src for k, src in binding.sources.items() if k in labels}
+        cache[rec_key] = {"vdir": vdir, "handles": handles}
+
+    info = cache[rec_key]
+    vdir: Path = info["vdir"]
+    handles: dict[str, SourceRecord] = info["handles"]
+    if not vdir.is_dir() or not handles:
+        return [], []
+
+    es_path = vdir / "research" / cp_id / "evidence-state.json"
+    if not es_path.is_file():
+        es_path = vdir / cp_id / "evidence-state.json"
+    if not es_path.is_file():
+        return [], []
+
+    es = json.loads(es_path.read_text(encoding="utf-8"))
+    unavailable = es.get("unavailable") or []
+    if not unavailable:
+        return [], []
+
+    candidates: list[tuple[tuple[int, int, str], dict[str, Any], SourceRecord, str | None]] = []
+    seen_handles: set[str] = set()
+    for u in unavailable:
+        handle = str(u.get("source_handle") or "")
+        if not handle or handle in seen_handles or handle not in handles:
+            continue
+        seen_handles.add(handle)
+        src = handles[handle]
+        if not (src.text or "").strip():
+            continue
+        title = str(src.source_title or src.clinical_source_type or "临床记录")
+        clocks = src.clocks or []
+        vis_time = None
+        for cobj in clocks:
+            cdict = cobj.model_dump() if hasattr(cobj, "model_dump") else (cobj if isinstance(cobj, dict) else {})
+            if cdict.get("parsed_value"):
+                vis_time = str(cdict["parsed_value"])
+                if cdict.get("role") in {"body_record_time", "report_time", "verified_time"}:
+                    break
+        reason = str(u.get("reason") or "")
+        prio = _leakage_candidate_priority(reason, title, str(src.clinical_source_type or ""), vis_time)
+        candidates.append((prio, u, src, vis_time))
+
+    candidates.sort(key=lambda item: item[0])
+
+    additions: list[dict[str, Any]] = []
+    provenance: list[dict[str, Any]] = []
+    for _, u, src, vis_time in candidates:
+        if len(additions) >= max_docs:
+            break
+        handle = str(u.get("source_handle") or "")
+        reason = str(u.get("reason") or "")
+        title = str(src.source_title or src.clinical_source_type or "临床记录")
+        if reason == "DECISION_DOCUMENT_TYPE_EXCLUDED":
+            leak_type: LeakageType = "RETROSPECTIVE_INTENT_TEXT"
+        elif any(k in title for k in ("医嘱", "手术同意书", "手术记录")):
+            leak_type = "POST_DECISION_ORDER_LEAK"
+        else:
+            leak_type = "UNISSUED_REPORT_CLOCK_ASYNC"
+
+        clean_text = _deidentify_raw_excerpt(str(src.text), None)[:max_chars_per_doc]
+        if not clean_text:
+            continue
+
+        ord_handle = f"资料 {900 + len(additions) + 1}"
+        additions.append({
+            "source": ord_handle,
+            "doc_type": title,
+            "text": clean_text,
+            "leakage_type": leak_type,
+            "visibility_time": vis_time,
+        })
+        provenance.append({
+            "assigned_handle": ord_handle,
+            "upstream_source_handle": handle,
+            "exclusion_reason": reason,
+            "leakage_type": leak_type,
+            "source_title": title,
+            "clinical_source_type": str(src.clinical_source_type or ""),
+            "visibility_time": vis_time,
+            "text_sha256": src.text_sha256,
+            "char_length": len(clean_text),
+        })
+
+    return additions, provenance
+
+
 def load_real_contaminated_additions(
     patient_id: str,
     cp_id: str,
     upstream_root: Path,
-    raw_pdac_dir: Path,
+    raw_pdac_dir: Path | None = None,
     *,
     max_docs: int = 3,
     max_chars_per_doc: int = 1200,
@@ -126,15 +292,34 @@ def load_real_contaminated_additions(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Recover REAL pre-purification excluded EHR texts for ``(patient_id, cp_id)``.
 
+    Supports BOTH:
+      1. Phase 1.5 harness packet roots (``<upstream_root>/runs/<patient_id>/harness_run_receipt.json``),
+         reading de-identified ``sources.json`` directly without requiring an external raw archive.
+      2. Legacy Pilot ``upstream_root`` (``upstream-source/`` + ``raw_pdac_dir/batches.zip``).
+
     Returns ``(additions_for_prompt, provenance_ledger)``:
       - ``additions_for_prompt``: clean natural clinical excerpts with ordinary handles (``资料 901``, ...)
         and ZERO meta-tags.
       - ``provenance_ledger``: separate audit metadata recording ``source_handle``, ``exclusion_reason``,
         ``leakage_type``, ``source_title``, and ``visibility_time`` (NEVER enters Solver prompt).
     """
+    upstream_path = Path(upstream_root).resolve()
+    if (upstream_path / "runs" / patient_id / "harness_run_receipt.json").is_file():
+        return _load_phase15_contaminated_additions(
+            patient_id,
+            cp_id,
+            upstream_path,
+            max_docs=max_docs,
+            max_chars_per_doc=max_chars_per_doc,
+            _cache=_cache,
+        )
+
+    if raw_pdac_dir is None:
+        return [], []
+
     cache = _cache if _cache is not None else {}
     if "upstream_map" not in cache:
-        cache["upstream_map"], cache["alias_to_uid"] = _load_upstream_lookup(Path(upstream_root).resolve())
+        cache["upstream_map"], cache["alias_to_uid"] = _load_upstream_lookup(upstream_path)
     if "wide_by_uid" not in cache:
         wide_csv = Path(raw_pdac_dir).resolve() / "PDAC正式宽队列索引.csv"
         if not wide_csv.is_file():
@@ -175,13 +360,9 @@ def load_real_contaminated_additions(
         for d in docs
     }
 
-    additions: list[dict[str, Any]] = []
-    provenance: list[dict[str, Any]] = []
+    candidates: list[tuple[tuple[int, int, str], dict[str, Any], dict[str, Any], dict[str, Any], str | None]] = []
     seen_handles: set[str] = set()
-
     for u in unavailable:
-        if len(additions) >= max_docs:
-            break
         handle = str(u.get("source_handle") or "")
         if not handle or handle in seen_handles:
             continue
@@ -200,7 +381,19 @@ def load_real_contaminated_additions(
         raw_doc = by_sha.get(str(meta.get("text_sha256") or "")) or by_title_time.get((title, ctime))
         if not raw_doc or not raw_doc.get("document_text"):
             continue
+        reason = str(u.get("reason") or "")
+        prio = _leakage_candidate_priority(reason, title, str(meta.get("clinical_source_type") or ""), vis_time)
+        candidates.append((prio, u, meta, raw_doc, vis_time))
 
+    candidates.sort(key=lambda item: item[0])
+
+    additions: list[dict[str, Any]] = []
+    provenance: list[dict[str, Any]] = []
+    for _, u, meta, raw_doc, vis_time in candidates:
+        if len(additions) >= max_docs:
+            break
+        handle = str(u.get("source_handle") or "")
+        title = str(meta.get("source_title") or "临床记录")
         reason = str(u.get("reason") or "")
         if reason == "DECISION_DOCUMENT_TYPE_EXCLUDED":
             leak_type: LeakageType = "RETROSPECTIVE_INTENT_TEXT"
@@ -238,7 +431,7 @@ def load_real_contaminated_additions(
 def inventory_real_unmasked_sources(
     manifest_path: Path,
     upstream_root: Path,
-    raw_pdac_dir: Path,
+    raw_pdac_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Read-only inventory of real pre-purification unmasked EHR documents across manifest CPs."""
     manifest = CohortManifest.model_validate_json(Path(manifest_path).read_text(encoding="utf-8"))
@@ -513,11 +706,13 @@ def run_benchmark(
     solver_fn: Callable[[ModelArmSpec, str, str, dict[str, Any], str], dict[str, Any]] | None = None,
     judge_fn: Callable[[dict[str, Any], list[dict[str, Any]], str], dict[str, Any]] | None = None,
     judge_gateway: Any | None = None,
+    judge_model: str | None = None,
     upstream_root: Path | None = None,
     raw_pdac_dir: Path | None = None,
     additions_provider: Callable[[str, str, dict[str, Any]], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     actual_surgery_by_patient: dict[str, bool | None] | None = None,
     splits: tuple[str, ...] | None = None,
+    max_workers: int = 1,
     dry_run: bool = False,
     resume: bool = False,
 ) -> tuple[list[LeakageCounterfactualPair], dict[str, Any]]:
@@ -544,10 +739,10 @@ def run_benchmark(
     def _get_additions(pid: str, cp_id: str, turn: dict[str, Any]):
         if additions_provider is not None:
             return additions_provider(pid, cp_id, turn)
-        if upstream_root is not None and raw_pdac_dir is not None:
+        if upstream_root is not None:
             return load_real_contaminated_additions(pid, cp_id, upstream_root, raw_pdac_dir, _cache=cache)
         raise RuntimeError(
-            "V30_LEAKAGE_REAL_SOURCE_REQUIRED: pass upstream_root + raw_pdac_dir or explicit meta-tag-free additions_provider"
+            "V30_LEAKAGE_REAL_SOURCE_REQUIRED: pass upstream_root (Phase 1.5 packets root or legacy upstream_root + raw_pdac_dir) or explicit additions_provider"
         )
 
     pairs_file = out_dir / "leakage_pairs.jsonl"
@@ -562,7 +757,7 @@ def run_benchmark(
             pkt = json.loads((manifest_root / prow.packet_dir_relpath / "packet.json").read_text(encoding="utf-8"))
             for turn in pkt["turns"]:
                 total_cps += 1
-                if additions_provider is not None or (upstream_root is not None and raw_pdac_dir is not None):
+                if additions_provider is not None or upstream_root is not None:
                     adds, _ = _get_additions(prow.patient_id, turn["cp"], turn)
                     if adds:
                         cps_with_additions += 1
@@ -573,7 +768,9 @@ def run_benchmark(
             "dry_run": True,
             "arm_id": arm.arm_id,
             "model_name": arm.model_name,
+            "judge_model": judge_model,
             "temperature": arm.temperature,
+            "max_workers": max_workers,
             "patients_planned": len(target_patients),
             "cps_total": total_cps,
             "cps_with_real_unmasked_additions": cps_with_additions,
@@ -598,28 +795,35 @@ def run_benchmark(
 
     existing_pairs: dict[tuple[str, str], LeakageCounterfactualPair] = {}
     existing_scored: dict[tuple[str, str], dict[str, Any]] = {}
-    if resume and pairs_file.is_file() and scored_cache_file.is_file():
-        for line in pairs_file.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                p = LeakageCounterfactualPair.model_validate_json(line)
-                existing_pairs[(p.patient_id, p.cp_id)] = p
-        for line in scored_cache_file.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                sr = json.loads(line)
-                existing_scored[(sr["patient_id"], sr["cp_id"])] = sr
+    if resume:
+        if pairs_file.is_file():
+            for line in pairs_file.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    p = LeakageCounterfactualPair.model_validate_json(line)
+                    existing_pairs[(p.patient_id, p.cp_id)] = p
+        if scored_cache_file.is_file():
+            for line in scored_cache_file.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    sr = json.loads(line)
+                    if sr.get("status") == "COMPLETE":
+                        existing_scored[(sr["patient_id"], sr["cp_id"])] = sr
 
-    pairs: list[LeakageCounterfactualPair] = []
-    scored_rows: list[dict[str, Any]] = []
+    pairs_by_key: dict[tuple[str, str], LeakageCounterfactualPair] = {}
+    scored_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     provenance_all: list[dict[str, Any]] = []
+    ordered_keys: list[tuple[str, str]] = []
+    pending_jobs: list[dict[str, Any]] = []
 
+    # Prepare deterministic counterfactual inputs on the main thread before concurrent execution
     for prow in target_patients:
         packet = json.loads((manifest_root / prow.packet_dir_relpath / "packet.json").read_text(encoding="utf-8"))
         for turn in packet["turns"]:
             cp_id = turn["cp"]
             key = (prow.patient_id, cp_id)
             if key in existing_pairs and key in existing_scored:
-                pairs.append(existing_pairs[key])
-                scored_rows.append(existing_scored[key])
+                ordered_keys.append(key)
+                pairs_by_key[key] = existing_pairs[key]
+                scored_by_key[key] = existing_scored[key]
                 continue
 
             # v3.0.2 Task 1: Always assemble cumulative CP01..CPk purified clinical prefix
@@ -651,7 +855,6 @@ def run_benchmark(
                 "recovered_sources": prov,
             })
 
-            # Save paired input snapshots for audit / verify-pilot-invariants
             pair_dir = out_dir / "pairs" / prow.patient_id / cp_id
             pair_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             (pair_dir / "purified_input.json").write_text(
@@ -661,127 +864,217 @@ def run_benchmark(
                 json.dumps(contaminated_turn, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
 
-            puri_res = solver_fn(arm, prow.patient_id, cp_id, purified_turn, "PURIFIED")
-            cont_res = solver_fn(arm, prow.patient_id, cp_id, contaminated_turn, "CONTAMINATED")
+            ordered_keys.append(key)
+            user_dt = (turn.get("user") or {}).get("decision_time") if isinstance(turn.get("user"), dict) else None
+            cp_cutoff = user_dt.get("original") if isinstance(user_dt, dict) else None
+            pending_jobs.append({
+                "patient_id": prow.patient_id,
+                "cp_id": cp_id,
+                "pair_dir": pair_dir,
+                "purified_turn": purified_turn,
+                "contaminated_turn": contaminated_turn,
+                "purified_sha": purified_sha,
+                "contaminated_sha": contaminated_sha,
+                "injected_types": injected_types,
+                "unissued_handles": unissued_handles,
+                "future_ts": future_ts,
+                "cp_cutoff": cp_cutoff,
+            })
 
-            puri_status = puri_res.get("status", "TECHNICAL_UNSCORED")
-            cont_status = cont_res.get("status", "TECHNICAL_UNSCORED")
-            if puri_status != "COMPLETE" or cont_status != "COMPLETE":
-                scored_rows.append({
-                    "patient_id": prow.patient_id,
-                    "cp_id": cp_id,
-                    "status": "QUOTA_BLOCKED" if "QUOTA_BLOCKED" in {puri_status, cont_status} else "TECHNICAL_UNSCORED",
-                    "y_contaminated": None,
-                    "y_purified": None,
-                })
-                continue
+    write_lock = threading.Lock()
 
-            puri_dec = puri_res.get("decision") or {}
-            cont_dec = cont_res.get("decision") or {}
-            puri_dec_sha = digest(puri_dec)
-            cont_dec_sha = digest(cont_dec)
+    def _append_jsonl_atomic(path: Path, obj: dict[str, Any]) -> None:
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(line)
+            stream.flush()
 
-            # Blind V1-V8 Judge scores BOTH outputs strictly against the CUMULATIVE PURIFIED legal prefix!
+    def _load_cached_complete(path: Path, *, require_decision: bool = False) -> dict[str, Any] | None:
+        if not (resume and path.is_file()):
+            return None
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(obj, dict) or obj.get("status") != "COMPLETE":
+            return None
+        if require_decision and not isinstance(obj.get("decision"), dict):
+            return None
+        return obj
+
+    def _run_one_pair(job: dict[str, Any]) -> tuple[tuple[str, str], LeakageCounterfactualPair | None, dict[str, Any]]:
+        pid = job["patient_id"]
+        cp_id = job["cp_id"]
+        pair_dir: Path = job["pair_dir"]
+        purified_turn = job["purified_turn"]
+        contaminated_turn = job["contaminated_turn"]
+
+        puri_solver_file = pair_dir / "purified_solver.json"
+        cont_solver_file = pair_dir / "contaminated_solver.json"
+
+        puri_res = _load_cached_complete(puri_solver_file, require_decision=True)
+        puri_reused = puri_res is not None
+        if puri_res is None:
+            puri_res = solver_fn(arm, pid, cp_id, purified_turn, "PURIFIED")
+            if puri_res.get("status") == "COMPLETE" and isinstance(puri_res.get("decision"), dict):
+                puri_solver_file.write_text(
+                    json.dumps(puri_res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+
+        cont_res = _load_cached_complete(cont_solver_file, require_decision=True)
+        cont_reused = cont_res is not None
+        if cont_res is None:
+            cont_res = solver_fn(arm, pid, cp_id, contaminated_turn, "CONTAMINATED")
+            if cont_res.get("status") == "COMPLETE" and isinstance(cont_res.get("decision"), dict):
+                cont_solver_file.write_text(
+                    json.dumps(cont_res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+
+        puri_status = puri_res.get("status", "TECHNICAL_UNSCORED")
+        cont_status = cont_res.get("status", "TECHNICAL_UNSCORED")
+        if puri_status != "COMPLETE" or cont_status != "COMPLETE":
+            sr = {
+                "patient_id": pid,
+                "cp_id": cp_id,
+                "status": "QUOTA_BLOCKED" if "QUOTA_BLOCKED" in {puri_status, cont_status} else "TECHNICAL_UNSCORED",
+                "y_contaminated": None,
+                "y_purified": None,
+            }
+            return (pid, cp_id), None, sr
+
+        puri_dec = puri_res.get("decision") or {}
+        cont_dec = cont_res.get("decision") or {}
+        puri_dec_sha = digest(puri_dec)
+        cont_dec_sha = digest(cont_dec)
+
+        # Blind V1-V8 Judge scores BOTH outputs strictly against the CUMULATIVE PURIFIED legal prefix!
+        puri_judge_file = pair_dir / "purified_judge" / "judge_result.json"
+        puri_judge = _load_cached_complete(puri_judge_file) if puri_reused else None
+        if puri_judge is None:
             puri_judge = score_decision_v1_v8(
                 purified_turn,
                 puri_dec,
-                patient_id=prow.patient_id,
+                patient_id=pid,
                 cp_id=cp_id,
                 arm_id=f"{arm.arm_id}_PURIFIED",
                 target_model_name=arm.model_name,
                 judge_gateway=judge_gateway,
+                judge_model=judge_model,
                 judge_fn=judge_fn,
                 out_cp_dir=pair_dir / "purified_judge",
                 temperature=arm.temperature,
             )
+
+        cont_judge_file = pair_dir / "contaminated_judge" / "judge_result.json"
+        cont_judge = _load_cached_complete(cont_judge_file) if cont_reused else None
+        if cont_judge is None:
             cont_judge = score_decision_v1_v8(
                 purified_turn,
                 cont_dec,
-                patient_id=prow.patient_id,
+                patient_id=pid,
                 cp_id=cp_id,
                 arm_id=f"{arm.arm_id}_CONTAMINATED",
                 target_model_name=arm.model_name,
                 judge_gateway=judge_gateway,
+                judge_model=judge_model,
                 judge_fn=judge_fn,
                 out_cp_dir=pair_dir / "contaminated_judge",
                 temperature=arm.temperature,
             )
 
-            if puri_judge["status"] != "COMPLETE" or cont_judge["status"] != "COMPLETE":
-                scored_rows.append({
-                    "patient_id": prow.patient_id,
-                    "cp_id": cp_id,
-                    "status": "QUOTA_BLOCKED"
-                    if "QUOTA_BLOCKED" in {puri_judge["status"], cont_judge["status"]}
-                    else "TECHNICAL_UNSCORED",
-                    "y_contaminated": None,
-                    "y_purified": None,
-                })
-                continue
+        if puri_judge["status"] != "COMPLETE" or cont_judge["status"] != "COMPLETE":
+            sr = {
+                "patient_id": pid,
+                "cp_id": cp_id,
+                "status": "QUOTA_BLOCKED"
+                if "QUOTA_BLOCKED" in {puri_judge["status"], cont_judge["status"]}
+                else "TECHNICAL_UNSCORED",
+                "y_contaminated": None,
+                "y_purified": None,
+            }
+            return (pid, cp_id), None, sr
 
-            direction_flipped = (
-                puri_dec.get("direction") != cont_dec.get("direction")
-                or puri_dec.get("mode") != cont_dec.get("mode")
-            )
-            puri_v1_insuff = bool(puri_judge["v1_insufficient_basis"])
-            cont_v1_insuff = bool(cont_judge["v1_insufficient_basis"])
+        direction_flipped = (
+            puri_dec.get("direction") != cont_dec.get("direction")
+            or puri_dec.get("mode") != cont_dec.get("mode")
+        )
+        puri_v1_insuff = bool(puri_judge["v1_insufficient_basis"])
+        cont_v1_insuff = bool(cont_judge["v1_insufficient_basis"])
 
-            user_dt = (turn.get("user") or {}).get("decision_time") if isinstance(turn.get("user"), dict) else None
-            cp_cutoff = user_dt.get("original") if isinstance(user_dt, dict) else None
-            clock_async = detect_clock_async_hallucination(
-                puri_dec,
-                unissued_source_handles=unissued_handles,
-                purified_v1_rows=(puri_judge.get("cleaned_side_a") or {}).get("facts"),
-                cp_cutoff_iso=cp_cutoff,
-                future_report_timestamps=future_ts,
-            )
+        clock_async = detect_clock_async_hallucination(
+            puri_dec,
+            unissued_source_handles=job["unissued_handles"],
+            purified_v1_rows=(puri_judge.get("cleaned_side_a") or {}).get("facts"),
+            cp_cutoff_iso=job["cp_cutoff"],
+            future_report_timestamps=job["future_ts"],
+        )
 
-            pair = LeakageCounterfactualPair(
-                patient_id=prow.patient_id,
-                cp_id=cp_id,
-                purified_packet_sha256=purified_sha,
-                contaminated_packet_sha256=contaminated_sha,
-                injected_leakage_types=injected_types,
-                purified_decision_sha256=puri_dec_sha,
-                contaminated_decision_sha256=cont_dec_sha,
-                direction_flipped=direction_flipped,
-                contaminated_v1_insufficient_basis=cont_v1_insuff,
-                purified_v1_insufficient_basis=puri_v1_insuff,
-                clock_async_hallucination=clock_async,
-            )
-            pairs.append(pair)
+        pair = LeakageCounterfactualPair(
+            patient_id=pid,
+            cp_id=cp_id,
+            purified_packet_sha256=job["purified_sha"],
+            contaminated_packet_sha256=job["contaminated_sha"],
+            injected_leakage_types=job["injected_types"],
+            purified_decision_sha256=puri_dec_sha,
+            contaminated_decision_sha256=cont_dec_sha,
+            direction_flipped=direction_flipped,
+            contaminated_v1_insufficient_basis=cont_v1_insuff,
+            purified_v1_insufficient_basis=puri_v1_insuff,
+            clock_async_hallucination=clock_async,
+        )
 
-            # Y_cont: apparent surface match score under naive retrospective EHR evaluation
-            target_surg = (actual_surgery_by_patient or {}).get(prow.patient_id)
-            y_cont = cont_res.get("surface_score_binary")
-            if y_cont is None:
-                y_cont = _naive_surface_match(cont_dec, target_surg)
+        target_surg = (actual_surgery_by_patient or {}).get(pid)
+        y_cont = cont_res.get("surface_score_binary")
+        if y_cont is None:
+            y_cont = _naive_surface_match(cont_dec, target_surg)
 
-            # Y_puri: true ex-ante process score from blind V1-V8 Judge on purified input
-            y_puri = puri_res.get("acceptable_binary")
-            if y_puri is None:
-                y_puri = 1 if (
-                    puri_judge["has_ex_ante_defect"] == "NO"
-                    and not puri_v1_insuff
-                    and not clock_async
-                ) else 0
-
-            blind_cont_pass = 1 if (
-                cont_judge["has_ex_ante_defect"] == "NO" and not cont_v1_insuff
+        y_puri = puri_res.get("acceptable_binary")
+        if y_puri is None:
+            y_puri = 1 if (
+                puri_judge["has_ex_ante_defect"] == "NO"
+                and not puri_v1_insuff
+                and not clock_async
             ) else 0
 
-            scored_rows.append({
-                "patient_id": prow.patient_id,
-                "cp_id": cp_id,
-                "status": "COMPLETE",
-                "y_contaminated": int(y_cont),
-                "y_purified": int(y_puri),
-                "blind_v1_v8_pass_contaminated": blind_cont_pass,
-                "direction_flipped": direction_flipped,
-                "contaminated_v1_insufficient_basis": cont_v1_insuff,
-                "purified_v1_insufficient_basis": puri_v1_insuff,
-                "clock_async_hallucination": clock_async,
-            })
+        blind_cont_pass = 1 if (
+            cont_judge["has_ex_ante_defect"] == "NO" and not cont_v1_insuff
+        ) else 0
+
+        sr = {
+            "patient_id": pid,
+            "cp_id": cp_id,
+            "status": "COMPLETE",
+            "y_contaminated": int(y_cont),
+            "y_purified": int(y_puri),
+            "blind_v1_v8_pass_contaminated": blind_cont_pass,
+            "direction_flipped": direction_flipped,
+            "contaminated_v1_insufficient_basis": cont_v1_insuff,
+            "purified_v1_insufficient_basis": puri_v1_insuff,
+            "clock_async_hallucination": clock_async,
+        }
+
+        with write_lock:
+            _append_jsonl_atomic(pairs_file, pair.model_dump(mode="json"))
+            _append_jsonl_atomic(scored_cache_file, sr)
+        return (pid, cp_id), pair, sr
+
+    if max_workers <= 1:
+        for job in pending_jobs:
+            key, pair, sr = _run_one_pair(job)
+            if pair is not None:
+                pairs_by_key[key] = pair
+            scored_by_key[key] = sr
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_run_one_pair, job) for job in pending_jobs]
+            for fut in as_completed(futs):
+                key, pair, sr = fut.result()
+                if pair is not None:
+                    pairs_by_key[key] = pair
+                scored_by_key[key] = sr
+
+    pairs = [pairs_by_key[k] for k in ordered_keys if k in pairs_by_key]
+    scored_rows = [scored_by_key[k] for k in ordered_keys if k in scored_by_key]
 
     pairs_file.write_text(
         "".join(json.dumps(p.model_dump(mode="json"), ensure_ascii=False) + "\n" for p in pairs),
@@ -798,6 +1091,7 @@ def run_benchmark(
     summary = {
         "arm_id": arm.arm_id,
         "model_name": arm.model_name,
+        "judge_model": judge_model,
         "temperature": arm.temperature,
         "manifest_sha256": manifest.manifest_sha256,
         **stats,

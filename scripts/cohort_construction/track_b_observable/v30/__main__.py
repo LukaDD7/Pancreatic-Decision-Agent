@@ -13,13 +13,20 @@ import json
 from pathlib import Path
 from typing import Sequence
 
+from ..contracts import BASE_STRATEGY
 from . import DEFAULT_BOOTSTRAP_REPLICATES, DEFAULT_SEED
 from .blind_review_v30 import calibrate_judge, export_bundle
 from .cohort_manifest import build_manifest
 from .evaluation_v30 import score_runs_v1_v8
 from .inventory_p1_cohort import run_p1_inventory
 from .leakage_benchmark import run_benchmark
-from .matrix_runner import V30Gateway, _BASE_SOLVER_SYSTEM, _parse_observable_decision, run_matrix
+from .matrix_runner import (
+    V30Gateway,
+    _build_arm_system_prompt,
+    _localized_repair_decision,
+    _parse_observable_decision,
+    run_matrix,
+)
 from .mm_evolution import build_real_evolver_fn, build_real_val_replay_fn, run_evolution
 from .outcome_vault import draft_outcomes_from_raw_archive, load_sealed_outcomes, scan_strategy_leaks, seal_outcomes
 from .schemas import ArmsConfigFile
@@ -30,7 +37,7 @@ def _print_json(obj: object) -> None:
     print(json.dumps(obj, ensure_ascii=False, indent=2), flush=True)
 
 
-def _make_gateway_solver_fn(arms_cfg: ArmsConfigFile):
+def _make_gateway_solver_fn(arms_cfg: ArmsConfigFile, out_dir: Path, *, max_repair_rounds: int = 2):
     gw = V30Gateway(arms_cfg.routes)
 
     def _solve(arm, patient_id: str, cp_id: str, turn: dict, condition: str) -> dict:
@@ -38,17 +45,42 @@ def _make_gateway_solver_fn(arms_cfg: ArmsConfigFile):
         user_text = (
             user_body if isinstance(user_body, str) else json.dumps(user_body, ensure_ascii=False, separators=(",", ":"))
         )
+        system_prompt = _build_arm_system_prompt(arm, strategy_text=BASE_STRATEGY)
         messages = [
-            {"role": "system", "content": _BASE_SOLVER_SYSTEM},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_text},
         ]
         resp = gw.chat_completion(arm.model_name, messages, temperature=arm.temperature, force_json_object=True)
-        if resp["status"] != "COMPLETE":
-            return {"status": resp["status"], "decision": None, "receipt": resp}
-        decision, errs = _parse_observable_decision(resp.get("raw_text"))
-        if decision is None or errs:
-            return {"status": "TECHNICAL_UNSCORED", "decision": None, "receipt": resp}
-        return {"status": "COMPLETE", "decision": decision, "receipt": resp}
+        raw_text = resp.get("raw_text")
+        repair_dir = out_dir / "pairs" / patient_id / cp_id / f"{condition.lower()}_repair"
+
+        if resp["status"] == "COMPLETE":
+            decision, errs = _parse_observable_decision(raw_text)
+            if (decision is None or errs) and max_repair_rounds > 0:
+                decision, errs, repair_logs, _ = _localized_repair_decision(
+                    gw, arm, user_text, raw_text, decision, errs, repair_dir,
+                    max_repair_rounds=max_repair_rounds,
+                )
+            else:
+                repair_logs = []
+            if decision is None or errs:
+                return {"status": "TECHNICAL_UNSCORED", "decision": None, "receipt": resp, "repairs": repair_logs}
+            return {"status": "COMPLETE", "decision": decision, "receipt": resp, "repairs": repair_logs}
+
+        if (
+            resp["status"] == "TECHNICAL_UNSCORED"
+            and resp.get("error_code") == "TRUNCATED_LENGTH"
+            and max_repair_rounds > 0
+        ):
+            decision, errs, repair_logs, _ = _localized_repair_decision(
+                gw, arm, user_text, raw_text, None, [()], repair_dir,
+                max_repair_rounds=max_repair_rounds,
+            )
+            if decision is not None and not errs:
+                return {"status": "COMPLETE", "decision": decision, "receipt": resp, "repairs": repair_logs}
+            return {"status": "TECHNICAL_UNSCORED", "decision": None, "receipt": resp, "repairs": repair_logs}
+
+        return {"status": resp["status"], "decision": None, "receipt": resp}
 
     return _solve
 
@@ -91,6 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_leak.add_argument("--raw-pdac-dir", type=Path, default=None)
     p_leak.add_argument("--vault-dir", type=Path, default=None)
     p_leak.add_argument("--splits", nargs="*", default=None)
+    p_leak.add_argument("--max-workers", type=int, default=1)
+    p_leak.add_argument("--judge-model", default=None)
     _add_common(p_leak)
 
     # 4. run-matrix
@@ -235,7 +269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raw = json.loads(args.arm_spec.read_text(encoding="utf-8"))
             if "routes" in raw:
                 parsed_cfg = ArmsConfigFile.model_validate(raw)
-                solver_fn = _make_gateway_solver_fn(parsed_cfg)
+                solver_fn = _make_gateway_solver_fn(parsed_cfg, args.out_dir)
                 judge_gw = V30Gateway(parsed_cfg.routes)
         _, summary = run_benchmark(
             args.manifest,
@@ -243,10 +277,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.out_dir,
             solver_fn=solver_fn,
             judge_gateway=judge_gw,
+            judge_model=args.judge_model,
             upstream_root=args.upstream_root,
             raw_pdac_dir=args.raw_pdac_dir,
             actual_surgery_by_patient=actual_surgery,
             splits=tuple(args.splits) if args.splits else None,
+            max_workers=args.max_workers,
             dry_run=args.dry_run,
             resume=args.resume,
         )

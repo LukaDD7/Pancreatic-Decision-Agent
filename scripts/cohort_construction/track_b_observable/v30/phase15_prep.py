@@ -682,9 +682,11 @@ def probe_gateway_models_readonly(
             probe_res["gateways"][label] = {"base_url": base_url, "error": repr(exc)}
 
     v30_base = "http://106.14.38.45:10006/v1"
+    boyu_base = (env.get("BOYU_API_BASE") or os.environ.get("BOYU_API_BASE") or "https://apicz.boyuerichdata.com/v1").strip()
+    boyu_key = (env.get("BOYU_API_KEY") or os.environ.get("BOYU_API_KEY") or "").strip()
+    _probe("boyu_primary:BOYU_API_KEY", boyu_base, boyu_key)
     for k in ("V30_OPEN_API_KEY", "V30_MINIMAX_API_KEY", "V30_KIMI_API_KEY", "V30_DEEPSEEK_API_KEY"):
         _probe(f"v30_gateway:{k}", v30_base, env.get(k, "").strip())
-    _probe("env:BOYU_API", os.environ.get("BOYU_API_BASE", "").strip(), os.environ.get("BOYU_API_KEY", "").strip())
     # Hard policy: DashScope (DASHSCOPE_API_KEY) is explicitly prohibited in PDAC v3.0.2.
 
     out_dir = Path(out_dir).resolve()
